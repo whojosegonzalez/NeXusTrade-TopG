@@ -12558,3 +12558,13 @@ The `minContextSlot` and `-32016` behaviour is recorded as specification evidenc
 The second (`e96966d`) makes a session stopped by another owner, or otherwise not open, at the final decision boundary prevent success with `SESSION_STOPPED`. The collector still never stops the shared session itself.
 
 Implementation notes and limitations are in contract §13. Tests are synthetic and offline only; nothing has been run against a provider, and all qualification flags remain `false`.
+
+#### 8.38.33 Step 7 Slice 2 Contract: History Evidence Sealing and Observation Linkage (For Review)
+
+**Status**: **Contract only, for independent review before implementation.** The full contract is in [`cpmm-history-evidence-step7-slice2-contract.md`](cpmm-history-evidence-step7-slice2-contract.md). It authorizes no implementation, request, operator command, credential load or live run, and all qualification flags remain `false`.
+
+- **Stages**, each reviewed separately: stage 0, minimal additive collector metadata (operation inputs, per-request dispositions including declined queued requests, the ledger window, and an exported integrity check); stage A, a separate history bundle sealer and verifier; stage B, observation evidence schema 4 linking history bundles by manifest digest.
+- **Retained material**: plan and limits, operation outcomes and failures, every claimed bootstrap, cutoff and page exchange, unclaimed and declined requests, the session ledger window and timing.
+- **Sealing**: the accepted credential sanitizer before persistence, rendered-file residue scans, exclusive writes and the manifest last. Redacted, withheld, omitted or partial evidence stays explicitly limited.
+- **Verification**: separate integrity, dependency binding (acquisition and bootstrap manifests by exact digest, with dependency directories supplied explicitly), offline re-analysis through the accepted slice 1 analyzers (byte accounting, chronology, sequence ownership, window rules) and usability.
+- **Linkage**: digests only, no stored paths; schemas 1–3 and historical bundles unchanged.

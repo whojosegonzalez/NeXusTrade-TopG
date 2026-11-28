@@ -350,3 +350,7 @@ The implementation contract for the isolated history/cutoff slice is in [`cpmm-w
 It was revised after review (contract §11): the bootstrap and enumeration limits are accepted as offline implementation limits only, the null-time rule is simplified, and exactly-once sequence accounting, refusal of overlapping operations, bounded waiting and the final decision boundary are added.
 
 **Status**: offline implementation accepted by independent review through `e96966d` and integrated into `main` (unwired, synthetic tests only; not a live approval). Contract §12 and §13 record the commits, the review fixes and the limitations. There is no operator command for it. Nothing here authorizes a request, credential load or live run.
+
+## 20. Step 7 Slice 2 Contract: History Evidence and Observation Linkage (For Review)
+
+The contract for sealing and verifying history evidence, and for linking it to observation evidence, is in [`cpmm-history-evidence-step7-slice2-contract.md`](cpmm-history-evidence-step7-slice2-contract.md) (assessment §8.38.33). It proposes three separately reviewed stages: minimal collector metadata, a separate history bundle sealer and verifier, and observation evidence schema 4 linking history bundles by manifest digest. Nothing is implemented, wired, run or authorized by it, and there is no operator command for it.
