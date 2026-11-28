@@ -1,6 +1,6 @@
 # CPMM Witnessed History and On-Chain Cutoff: Step 7 Slice 1 Implementation Contract
 
-**Status**: Contract, revised after review; implemented locally and pending independent review (§12, §13). Revised after review (§11 records the accepted decisions). It turns the design-only proposal in assessment §8.38.31 into an implementation-ready contract and resolves its open points against the APIs at `ca35ebf6b4c9744b5ee339979b529785e769def8`. It authorizes no implementation, request, operator command, credential load or live run. All qualification flags remain `false`; CPMM stays excluded from admission.
+**Status**: Contract, revised after review; implemented and **accepted offline by independent review** at `e96966d` (§12, §13). Revised after review (§11 records the accepted decisions). It turns the design-only proposal in assessment §8.38.31 into an implementation-ready contract and resolves its open points against the APIs at `ca35ebf6b4c9744b5ee339979b529785e769def8`. It authorizes no implementation, request, operator command, credential load or live run. All qualification flags remain `false`; CPMM stays excluded from admission.
 
 ## 0. Scope
 
@@ -277,15 +277,15 @@ The pin accepts **additions** by exact path only; there is no exact-blob mechani
 
 ## 12. Status
 
-**Implemented locally, pending independent review; not merged or pushed.** Branch `codex/step7-slice1-history` holds four commits:
+**Offline implementation accepted by independent review through `e96966d2429fc5f19bf2f9a9c19d3ccb7d6c9807`**, and integrated into `main` by fast-forward (both CI verification jobs passed on the branch and on `main`, and the real pin check gives `PIN_OK`). The five commits are:
 
 - the pure analyzer (`a8dd60a`);
 - the bounded collector (`a783255`);
 - the exact runner-pin paths (`0f58328`);
 - a review-fix commit for the four blockers found on `0f58328` (`eee53cf`, §13);
-- a review-fix commit for the session-state blocker found on `eee53cf` (§13).
+- a review-fix commit for the session-state blocker found on `eee53cf` (`e96966d`, §13).
 
-Every test is synthetic and offline. No provider request, credential load, operator command or live run has been made or is authorized. All qualification flags remain `false`, and CPMM stays excluded from admission.
+The acceptance is of an **offline, unwired** implementation. It is not a live approval: the limits in §2 remain offline implementation limits, and any live use needs a reviewed request profile, an operator packet and explicit operator approval. Sealing and observation linkage are proposed separately in the [slice 2 contract](cpmm-history-evidence-step7-slice2-contract.md). Every test is synthetic and offline. No provider request, credential load, operator command or live run has been made or is authorized. All qualification flags remain `false`, and CPMM stays excluded from admission.
 
 ## 13. Implementation notes and limitations (slice 1)
 
