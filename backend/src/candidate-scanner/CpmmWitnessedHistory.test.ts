@@ -7,12 +7,13 @@ import { existsSync, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   CPMM_HISTORY_LIMITS,
   CPMM_HISTORY_NON_CERTIFICATIONS,
   CPMM_HISTORY_PROVIDER_ASSUMPTIONS,
   CPMM_HISTORY_PURPOSES,
+  CpmmWitnessedHistoryCollector,
   analyzeCpmmBootstrap,
   analyzeCpmmEnumeration,
   cpmmAnchorFromLedgerRecord,
@@ -38,9 +39,18 @@ import {
 } from "./CpmmResolutionAccountingLedger.js";
 import { RaydiumCpmmTransactionSourceAdapter } from "./RaydiumCpmmTransactionSourceAdapter.js";
 import {
+  PaperRequestSession,
+  type PaperRequestDispatch,
+  type PaperRequestExchangeEvidence,
+  type PaperRequestLedgerEntry,
+  type PaperRequestSessionTimers,
+} from "./PaperRequestSession.js";
+import { createExchangeObserverFanOut } from "./CpmmPoolObservationRecorder.js";
+import {
   SYNTHETIC_BINDING,
   SYNTHETIC_MINT,
   SYNTHETIC_POOL,
+  SYNTHETIC_RPC_URL,
   blockTimeExchange,
   bootstrapExchange,
   errorResponse,
@@ -48,10 +58,12 @@ import {
   pageResponse,
   scalarResponse,
   slotExchange,
+  strictHistoryResponder,
   syntheticExchange,
   syntheticPoolContext,
   syntheticSignature,
   type SyntheticHistoryRecord,
+  type SyntheticHistoryScript,
 } from "./fixtures/SyntheticCpmmHistoryFixture.js";
 
 // Cutoff slot and time; the anchor 10 minutes before the cutoff.
@@ -799,6 +811,623 @@ describe("CpmmWitnessedHistory analyzer (pure)", () => {
     const imports = source.split("\n").filter((l) => /^\s*(import|from)\b|\bfrom "/.test(l));
     expect(imports.join("\n")).not.toMatch(/RaydiumAmmV4/);
     expect(source).not.toMatch(/globalThis\.fetch|process\.env|loadEnvFile|readFileSync/);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Collector (bounded; real PaperRequestSession, fake timers, strict scripted RPC)
+// ---------------------------------------------------------------------------------------------
+
+const FOREIGN_URL = "https://foreign.synthetic.invalid/other-owner";
+const DEFAULT_SCRIPT: SyntheticHistoryScript = {
+  cutoffSlot: S_C,
+  cutoffTime: T_C,
+  bootstrap: [anchorRec(), rec(850, 850, T_C - 700)],
+  pages: [MIXED_PAGE],
+};
+const BOOTSTRAP_ANCHOR_OF = (seq: number): CpmmAnchorClaim => ({
+  source: "BOOTSTRAP_PAGE",
+  signature: ANCHOR_SIG,
+  slot: ANCHOR_SLOT,
+  blockTimeSec: ANCHOR_T,
+  bootstrapSeq: seq,
+});
+
+interface HarnessConfig {
+  script?: SyntheticHistoryScript;
+  /** Replaces the strict responder for owned requests. */
+  respond?: (body: string, signal: AbortSignal) => Response | Promise<Response>;
+  foreign?: (signal: AbortSignal) => Response | Promise<Response>;
+  observe?: (
+    e: PaperRequestExchangeEvidence,
+    forward: (e: PaperRequestExchangeEvidence) => void,
+  ) => void;
+  SessionClass?: typeof PaperRequestSession;
+  clock?: () => number;
+  pool?: ReturnType<typeof syntheticPoolContext>;
+  timers?: PaperRequestSessionTimers;
+}
+
+const harnessSessions: PaperRequestSession[] = [];
+
+function harness(config: HarnessConfig = {}) {
+  const responder = strictHistoryResponder(config.script ?? DEFAULT_SCRIPT);
+  const ownedCalls: string[] = [];
+  const unexpected: string[] = [];
+  const fetchFn = vi.fn<typeof fetch>(async (url, init) => {
+    if (url === FOREIGN_URL) return config.foreign?.(init!.signal!) ?? new Response("{}");
+    if (url !== SYNTHETIC_RPC_URL) {
+      unexpected.push(String(url));
+      throw new Error("UNEXPECTED_URL");
+    }
+    const body = String(init!.body);
+    ownedCalls.push(body);
+    if (config.respond) return config.respond(body, init!.signal!);
+    try {
+      return new Response(responder(body), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    } catch (err) {
+      unexpected.push((err as Error).message);
+      throw err;
+    }
+  });
+  const owned = new Set<unknown>();
+  const timers: PaperRequestSessionTimers = config.timers ?? {
+    setTimeout(fn, ms) {
+      const handle = setTimeout(() => {
+        owned.delete(handle);
+        fn();
+      }, ms);
+      owned.add(handle);
+      return handle;
+    },
+    clearTimeout(handle) {
+      owned.delete(handle);
+      clearTimeout(handle as ReturnType<typeof setTimeout>);
+    },
+  };
+  const box: { collector: CpmmWitnessedHistoryCollector | null } = { collector: null };
+  const SessionClass = config.SessionClass ?? PaperRequestSession;
+  const session = new SessionClass({
+    executionContext: "PAPER_SIMULATION",
+    fetchFn,
+    clock: config.clock ?? Date.now,
+    timers: { setTimeout, clearTimeout },
+    limits: {
+      lifetimeMs: 600_000,
+      maxHttpAttempts: 12,
+      requestTimeoutMs: 20_000,
+      lanes: {
+        SOLANA_RPC: { maxAttempts: 12, pacingMs: 2_500, maxResponseBytes: 65_536 },
+        RUGCHECK: { maxAttempts: 0, pacingMs: 1, maxResponseBytes: 1 },
+        SOLANA_TRACKER: { maxAttempts: 0, pacingMs: 1, maxResponseBytes: 1 },
+        DEXSCREENER: { maxAttempts: 0, pacingMs: 1, maxResponseBytes: 1 },
+      },
+    },
+    onExchangeComplete: (e) =>
+      config.observe
+        ? config.observe(e, collector.onExchangeComplete)
+        : collector.onExchangeComplete(e),
+  });
+  harnessSessions.push(session);
+  session.open();
+  const collector = new CpmmWitnessedHistoryCollector({
+    session,
+    rpcUrl: SYNTHETIC_RPC_URL,
+    binding: SYNTHETIC_BINDING,
+    pool: config.pool ?? syntheticPoolContext(),
+    acquisitionContextSlot: ACQ_SLOT,
+    timers,
+  });
+  box.collector = collector;
+  const settle = async <T>(p: Promise<T>, ms = 120_000): Promise<T> => {
+    await vi.advanceTimersByTimeAsync(ms);
+    return p;
+  };
+  const foreign = (purpose: string = CPMM_HISTORY_PURPOSES.PAGE) =>
+    session.dispatch({
+      lane: "SOLANA_RPC",
+      owner: "FLOW",
+      purpose,
+      requestedIdentity: SYNTHETIC_POOL,
+      method: "GET",
+      url: FOREIGN_URL,
+    });
+  return { session, collector, fetchFn, ownedCalls, unexpected, owned, settle, foreign };
+}
+
+describe("CpmmWitnessedHistory collector (bounded, offline)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ now: 1_000_000, toFake: ["Date", "setTimeout", "clearTimeout"] });
+  });
+  afterEach(() => {
+    for (const s of harnessSessions.splice(0)) s.stop("TEST_CLEANUP");
+    vi.useRealTimers();
+  });
+
+  it("C10: bootstrap then enumeration: exact bodies, at most 1 + 5 requests, pacing, usable", async () => {
+    const h = harness();
+    const b = await h.settle(h.collector.bootstrap());
+    expect(b).toMatchObject({
+      operation: "BOOTSTRAP",
+      outcome: "BOOTSTRAP_ANCHOR",
+      failures: [],
+      usable: false,
+    });
+    expect(h.ownedCalls).toEqual([cpmmBootstrapPageBody(SYNTHETIC_POOL, 1)]);
+    const anchor = b.bootstrap!.anchor!;
+    expect(anchor).toEqual(BOOTSTRAP_ANCHOR_OF(1));
+    const e = await h.settle(h.collector.enumerate({ anchor }));
+    expect(e).toMatchObject({
+      operation: "ENUMERATION",
+      outcome: "ANCHOR_WITNESSED",
+      failures: [],
+      usable: true,
+    });
+    expect(h.ownedCalls.slice(1)).toEqual([
+      cpmmCutoffSlotBody(2),
+      cpmmCutoffBlockTimeBody(S_C, 3),
+      cpmmHistoryPageBody(SYNTHETIC_POOL, 4, S_C),
+    ]);
+    const ledger = h.session.getLedgerSince(0);
+    expect(ledger.map((x) => x.purpose)).toEqual([
+      CPMM_HISTORY_PURPOSES.BOOTSTRAP_PAGE,
+      CPMM_HISTORY_PURPOSES.CUTOFF_SLOT,
+      CPMM_HISTORY_PURPOSES.CUTOFF_BLOCK_TIME,
+      CPMM_HISTORY_PURPOSES.PAGE,
+    ]);
+    for (let i = 1; i < ledger.length; i++) {
+      expect(ledger[i]!.dispatchedAtMs - ledger[i - 1]!.dispatchedAtMs).toBeGreaterThanOrEqual(
+        2_500,
+      );
+    }
+    expect(ledger.every((x) => x.owner === "FLOW" && x.lane === "SOLANA_RPC")).toBe(true);
+    // Ordinary cleanup (the intentional own-controller abort) preserved success.
+    expect(e.evidence?.usable).toBe(true);
+    expect(Object.isFrozen(e)).toBe(true);
+    expect(h.owned.size).toBe(0);
+    expect(h.unexpected).toEqual([]);
+  });
+
+  it("C11: enumeration stops at the witness on page 2 with exact before cursor; 5 requests at most", async () => {
+    const p1 = fullPage(999, 100);
+    const h = harness({ script: { ...DEFAULT_SCRIPT, pages: [p1, [anchorRec()]] } });
+    const e = await h.settle(h.collector.enumerate({ anchor: ANCHOR }));
+    expect(e).toMatchObject({ outcome: "ANCHOR_WITNESSED", usable: true });
+    expect(h.ownedCalls.at(-1)).toBe(
+      cpmmHistoryPageBody(SYNTHETIC_POOL, 4, S_C, p1.at(-1)!.signature),
+    );
+    const exhaust = harness({
+      script: {
+        ...DEFAULT_SCRIPT,
+        pages: [fullPage(999, 100), fullPage(979, 200), fullPage(959, 300)],
+      },
+    });
+    const x = await exhaust.settle(exhaust.collector.enumerate({ anchor: ANCHOR }));
+    expect(x).toMatchObject({ outcome: "MAX_PAGES_EXHAUSTED", usable: false });
+    expect(exhaust.ownedCalls).toHaveLength(5);
+  });
+
+  it("C01/C06: unrelated same-purpose exchanges are ignored; fan-out wiring works", async () => {
+    let collectorRef: CpmmWitnessedHistoryCollector | null = null;
+    const seen: number[] = [];
+    const fanOut = createExchangeObserverFanOut({
+      observers: [
+        { label: "witnessed-history", observe: (ev) => collectorRef!.onExchangeComplete(ev) },
+        { label: "other", observe: (ev) => void seen.push(ev.entry.seq) },
+      ],
+      maxRetainedFailures: 4,
+    });
+    const h = harness({ observe: (e) => fanOut.observe(e) });
+    collectorRef = h.collector;
+    const foreignDone = h.foreign();
+    const run = h.collector.enumerate({ anchor: ANCHOR });
+    const e = await h.settle(run);
+    await foreignDone;
+    expect(e).toMatchObject({ outcome: "ANCHOR_WITNESSED", usable: true, failures: [] });
+    expect(e.exchanges.map((x) => x.entry.seq)).not.toContain(1);
+    expect(h.session.getLedgerSince(0)[0]!.purpose).toBe(CPMM_HISTORY_PURPOSES.PAGE); // the foreign one
+    expect(seen).toEqual([1, 2, 3, 4]);
+    expect(fanOut.diagnostics().instrumentationComplete).toBe(true);
+  });
+
+  it("C02/C03/C04: forged, duplicated or missing evidence fails the operation", async () => {
+    const forged =
+      (patch: (e: PaperRequestExchangeEvidence) => PaperRequestExchangeEvidence) => () =>
+        harness({ observe: (e, forward) => forward(e.entry.seq === 1 ? patch(e) : e) });
+    // Each case gets a fresh harness when it runs (no shared session lifetime).
+    const cases: [() => ReturnType<typeof harness>, string][] = [
+      [
+        forged((e) => ({ ...e, entry: { ...e.entry, purpose: "OTHER" } })),
+        "EVIDENCE_ENTRY_MISMATCH:purpose",
+      ],
+      [
+        forged((e) => ({ ...e, entry: { ...e.entry, jsonRpcId: 99 } })),
+        "EVIDENCE_ENTRY_MISMATCH:jsonRpcId",
+      ],
+      [forged((e) => ({ ...e, url: FOREIGN_URL })), "EVIDENCE_BODY_MISMATCH"],
+      [forged((e) => ({ ...e, requestBody: cpmmCutoffSlotBody(77) })), "EVIDENCE_BODY_MISMATCH"],
+      [() => harness({ observe: (e, forward) => (forward(e), forward(e)) }), "EVIDENCE_DUPLICATED"],
+      [
+        () => harness({ observe: (e, forward) => (e.entry.seq === 2 ? undefined : forward(e)) }),
+        "EVIDENCE_MISSING",
+      ],
+    ];
+    for (const [make, code] of cases) {
+      const h = make();
+      const r = await h.settle(h.collector.enumerate({ anchor: ANCHOR }));
+      expect(r.outcome, code).toBe(code);
+      expect(r.usable, code).toBe(false);
+      // A failed request is never followed by another.
+      expect(h.ownedCalls.length, code).toBe(code === "EVIDENCE_MISSING" ? 2 : 1);
+    }
+  });
+
+  it("C04/C05: exactly-once accounting across dispatch records, evidence and the final ledger", async () => {
+    class DoubleDispatchSession extends PaperRequestSession {
+      override dispatch(req: PaperRequestDispatch) {
+        return super.dispatch({
+          ...req,
+          onDispatched: (entry) => {
+            req.onDispatched?.(entry);
+            req.onDispatched?.(entry);
+          },
+        });
+      }
+    }
+    const tamperLedger = (mutate: (l: PaperRequestLedgerEntry[]) => PaperRequestLedgerEntry[]) =>
+      class extends PaperRequestSession {
+        override getLedgerSince(start: number) {
+          return mutate([...super.getLedgerSince(start)]);
+        }
+      };
+    const cases: [typeof PaperRequestSession, string][] = [
+      [DoubleDispatchSession, "DISPATCH_RECORD_DUPLICATED"],
+      [tamperLedger((l) => l.slice(1)), "LEDGER_ENTRY_MISSING"],
+      [tamperLedger((l) => [...l, l[0]!]), "LEDGER_ENTRY_DUPLICATED"],
+      [
+        tamperLedger((l) => [{ ...l[0]!, httpStatus: 201 }, ...l.slice(1)]),
+        "LEDGER_EVIDENCE_MISMATCH",
+      ],
+    ];
+    for (const [SessionClass, code] of cases) {
+      const h = harness({ SessionClass });
+      const r = await h.settle(h.collector.enumerate({ anchor: ANCHOR }));
+      expect(r.failures, code).toContain(code);
+      expect(r.usable, code).toBe(false);
+      if (code === "DISPATCH_RECORD_DUPLICATED") {
+        expect(r.outcome).toBe(code);
+        expect(h.ownedCalls).toHaveLength(1); // nothing is sent after the duplicate
+      }
+    }
+    // Interleaved unrelated entries remain permissible.
+    const h = harness();
+    const f1 = h.foreign();
+    const run = h.collector.enumerate({ anchor: ANCHOR });
+    const f2 = h.foreign();
+    const r = await h.settle(run);
+    await Promise.all([f1, f2]);
+    expect(r).toMatchObject({ failures: [], usable: true });
+  });
+
+  it("C07/C08/C09: operations never overlap, never chain, and the bootstrap must come first", async () => {
+    const h = harness();
+    const b = h.collector.bootstrap();
+    // While the bootstrap runs, both operations are refused and nothing is sent.
+    expect(await h.collector.enumerate({ anchor: ANCHOR })).toMatchObject({
+      outcome: "OPERATION_IN_PROGRESS",
+      exchanges: [],
+    });
+    expect(await h.collector.bootstrap()).toMatchObject({ outcome: "OPERATION_IN_PROGRESS" });
+    const done = await h.settle(b);
+    expect(done.outcome).toBe("BOOTSTRAP_ANCHOR");
+    expect(h.ownedCalls).toHaveLength(1); // never chained into an enumeration
+    expect(await h.collector.bootstrap()).toMatchObject({ outcome: "ALREADY_STARTED" });
+    const e = await h.settle(h.collector.enumerate({ anchor: done.bootstrap!.anchor! }));
+    expect(e.outcome).toBe("ANCHOR_WITNESSED");
+    expect(await h.collector.enumerate({ anchor: ANCHOR })).toMatchObject({
+      outcome: "ALREADY_STARTED",
+    });
+    expect(h.ownedCalls.length).toBeLessThanOrEqual(CPMM_HISTORY_LIMITS.instanceMaxRequests);
+
+    const after = harness();
+    await after.settle(after.collector.enumerate({ anchor: ANCHOR }));
+    expect(await after.collector.bootstrap()).toMatchObject({
+      outcome: "BOOTSTRAP_AFTER_ENUMERATION",
+    });
+
+    const early = harness();
+    const r = await early.settle(early.collector.enumerate({ anchor: BOOTSTRAP_ANCHOR_OF(1) }));
+    expect(r).toMatchObject({ outcome: "ANCHOR_SOURCE_NOT_SETTLED", exchanges: [] });
+    expect(early.ownedCalls).toEqual([]);
+
+    const wrongSeq = harness();
+    await wrongSeq.settle(wrongSeq.collector.bootstrap());
+    const w = await wrongSeq.settle(
+      wrongSeq.collector.enumerate({ anchor: BOOTSTRAP_ANCHOR_OF(9) }),
+    );
+    expect(w.outcome).toBe("ANCHOR_SOURCE_NOT_SETTLED");
+    expect(wrongSeq.ownedCalls).toHaveLength(1);
+
+    const empty = harness({ script: { ...DEFAULT_SCRIPT, bootstrap: [] } });
+    expect(await empty.settle(empty.collector.bootstrap())).toMatchObject({
+      outcome: "BOOTSTRAP_EMPTY",
+      failures: [],
+    });
+  });
+
+  it("C12: deadlines, cancellation, clock failures and session stop end the operation with no further request", async () => {
+    const hang = (_body: string, signal: AbortSignal) =>
+      new Promise<Response>((_, reject) =>
+        signal.addEventListener("abort", () => reject(new Error("aborted"))),
+      );
+    // Bootstrap deadline: 10 s; enumeration deadline: 30 s (both from the operation's start).
+    const b = harness({ respond: hang });
+    const t0 = Date.now();
+    const br = await b.settle(b.collector.bootstrap(), 11_000);
+    expect(br).toMatchObject({ outcome: "DEADLINE_EXPIRED", usable: false });
+    expect(br.decidedAtMs! - t0).toBeLessThanOrEqual(CPMM_HISTORY_LIMITS.bootstrapDeadlineMs);
+    // Enumeration deadline: each response takes 9 s (under the 10 s request timeout), so the
+    // cumulative 30 s deadline expires during page 2.
+    const slow = strictHistoryResponder({
+      ...DEFAULT_SCRIPT,
+      pages: [fullPage(999, 100), [anchorRec()]],
+    });
+    const en = harness({
+      respond: (body, signal) =>
+        new Promise<Response>((resolve, reject) => {
+          const t = setTimeout(() => resolve(new Response(slow(body))), 9_000);
+          signal.addEventListener("abort", () => (clearTimeout(t), reject(new Error("aborted"))));
+        }),
+    });
+    const t1 = Date.now();
+    const er = await en.settle(en.collector.enumerate({ anchor: ANCHOR }), 40_000);
+    expect(er.outcome).toBe("DEADLINE_EXPIRED");
+    expect(er.decidedAtMs! - t1).toBeLessThanOrEqual(CPMM_HISTORY_LIMITS.enumerationDeadlineMs);
+    expect(en.ownedCalls).toHaveLength(4);
+    // A hanging request ends at its own request timeout, before the deadline.
+    const hung = harness({
+      respond: (body, signal) =>
+        JSON.parse(body).method === "getSignaturesForAddress"
+          ? hang(body, signal)
+          : new Response(strictHistoryResponder(DEFAULT_SCRIPT)(body)),
+    });
+    const hr = await hung.settle(hung.collector.enumerate({ anchor: ANCHOR }), 31_000);
+    expect(hr).toMatchObject({ outcome: "TRANSPORT_ERROR", usable: false });
+    expect(hr.exchanges.at(-1)!.entry.error).toBe("REQUEST_TIMED_OUT");
+    expect(hung.ownedCalls).toHaveLength(3);
+
+    // Cancellation before any dispatch, and in flight.
+    const pre = harness();
+    const c0 = new AbortController();
+    c0.abort();
+    expect(
+      await pre.settle(pre.collector.enumerate({ anchor: ANCHOR, signal: c0.signal })),
+    ).toMatchObject({ outcome: "OPERATOR_CANCELLED", exchanges: [] });
+    expect(pre.ownedCalls).toEqual([]);
+    const mid = harness({ respond: hang });
+    const c1 = new AbortController();
+    const run = mid.collector.enumerate({ anchor: ANCHOR, signal: c1.signal });
+    await vi.advanceTimersByTimeAsync(100);
+    c1.abort();
+    const mr = await mid.settle(run);
+    expect(mr.outcome).toBe("OPERATOR_CANCELLED");
+    expect(mid.ownedCalls).toHaveLength(1);
+
+    // A throwing or regressing clock on the collector's guarded reads (session.now() only; the
+    // session's own internals keep a sound clock).
+    const clockSession = (bad: (n: number, real: number) => number) =>
+      class extends PaperRequestSession {
+        #reads = 0;
+        override now(): number {
+          return bad(++this.#reads, super.now());
+        }
+      };
+    const throwing = harness({
+      SessionClass: clockSession((n, real) => {
+        if (n > 3) throw new Error("clock");
+        return real;
+      }),
+    });
+    const tr = await throwing.settle(throwing.collector.enumerate({ anchor: ANCHOR }));
+    expect(tr.failures[0]).toBe("CLOCK_FAILURE");
+    expect(tr.usable).toBe(false);
+    const regressing = harness({
+      SessionClass: clockSession((n, real) => (n > 3 ? real - 10_000 : real)),
+    });
+    const rr = await regressing.settle(regressing.collector.enumerate({ anchor: ANCHOR }));
+    expect(rr.failures[0]).toBe("CLOCK_FAILURE");
+    const notNumber = harness({
+      SessionClass: clockSession((n, real) => (n > 2 ? Number.NaN : real)),
+    });
+    expect(
+      (await notNumber.settle(notNumber.collector.enumerate({ anchor: ANCHOR }))).failures[0],
+    ).toBe("CLOCK_FAILURE");
+
+    // The session stopping (by another owner) ends the operation.
+    const stopped = harness();
+    const sr = stopped.collector.enumerate({ anchor: ANCHOR });
+    await vi.advanceTimersByTimeAsync(10);
+    stopped.session.stop("OTHER_OWNER_STOPPED");
+    const s = await stopped.settle(sr);
+    expect(["SESSION_STOPPED", "SESSION_REFUSED:REQUEST_SESSION_STOPPED"]).toContain(s.outcome);
+    expect(s.usable).toBe(false);
+
+    // A 429 stops the session (its own rule) and the operation fails without another request.
+    const limited = harness({ respond: () => new Response("busy", { status: 429 }) });
+    const lr = await limited.settle(limited.collector.enumerate({ anchor: ANCHOR }));
+    expect(lr.usable).toBe(false);
+    expect(limited.ownedCalls).toHaveLength(1);
+
+    for (const h of [b, en, hung, pre, mid, throwing, regressing, notNumber, stopped, limited])
+      expect(h.owned.size).toBe(0);
+  });
+
+  it("C12: an owned dispatch that never settles is bounded (CLEANUP_UNSETTLED) and its late completion changes nothing", async () => {
+    let release!: (x: unknown) => void;
+    class HangingSession extends PaperRequestSession {
+      override dispatch(req: PaperRequestDispatch) {
+        return new Promise<never>((resolve) => {
+          release = (x) => resolve(x as never);
+          req.onDispatched?.({
+            seq: 1,
+            lane: "SOLANA_RPC",
+            owner: "FLOW",
+            purpose: req.purpose,
+            requestedIdentity: req.requestedIdentity,
+            jsonRpcId: req.jsonRpcId ?? null,
+            dispatchedAtMs: Date.now(),
+            completedAtMs: null,
+            httpStatus: null,
+            bodyComplete: false,
+            error: null,
+          });
+        });
+      }
+    }
+    const h = harness({ SessionClass: HangingSession });
+    const t0 = Date.now();
+    const r = await h.settle(h.collector.bootstrap(), 20_000);
+    expect(r.failures[0]).toBe("CLEANUP_UNSETTLED");
+    expect(r.decidedAtMs! - t0).toBeLessThanOrEqual(
+      CPMM_HISTORY_LIMITS.bootstrapDeadlineMs + CPMM_HISTORY_LIMITS.cleanupGraceMs,
+    );
+    const snapshot = JSON.stringify(r);
+    // Late completion: evidence and the dispatch result arrive after the decision.
+    h.collector.onExchangeComplete({
+      entry: { ...r.exchanges[0]?.entry, seq: 1 } as never,
+      method: "POST",
+      url: SYNTHETIC_RPC_URL,
+      requestBody: cpmmBootstrapPageBody(SYNTHETIC_POOL, 1),
+      responseHeaders: {},
+      bodyState: "COMPLETE",
+      body: Buffer.from(pageResponse(1, [anchorRec()])),
+      observedBodyBytes: 10,
+      maxResponseBytes: 65_536,
+    });
+    release({ dispatched: true, ok: true, bodyComplete: true, status: 200 });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(JSON.stringify(r)).toBe(snapshot);
+    expect(Object.isFrozen(r)).toBe(true);
+  });
+
+  it("C12: anything settling at or after the deadline is DEADLINE_EXPIRED even if the deadline timer runs late", async () => {
+    const hang = (_body: string, signal: AbortSignal) =>
+      new Promise<Response>((_, reject) =>
+        signal.addEventListener("abort", () => reject(new Error("aborted"))),
+      );
+    const late = harness({
+      respond: hang,
+      timers: {
+        // Owned timers fire a minute late (e.g. a starved event loop); the session's own request
+        // timeout still ends the request at the deadline.
+        setTimeout: (fn, ms) => setTimeout(fn, ms + 60_000),
+        clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+      },
+    });
+    const r = await late.settle(late.collector.bootstrap(), 80_000);
+    expect(r.outcome).toBe("DEADLINE_EXPIRED");
+    expect(r.usable).toBe(false);
+  });
+
+  it("C12a: waiting behind unrelated work is bounded; the queued owned request never dispatches later", async () => {
+    let finishForeign!: () => void;
+    const h = harness({
+      foreign: () =>
+        new Promise<Response>((resolve) => (finishForeign = () => resolve(new Response("{}")))),
+    });
+    const foreign = h.foreign("OTHER_OWNER_SLOW");
+    await vi.advanceTimersByTimeAsync(10);
+    const start = Date.now();
+    const r = await h.settle(
+      h.collector.enumerate({ anchor: ANCHOR, deadlineMs: start + 5_000 }),
+      6_000,
+    );
+    expect(r).toMatchObject({ outcome: "DEADLINE_EXPIRED", usable: false });
+    expect(r.decidedAtMs! - start).toBeLessThanOrEqual(5_000);
+    // The unrelated request completes untouched; the session is still open.
+    finishForeign();
+    expect((await foreign).ok).toBe(true);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(h.session.isOpen()).toBe(true);
+    // The queued owned request was declined, never dispatched.
+    expect(h.ownedCalls).toEqual([]);
+    expect(h.session.getLedgerSince(0).map((e) => e.purpose)).toEqual(["OTHER_OWNER_SLOW"]);
+    const refusals = h.session.getStatus().refusalsByReason;
+    expect(
+      Object.keys(refusals).some((k) => k.startsWith("CPMM_HISTORY_") || k === "CALLER_CANCELLED"),
+    ).toBe(true);
+  });
+
+  it("C12b: the final decision boundary: guarded clock then actual cancellation; earlier failures keep first place", async () => {
+    // A clock read that aborts the caller's signal: the final read happens after cleanup.
+    const controller = new AbortController();
+    let armed = false;
+    const h = harness({
+      clock: () => {
+        if (armed) controller.abort();
+        return Date.now();
+      },
+      timers: {
+        setTimeout: (fn, ms) => setTimeout(fn, ms),
+        clearTimeout: (handle) => {
+          armed = true; // cleanup has started: the next clock read is the boundary read
+          clearTimeout(handle as ReturnType<typeof setTimeout>);
+        },
+      },
+    });
+    const r = await h.settle(h.collector.enumerate({ anchor: ANCHOR, signal: controller.signal }));
+    expect(r.outcome).toBe("OPERATOR_CANCELLED");
+    expect(r.usable).toBe(false);
+    expect(r.evidence?.outcome).toBe("ANCHOR_WITNESSED");
+
+    // Cancellation during cleanup, after an earlier failure: the earlier failure keeps first place.
+    const c2 = new AbortController();
+    const h2 = harness({
+      observe: (e, forward) => (e.entry.seq === 2 ? undefined : forward(e)),
+      timers: {
+        setTimeout: (fn, ms) => setTimeout(fn, ms),
+        clearTimeout: (handle) => {
+          c2.abort();
+          clearTimeout(handle as ReturnType<typeof setTimeout>);
+        },
+      },
+    });
+    const r2 = await h2.settle(h2.collector.enumerate({ anchor: ANCHOR, signal: c2.signal }));
+    expect(r2.failures[0]).toBe("EVIDENCE_MISSING");
+    expect(r2.failures).toContain("OPERATOR_CANCELLED");
+    // The result is immutable afterwards.
+    expect(Object.isFrozen(r2)).toBe(true);
+    expect(Object.isFrozen(r2.failures)).toBe(true);
+  });
+
+  it("C22: an invalid binding or invalid options send nothing", async () => {
+    const bad = harness({ pool: syntheticPoolContext({ ok: false }) });
+    expect(await bad.settle(bad.collector.enumerate({ anchor: ANCHOR }))).toMatchObject({
+      outcome: "POOL_BINDING_REFUSED",
+      exchanges: [],
+    });
+    expect(bad.ownedCalls).toEqual([]);
+    const opts = harness();
+    for (const offset of [0, -1, CPMM_HISTORY_LIMITS.enumerationDeadlineMs + 1, Number.NaN]) {
+      const h = harness();
+      const deadlineMs = Number.isNaN(offset) ? 1.5 : Date.now() + offset;
+      expect(
+        await h.settle(h.collector.enumerate({ anchor: ANCHOR, deadlineMs })),
+        String(deadlineMs),
+      ).toMatchObject({ outcome: "OPTIONS_INVALID" });
+      expect(h.ownedCalls).toEqual([]);
+    }
+    expect(
+      await opts.settle(
+        opts.collector.bootstrap({
+          deadlineMs: Date.now() + CPMM_HISTORY_LIMITS.bootstrapDeadlineMs + 1,
+        }),
+      ),
+    ).toMatchObject({ outcome: "OPTIONS_INVALID" });
+    expect(() => new CpmmWitnessedHistoryCollector({} as never)).toThrow(/CPMM_HISTORY_INIT/);
   });
 });
 

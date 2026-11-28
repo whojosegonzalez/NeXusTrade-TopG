@@ -163,3 +163,48 @@ export const pageExchange = (
     cpmmHistoryPageBody(SYNTHETIC_POOL, id, minContextSlot, before),
     pageResponse(id, records),
   );
+
+/** What a scripted history responder returns for one exact request. */
+export interface SyntheticHistoryScript {
+  readonly cutoffSlot: number;
+  readonly cutoffTime: number | null;
+  readonly bootstrap: readonly SyntheticHistoryRecord[];
+  /** Enumeration pages in order (page 1 has no `before`). */
+  readonly pages: readonly (readonly SyntheticHistoryRecord[])[];
+}
+
+/**
+ * A strict scripted RPC: each request body must equal the exact body the collector should send
+ * for the next expected step, otherwise the responder throws (failing the test). Returns the
+ * response text for the body.
+ */
+export function strictHistoryResponder(script: SyntheticHistoryScript): (body: string) => string {
+  let pageIndex = 0;
+  return (body: string) => {
+    const req = JSON.parse(body) as { id: number; method: string; params: unknown[] };
+    const id = req.id;
+    if (req.method === "getSlot") {
+      if (body !== cpmmCutoffSlotBody(id)) throw new Error(`UNEXPECTED_BODY ${body}`);
+      return scalarResponse(id, script.cutoffSlot);
+    }
+    if (req.method === "getBlockTime") {
+      if (body !== cpmmCutoffBlockTimeBody(script.cutoffSlot, id)) {
+        throw new Error(`UNEXPECTED_BODY ${body}`);
+      }
+      return scalarResponse(id, script.cutoffTime);
+    }
+    if (req.method === "getSignaturesForAddress") {
+      if (body === cpmmBootstrapPageBody(SYNTHETIC_POOL, id)) {
+        return pageResponse(id, script.bootstrap);
+      }
+      const before = pageIndex === 0 ? undefined : script.pages[pageIndex - 1]!.at(-1)!.signature;
+      if (body !== cpmmHistoryPageBody(SYNTHETIC_POOL, id, script.cutoffSlot, before)) {
+        throw new Error(`UNEXPECTED_BODY ${body}`);
+      }
+      const page = script.pages[pageIndex++];
+      if (!page) throw new Error("UNSCRIPTED_PAGE");
+      return pageResponse(id, page);
+    }
+    throw new Error(`UNEXPECTED_METHOD ${req.method}`);
+  };
+}

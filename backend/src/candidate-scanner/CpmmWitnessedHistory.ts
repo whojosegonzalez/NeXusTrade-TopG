@@ -7,8 +7,10 @@
  * - the PURE evidence analyzer: exact request bodies, strict response parsing, the cutoff pair,
  *   witnessed enumeration, slot-based classification and the timestamp/window rules. It has no
  *   clock, transport, timer or callback, so live collection and offline re-analysis agree;
- * - (in a separate commit) the bounded collector that dispatches through an injected
- *   PaperRequestSession.
+ * - the bounded collector that dispatches through an injected PaperRequestSession without
+ *   changing it: sequence-based exchange ownership, exactly-once accounting, no overlapping
+ *   operations, bounded waiting with sticky refusals, owned-only cleanup and a synchronous final
+ *   decision boundary.
  *
  * Everything here is provider-relative evidence. It never establishes cryptographic or production
  * completeness, notification completeness, a quiet window or qualification; those flags are
@@ -20,7 +22,14 @@ import {
   DEFAULT_UNRESOLVED_UNCERTAINTIES,
   type SourceCutoffEvidence,
 } from "./ExactPoolWindowReconciliationEvaluator.js";
-import type { PaperRequestLedgerEntry } from "./PaperRequestSession.js";
+import {
+  PaperRequestSession,
+  type PaperRequestDispatch,
+  type PaperRequestExchange,
+  type PaperRequestExchangeEvidence,
+  type PaperRequestLedgerEntry,
+  type PaperRequestSessionTimers,
+} from "./PaperRequestSession.js";
 import type {
   CpmmAccountingCutoff,
   CpmmSignatureAccountingRecord,
@@ -255,8 +264,17 @@ const isSafeNonNegative = (v: unknown): v is number =>
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === "object" && !Array.isArray(v);
 
+/**
+ * Freezes plain objects and arrays deeply. Typed-array views (response bodies) cannot be frozen;
+ * they are private copies taken once when an exchange is claimed.
+ */
 function deepFreeze<T>(value: T): T {
-  if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
+  if (
+    value !== null &&
+    typeof value === "object" &&
+    !ArrayBuffer.isView(value) &&
+    !Object.isFrozen(value)
+  ) {
     Object.freeze(value);
     for (const key of Object.getOwnPropertyNames(value)) {
       deepFreeze((value as Record<string, unknown>)[key]);
@@ -854,4 +872,608 @@ export function toSourceCutoffEvidence(
     responsePayload: { ...c.blockTimePayload },
     requestContext: { slot: c.slot },
   });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bounded collector (dispatches through an injected PaperRequestSession; never changes it)
+// ---------------------------------------------------------------------------------------------
+
+export interface CpmmWitnessedHistoryCollectorOptions {
+  readonly session: PaperRequestSession;
+  /** The RPC endpoint; may carry credentials, so it is compared but never stored in results. */
+  readonly rpcUrl: string;
+  readonly binding: CpmmAdapterBinding;
+  /** The acquisition-verified pool context (a supplied assertion here). */
+  readonly pool: RaydiumCpmmPoolStateSuccess;
+  /** The acquisition's verified context slot (a supplied assertion; a lower bound only). */
+  readonly acquisitionContextSlot: number;
+  /** Owned timers (deadline, cleanup bound). */
+  readonly timers: PaperRequestSessionTimers;
+}
+
+export interface CpmmHistoryOperationOptions {
+  /** Caller cancellation. */
+  readonly signal?: AbortSignal | undefined;
+  /** Absolute deadline on the session clock; at most the operation's limit after its start. */
+  readonly deadlineMs?: number | undefined;
+}
+
+export interface CpmmEnumerateOptions extends CpmmHistoryOperationOptions {
+  readonly anchor: CpmmAnchorClaim;
+}
+
+/** Usage refusals: the call sent nothing and changed nothing. */
+export type CpmmHistoryUsageRefusal =
+  | "OPERATION_IN_PROGRESS"
+  | "ALREADY_STARTED"
+  | "BOOTSTRAP_AFTER_ENUMERATION"
+  | "OPTIONS_INVALID";
+
+export interface CpmmHistoryOperationResult {
+  readonly operation: "BOOTSTRAP" | "ENUMERATION";
+  /** The first failure, or the analysis outcome when there was none. */
+  readonly outcome: string;
+  /** Every failure in order (append-only; the first cause keeps its place). */
+  readonly failures: readonly string[];
+  readonly exchanges: readonly CpmmHistoryExchange[];
+  readonly bootstrap: CpmmBootstrapAnalysis | null;
+  readonly evidence: CpmmWitnessedHistoryEvidence | null;
+  /** True only for a failure-free ANCHOR_WITNESSED enumeration with the cutoff bound. */
+  readonly usable: boolean;
+  readonly startedAtMs: number | null;
+  readonly decidedAtMs: number | null;
+  readonly nonCertifications: typeof CPMM_HISTORY_NON_CERTIFICATIONS;
+}
+
+interface OwnedSlot {
+  readonly kind: CpmmHistoryRequestKind;
+  readonly url: string;
+  readonly requestBody: string;
+  readonly jsonRpcId: number;
+  readonly maxResponseBytes: number;
+  dispatched: PaperRequestLedgerEntry | null;
+  dispatchDuplicated: boolean;
+  record: CpmmHistoryExchange | null;
+  issue: string | null;
+  /** Set once the owning operation has decided; later evidence never changes a result. */
+  closed: boolean;
+}
+
+const DISPATCH_FIELDS = [
+  "seq",
+  "lane",
+  "owner",
+  "purpose",
+  "requestedIdentity",
+  "jsonRpcId",
+  "dispatchedAtMs",
+] as const;
+const LEDGER_FIELDS = [
+  ...DISPATCH_FIELDS,
+  "completedAtMs",
+  "httpStatus",
+  "bodyComplete",
+  "error",
+] as const;
+
+/** Owned refusal codes; never a session-terminal code, so a refusal never stops the session. */
+const OWNED_REFUSAL = Object.freeze({
+  cancelled: "CPMM_HISTORY_OPERATOR_CANCELLED",
+  deadline: "CPMM_HISTORY_DEADLINE_EXPIRED",
+  closed: "CPMM_HISTORY_OPERATION_CLOSED",
+});
+
+/**
+ * One collector per (session, binding). Wire `onExchangeComplete` into the session at construction,
+ * directly or as one observer of createExchangeObserverFanOut. It never throws and returns nothing.
+ */
+export class CpmmWitnessedHistoryCollector {
+  readonly #session: PaperRequestSession;
+  readonly #rpcUrl: string;
+  readonly #binding: CpmmAdapterBinding;
+  readonly #bindingValid: boolean;
+  readonly #acquisitionContextSlot: number;
+  readonly #timers: PaperRequestSessionTimers;
+  readonly #slots: OwnedSlot[] = [];
+  #dispatchedCount = 0;
+  #inProgress = false;
+  #bootstrapStarted = false;
+  #enumerationStarted = false;
+  #bootstrapResult: CpmmHistoryOperationResult | null = null;
+
+  public constructor(options: CpmmWitnessedHistoryCollectorOptions) {
+    if (!isRecord(options) || !(options.session instanceof PaperRequestSession)) {
+      throw new Error("[CPMM_HISTORY_INIT] session must be a PaperRequestSession");
+    }
+    if (typeof options.rpcUrl !== "string" || options.rpcUrl === "") {
+      throw new Error("[CPMM_HISTORY_INIT] rpcUrl is required");
+    }
+    const t = options.timers;
+    if (
+      !isRecord(t) ||
+      typeof t.setTimeout !== "function" ||
+      typeof t.clearTimeout !== "function"
+    ) {
+      throw new Error("[CPMM_HISTORY_INIT] timers are required");
+    }
+    this.#session = options.session;
+    this.#rpcUrl = options.rpcUrl;
+    this.#binding = Object.freeze({
+      poolAddress: String(options.binding?.poolAddress),
+      candidateMint: String(options.binding?.candidateMint),
+    });
+    this.#bindingValid = validateCpmmHistoryBinding(options.binding, options.pool);
+    this.#acquisitionContextSlot = options.acquisitionContextSlot;
+    this.#timers = t;
+  }
+
+  /** The session's exchange observer for this collector. Never throws; returns nothing. */
+  public readonly onExchangeComplete = (evidence: PaperRequestExchangeEvidence): void => {
+    try {
+      this.#observe(evidence);
+    } catch {
+      // An observer never affects the exchange; ownership problems surface in the result.
+    }
+  };
+
+  #observe(evidence: PaperRequestExchangeEvidence): void {
+    const seq = evidence?.entry?.seq;
+    const slot = this.#slots.find((s) => s.dispatched !== null && s.dispatched.seq === seq);
+    if (!slot || slot.closed) return; // Unrelated owners, or late evidence after the decision.
+    if (slot.record !== null || slot.issue === "EVIDENCE_DUPLICATED") {
+      slot.issue = "EVIDENCE_DUPLICATED";
+      return;
+    }
+    const dispatched = slot.dispatched!;
+    const mismatch = DISPATCH_FIELDS.find((k) => evidence.entry[k] !== dispatched[k]);
+    if (mismatch) {
+      slot.issue ??= `EVIDENCE_ENTRY_MISMATCH:${mismatch}`;
+      return;
+    }
+    const body = evidence.body;
+    if (
+      evidence.method !== "POST" ||
+      evidence.url !== slot.url ||
+      evidence.requestBody !== slot.requestBody ||
+      evidence.maxResponseBytes !== slot.maxResponseBytes ||
+      (body !== null && (!Buffer.isBuffer(body) || body.length > slot.maxResponseBytes))
+    ) {
+      slot.issue ??= "EVIDENCE_BODY_MISMATCH";
+      return;
+    }
+    slot.record = deepFreeze({
+      kind: slot.kind,
+      entry: { ...evidence.entry },
+      requestBody: slot.requestBody,
+      bodyState: evidence.bodyState,
+      body: body === null ? null : Buffer.from(body),
+      observedBodyBytes: evidence.observedBodyBytes,
+      maxResponseBytes: evidence.maxResponseBytes,
+    });
+  }
+
+  /** At most one head page (1 request, 10,000 ms); never chained into the enumeration. */
+  public bootstrap(options: CpmmHistoryOperationOptions = {}): Promise<CpmmHistoryOperationResult> {
+    const refused = this.#usage("BOOTSTRAP");
+    if (refused) return Promise.resolve(refused);
+    this.#bootstrapStarted = true;
+    return this.#operate(
+      "BOOTSTRAP",
+      options,
+      CPMM_HISTORY_LIMITS.bootstrapDeadlineMs,
+      async (op) => {
+        const r = await op.request("BOOTSTRAP_PAGE", (id) =>
+          cpmmBootstrapPageBody(this.#binding.poolAddress, id),
+        );
+        if ("failure" in r) return op.fail(r.failure);
+        op.exchanges.push(r.exchange);
+        op.setBootstrap(analyzeCpmmBootstrap(this.#binding, r.exchange));
+      },
+    ).then((result) => {
+      this.#bootstrapResult = result;
+      return result;
+    });
+  }
+
+  /** Cutoff pair then at most 3 pages (5 requests, 30,000 ms). */
+  public enumerate(options: CpmmEnumerateOptions): Promise<CpmmHistoryOperationResult> {
+    const refused = this.#usage("ENUMERATION");
+    if (refused) return Promise.resolve(refused);
+    this.#enumerationStarted = true;
+    return this.#operate(
+      "ENUMERATION",
+      options,
+      CPMM_HISTORY_LIMITS.enumerationDeadlineMs,
+      async (op) => {
+        const anchor = options?.anchor;
+        if (anchor?.source === "BOOTSTRAP_PAGE") {
+          const b = this.#bootstrapResult?.bootstrap;
+          const settled =
+            b?.outcome === "BOOTSTRAP_ANCHOR" &&
+            this.#bootstrapResult?.failures.length === 0 &&
+            b.anchor !== null &&
+            b.anchor.source === "BOOTSTRAP_PAGE" &&
+            b.anchor.bootstrapSeq === anchor.bootstrapSeq &&
+            b.anchor.signature === anchor.signature &&
+            b.anchor.slot === anchor.slot &&
+            b.anchor.blockTimeSec === anchor.blockTimeSec;
+          if (!settled) return op.fail("ANCHOR_SOURCE_NOT_SETTLED");
+        }
+        for (;;) {
+          const step = analyzeCpmmEnumeration({
+            binding: this.#binding,
+            anchor,
+            acquisitionContextSlot: this.#acquisitionContextSlot,
+            exchanges: op.exchanges,
+          });
+          if (step.status === "FINAL") return op.setEvidence(step.evidence);
+          const next = step.next;
+          const build =
+            next.kind === "CUTOFF_SLOT"
+              ? (id: number) => cpmmCutoffSlotBody(id)
+              : next.kind === "CUTOFF_BLOCK_TIME"
+                ? (id: number) => cpmmCutoffBlockTimeBody(next.slot, id)
+                : (id: number) =>
+                    cpmmHistoryPageBody(
+                      this.#binding.poolAddress,
+                      id,
+                      next.minContextSlot,
+                      next.before,
+                    );
+          const r = await op.request(next.kind, build);
+          if ("failure" in r) return op.fail(r.failure);
+          op.exchanges.push(r.exchange);
+        }
+      },
+    );
+  }
+
+  #usage(operation: "BOOTSTRAP" | "ENUMERATION"): CpmmHistoryOperationResult | null {
+    const refusal: CpmmHistoryUsageRefusal | null = this.#inProgress
+      ? "OPERATION_IN_PROGRESS"
+      : operation === "BOOTSTRAP" && this.#enumerationStarted
+        ? "BOOTSTRAP_AFTER_ENUMERATION"
+        : (operation === "BOOTSTRAP" ? this.#bootstrapStarted : this.#enumerationStarted)
+          ? "ALREADY_STARTED"
+          : null;
+    if (refusal === null) return null;
+    return deepFreeze({
+      operation,
+      outcome: refusal,
+      failures: [refusal],
+      exchanges: [],
+      bootstrap: null,
+      evidence: null,
+      usable: false,
+      startedAtMs: null,
+      decidedAtMs: null,
+      nonCertifications: CPMM_HISTORY_NON_CERTIFICATIONS,
+    });
+  }
+
+  async #operate(
+    operation: "BOOTSTRAP" | "ENUMERATION",
+    options: CpmmHistoryOperationOptions,
+    limitMs: number,
+    body: (op: OperationContext) => Promise<void>,
+  ): Promise<CpmmHistoryOperationResult> {
+    this.#inProgress = true;
+    const session = this.#session;
+    const timers = this.#timers;
+    const failures: string[] = [];
+    const fail = (code: string): void => {
+      if (!failures.includes(code)) failures.push(code);
+    };
+    const exchanges: CpmmHistoryExchange[] = [];
+    const ownSlots: OwnedSlot[] = [];
+    let bootstrap: CpmmBootstrapAnalysis | null = null;
+    let evidence: CpmmWitnessedHistoryEvidence | null = null;
+
+    // Guarded clock: safe integers that never regress.
+    let lastMs: number | null = null;
+    const readClock = (): number | null => {
+      let v: unknown;
+      try {
+        v = session.now();
+      } catch {
+        v = undefined;
+      }
+      if (typeof v !== "number" || !Number.isSafeInteger(v) || (lastMs !== null && v < lastMs)) {
+        fail("CLOCK_FAILURE");
+        return null;
+      }
+      lastMs = v;
+      return v;
+    };
+
+    const signal: AbortSignal | undefined = isRecord(options)
+      ? (options.signal as AbortSignal | undefined)
+      : undefined;
+    // Re-read on every use: the caller may abort at any point.
+    const callerAborted = (): boolean => signal?.aborted === true;
+    const startedAtMs = readClock();
+    const ledgerStart = session.getLedgerLength();
+    const deadlineMs =
+      startedAtMs === null
+        ? null
+        : options?.deadlineMs === undefined
+          ? startedAtMs + limitMs
+          : options.deadlineMs;
+    if (
+      startedAtMs !== null &&
+      (typeof deadlineMs !== "number" ||
+        !Number.isSafeInteger(deadlineMs) ||
+        deadlineMs <= startedAtMs ||
+        deadlineMs > startedAtMs + limitMs ||
+        (signal !== undefined && !(signal instanceof AbortSignal)))
+    ) {
+      fail("OPTIONS_INVALID");
+    }
+
+    // Interruption is tracked by cause: operator cancellation and deadline expiry are failures;
+    // the intentional cleanup abort below is not, so ordinary cleanup preserves success.
+    const own = new AbortController();
+    let operatorCancelled = false;
+    let deadlineExpired = false;
+    let stopQueueWait: (() => void) | null = null;
+    let cleanupBound: (() => void) | null = null;
+    const interrupt = () => {
+      own.abort();
+      stopQueueWait?.();
+    };
+    const onCancel = () => {
+      operatorCancelled = true;
+      interrupt();
+      // An in-flight owned request gets at most the cleanup grace to settle.
+      cleanupBound?.();
+    };
+    const timerHandles: unknown[] = [];
+    let unsettledResolve: (() => void) | null = null;
+    const unsettled = new Promise<"UNSETTLED">((resolve) => {
+      unsettledResolve = () => resolve("UNSETTLED");
+    });
+    let cleanupBoundArmed = false;
+    cleanupBound = () => {
+      if (cleanupBoundArmed) return;
+      cleanupBoundArmed = true;
+      timerHandles.push(
+        timers.setTimeout(() => unsettledResolve?.(), CPMM_HISTORY_LIMITS.cleanupGraceMs),
+      );
+    };
+
+    const request = async (
+      kind: CpmmHistoryRequestKind,
+      build: (id: number) => string,
+    ): Promise<{ exchange: CpmmHistoryExchange } | { failure: string }> => {
+      if (operatorCancelled || callerAborted()) return { failure: "OPERATOR_CANCELLED" };
+      if (deadlineExpired) return { failure: "DEADLINE_EXPIRED" };
+      if (this.#dispatchedCount >= CPMM_HISTORY_LIMITS.instanceMaxRequests) {
+        return { failure: "INSTANCE_CEILING_REACHED" };
+      }
+      const now = readClock();
+      if (now === null) return { failure: "CLOCK_FAILURE" };
+      if (now >= deadlineMs!) {
+        deadlineExpired = true;
+        return { failure: "DEADLINE_EXPIRED" };
+      }
+      const id = session.nextJsonRpcId();
+      const maxResponseBytes =
+        kind === "PAGE" || kind === "BOOTSTRAP_PAGE"
+          ? CPMM_HISTORY_LIMITS.pageMaxResponseBytes
+          : CPMM_HISTORY_LIMITS.cutoffMaxResponseBytes;
+      const slot: OwnedSlot = {
+        kind,
+        url: this.#rpcUrl,
+        requestBody: build(id),
+        jsonRpcId: id,
+        maxResponseBytes,
+        dispatched: null,
+        dispatchDuplicated: false,
+        record: null,
+        issue: null,
+        closed: false,
+      };
+      this.#slots.push(slot);
+      ownSlots.push(slot);
+      // Sticky: once set, the session declines this queued request whenever it reaches it.
+      let sticky: string | null = null;
+      const ownedRefusal = (): string | null => {
+        if (sticky) return sticky;
+        if (operatorCancelled || callerAborted()) return OWNED_REFUSAL.cancelled;
+        if (deadlineExpired) return OWNED_REFUSAL.deadline;
+        return null;
+      };
+      const queue = new Promise<{ refused: string }>((resolve) => {
+        stopQueueWait = () => {
+          if (slot.dispatched) return; // In flight: the abort settles it (bounded below).
+          sticky = operatorCancelled ? OWNED_REFUSAL.cancelled : OWNED_REFUSAL.deadline;
+          resolve({ refused: sticky });
+        };
+      });
+      const remaining = Math.max(1, deadlineMs! - now);
+      const dispatch: PaperRequestDispatch = {
+        lane: CPMM_HISTORY_LANE,
+        owner: CPMM_HISTORY_OWNER,
+        purpose: CPMM_HISTORY_PURPOSES[kind],
+        requestedIdentity: this.#binding.poolAddress,
+        url: this.#rpcUrl,
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: slot.requestBody,
+        jsonRpcId: id,
+        timeoutMs: Math.min(CPMM_HISTORY_LIMITS.requestTimeoutMs, remaining),
+        maxResponseBytes,
+        refusal: ownedRefusal,
+        waitSignals: [own.signal],
+        linkSignals: () => [own.signal],
+        onDispatched: (entry) => {
+          const copy = Object.freeze({ ...entry });
+          if (slot.dispatched !== null || this.#slots.some((s) => s.dispatched?.seq === copy.seq)) {
+            slot.dispatchDuplicated = true;
+            if (slot.dispatched !== null) return;
+          }
+          slot.dispatched = copy;
+          this.#dispatchedCount++;
+        },
+      };
+      const complete = session.dispatch(dispatch).then(
+        (exchange) => ({ exchange }),
+        () => ({ refused: "DISPATCH_EXCEPTION" }),
+      );
+      let settled: { exchange: PaperRequestExchange } | { refused: string } | "UNSETTLED";
+      try {
+        settled = await Promise.race([queue, complete, unsettled]);
+      } finally {
+        stopQueueWait = null;
+      }
+      if (settled === "UNSETTLED") return { failure: "CLEANUP_UNSETTLED" };
+      if ("refused" in settled) {
+        return {
+          failure:
+            settled.refused === OWNED_REFUSAL.cancelled
+              ? "OPERATOR_CANCELLED"
+              : settled.refused === OWNED_REFUSAL.deadline
+                ? "DEADLINE_EXPIRED"
+                : settled.refused,
+        };
+      }
+      const x = settled.exchange;
+      // Anything settling at or after the absolute deadline, or after a cancellation, counts as
+      // that interruption, whatever the transport reported.
+      const settledAt = readClock();
+      if (operatorCancelled || callerAborted()) return { failure: "OPERATOR_CANCELLED" };
+      if (settledAt === null) return { failure: "CLOCK_FAILURE" };
+      if (deadlineExpired || settledAt >= deadlineMs!) {
+        deadlineExpired = true;
+        return { failure: "DEADLINE_EXPIRED" };
+      }
+      if (!x.dispatched) {
+        const code = x.error ?? "UNKNOWN";
+        if (code === OWNED_REFUSAL.cancelled || code === "CALLER_CANCELLED") {
+          return { failure: operatorCancelled ? "OPERATOR_CANCELLED" : "DEADLINE_EXPIRED" };
+        }
+        if (code === OWNED_REFUSAL.deadline) return { failure: "DEADLINE_EXPIRED" };
+        if (code === "REQUEST_SESSION_STOPPED") return { failure: "SESSION_STOPPED" };
+        return { failure: `SESSION_REFUSED:${code}` };
+      }
+      if (x.error === "REQUEST_ABORTED") {
+        if (operatorCancelled) return { failure: "OPERATOR_CANCELLED" };
+        if (deadlineExpired) return { failure: "DEADLINE_EXPIRED" };
+        if (session.getStopReason() !== null) return { failure: "SESSION_STOPPED" };
+      }
+      if (slot.dispatchDuplicated) return { failure: "DISPATCH_RECORD_DUPLICATED" };
+      if (slot.issue) return { failure: slot.issue };
+      if (slot.record === null) return { failure: "EVIDENCE_MISSING" };
+      return { exchange: slot.record };
+    };
+
+    try {
+      if (failures.length > 0) {
+        // OPTIONS_INVALID or CLOCK_FAILURE at start: nothing is sent.
+      } else if (!this.#bindingValid) {
+        fail("POOL_BINDING_REFUSED");
+      } else if (callerAborted()) {
+        operatorCancelled = true;
+        fail("OPERATOR_CANCELLED");
+      } else {
+        signal?.addEventListener("abort", onCancel, { once: true });
+        timerHandles.push(
+          timers.setTimeout(
+            () => {
+              deadlineExpired = true;
+              interrupt();
+            },
+            Math.max(0, deadlineMs! - startedAtMs!),
+          ),
+        );
+        // Nothing owned outlives the deadline by more than the cleanup grace.
+        timerHandles.push(
+          timers.setTimeout(
+            () => unsettledResolve?.(),
+            Math.max(0, deadlineMs! - startedAtMs!) + CPMM_HISTORY_LIMITS.cleanupGraceMs,
+          ),
+        );
+        await body({
+          exchanges,
+          request,
+          fail,
+          setBootstrap: (b) => (bootstrap = b),
+          setEvidence: (e) => (evidence = e),
+        });
+      }
+    } catch {
+      fail("COLLECTOR_EXCEPTION");
+    } finally {
+      // Cleanup affects owned work only: own timers, own listener, own controller. The session is
+      // never stopped and other owners' requests are never touched.
+      for (const h of timerHandles) {
+        try {
+          timers.clearTimeout(h);
+        } catch {
+          fail("CLEANUP_FAILED");
+        }
+      }
+      try {
+        signal?.removeEventListener("abort", onCancel);
+      } catch {
+        fail("CLEANUP_FAILED");
+      }
+      own.abort(); // Intentional: releases any owned wait; never counted as a cancellation.
+      for (const s of ownSlots) s.closed = true;
+    }
+
+    // Final decision boundary, synchronous from here on.
+    // 1. Ledger and evidence reads: each owned seq exactly once in dispatch records, claimed
+    //    exchanges and the final session ledger. Unrelated entries are permitted.
+    const ledger = session.getLedgerSince(ledgerStart);
+    for (const s of ownSlots) {
+      if (s.dispatchDuplicated) fail("DISPATCH_RECORD_DUPLICATED");
+      if (s.dispatched === null) continue;
+      const matches = ledger.filter((e) => e.seq === s.dispatched!.seq);
+      if (matches.length === 0) fail("LEDGER_ENTRY_MISSING");
+      else if (matches.length > 1) fail("LEDGER_ENTRY_DUPLICATED");
+      else if (s.record === null) {
+        if (!failures.includes("CLEANUP_UNSETTLED")) fail("EVIDENCE_MISSING");
+      } else if (LEDGER_FIELDS.some((k) => matches[0]![k] !== s.record!.entry[k])) {
+        fail("LEDGER_EVIDENCE_MISMATCH");
+      }
+    }
+    // 2. One guarded clock read.
+    const decidedAtMs = readClock();
+    // 3. The actual cancellation state, not a cached flag alone.
+    if (operatorCancelled || callerAborted()) fail("OPERATOR_CANCELLED");
+    // 4. The immutable result, with no further await or callback-capable operation.
+    const finalEvidence = evidence as CpmmWitnessedHistoryEvidence | null;
+    const finalBootstrap = bootstrap as CpmmBootstrapAnalysis | null;
+    const outcome =
+      failures[0] ??
+      (operation === "BOOTSTRAP"
+        ? (finalBootstrap?.outcome ?? "NOT_COMPLETED")
+        : (finalEvidence?.outcome ?? "NOT_COMPLETED"));
+    const result: CpmmHistoryOperationResult = deepFreeze({
+      operation,
+      outcome,
+      failures: [...failures],
+      exchanges: [...exchanges],
+      bootstrap: finalBootstrap,
+      evidence: finalEvidence,
+      usable: failures.length === 0 && finalEvidence?.usable === true,
+      startedAtMs,
+      decidedAtMs,
+      nonCertifications: CPMM_HISTORY_NON_CERTIFICATIONS,
+    });
+    this.#inProgress = false;
+    return result;
+  }
+}
+
+interface OperationContext {
+  readonly exchanges: CpmmHistoryExchange[];
+  readonly request: (
+    kind: CpmmHistoryRequestKind,
+    build: (id: number) => string,
+  ) => Promise<{ exchange: CpmmHistoryExchange } | { failure: string }>;
+  readonly fail: (code: string) => void;
+  readonly setBootstrap: (b: CpmmBootstrapAnalysis) => void;
+  readonly setEvidence: (e: CpmmWitnessedHistoryEvidence) => void;
 }
