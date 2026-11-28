@@ -208,3 +208,33 @@ export function strictHistoryResponder(script: SyntheticHistoryScript): (body: s
     throw new Error(`UNEXPECTED_METHOD ${req.method}`);
   };
 }
+
+/** A legitimate bounded-reader overflow: exactly the cap retained, more observed. */
+export function asOverflow(
+  x: CpmmHistoryExchange,
+  observed = x.maxResponseBytes + 1,
+): CpmmHistoryExchange {
+  const body = Buffer.alloc(x.maxResponseBytes, 0x20);
+  return {
+    ...x,
+    entry: { ...x.entry, bodyComplete: false, error: "RESPONSE_TOO_LARGE" },
+    bodyState: "PARTIAL_OVERFLOW",
+    body,
+    observedBodyBytes: observed,
+  };
+}
+
+/** A legitimate unread response (timeout, abort, network error): no body, an error recorded. */
+export function asNotRead(
+  x: CpmmHistoryExchange,
+  error = "REQUEST_TIMED_OUT",
+  httpStatus: number | null = null,
+): CpmmHistoryExchange {
+  return {
+    ...x,
+    entry: { ...x.entry, bodyComplete: false, error, httpStatus },
+    bodyState: "NOT_READ",
+    body: null,
+    observedBodyBytes: null,
+  };
+}

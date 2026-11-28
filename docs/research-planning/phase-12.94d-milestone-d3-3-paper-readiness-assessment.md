@@ -12546,4 +12546,13 @@ Validation would follow the established practice: each run under an external 60 
 - cleanup of owned work only;
 - a final decision boundary: guarded clock read, actual cancellation check, then an immutable result with no further `await`.
 
-The `minContextSlot` and `-32016` behaviour is recorded as specification evidence from Agave `27e36edc8ae4a2af48a75fdfdda74b5e369b15c3`, without any claim about the provider's version. Implementation remains pending review of the revised contract.
+The `minContextSlot` and `-32016` behaviour is recorded as specification evidence from Agave `27e36edc8ae4a2af48a75fdfdda74b5e369b15c3`, without any claim about the provider's version.
+
+**Implementation status**: implemented locally on `codex/step7-slice1-history` and pending independent review; not merged or pushed. The commits are `a8dd60a` (analyzer), `a783255` (collector) and `0f58328` (pin paths), plus a review-fix commit. That commit adds:
+
+- a deadline recheck at the final decision boundary, so the cleanup grace never extends the time in which success is allowed;
+- validation of response accounting against the request-kind caps and the accepted bounded reader;
+- validation of exchange chronology and pacing;
+- retention of every claimed exchange for audit, with unclaimed dispatches listed explicitly.
+
+Implementation notes and limitations are in contract §13. Tests are synthetic and offline only; nothing has been run against a provider, and all qualification flags remain `false`.

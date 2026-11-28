@@ -23,6 +23,7 @@ import {
   type SourceCutoffEvidence,
 } from "./ExactPoolWindowReconciliationEvaluator.js";
 import {
+  MIN_SOLANA_RPC_PACING_MS,
   PaperRequestSession,
   type PaperRequestDispatch,
   type PaperRequestExchange,
@@ -209,6 +210,7 @@ export type CpmmEnumerationOutcome =
   | "ANCHOR_NOT_BEFORE_CUTOFF"
   | "ANCHOR_INVALID"
   | "CUTOFF_FAILED"
+  | "EXCHANGE_INVALID"
   | "NOT_COMPLETED";
 
 export type CpmmCutoffOutcome =
@@ -358,6 +360,79 @@ function requestMatches(
   );
 }
 
+/** The response cap each request kind is dispatched with. */
+const capFor = (kind: CpmmHistoryRequestKind): number =>
+  kind === "PAGE" || kind === "BOOTSTRAP_PAGE"
+    ? CPMM_HISTORY_LIMITS.pageMaxResponseBytes
+    : CPMM_HISTORY_LIMITS.cutoffMaxResponseBytes;
+const isHttpStatusLike = (v: unknown): v is number => isSafeNonNegative(v) && v <= 999;
+
+/**
+ * The accepted bounded reader's accounting (PaperRequestSession over readBoundedStream), checked
+ * before any body is parsed: the request-kind cap; COMPLETE holds the whole body within the cap
+ * with the observed count equal to its length; PARTIAL_OVERFLOW retains exactly the cap after
+ * observing more; NOT_READ holds neither a body nor a count and records an error.
+ */
+function accountingValid(x: CpmmHistoryExchange): boolean {
+  const e = x.entry;
+  const cap = capFor(x.kind);
+  if (x.maxResponseBytes !== cap) return false;
+  switch (x.bodyState) {
+    case "COMPLETE":
+      return (
+        Buffer.isBuffer(x.body) &&
+        x.body.length <= cap &&
+        x.observedBodyBytes === x.body.length &&
+        e.bodyComplete === true &&
+        e.error === null &&
+        isHttpStatusLike(e.httpStatus)
+      );
+    case "PARTIAL_OVERFLOW":
+      return (
+        Buffer.isBuffer(x.body) &&
+        x.body.length === cap &&
+        isSafeNonNegative(x.observedBodyBytes) &&
+        x.observedBodyBytes > cap &&
+        e.bodyComplete === false &&
+        e.error === "RESPONSE_TOO_LARGE" &&
+        isHttpStatusLike(e.httpStatus)
+      );
+    case "NOT_READ":
+      return (
+        x.body === null &&
+        x.observedBodyBytes === null &&
+        e.bodyComplete === false &&
+        typeof e.error === "string" &&
+        e.error !== "" &&
+        (e.httpStatus === null || isHttpStatusLike(e.httpStatus))
+      );
+    default:
+      return false;
+  }
+}
+
+/**
+ * Accounting, then chronology: safe non-negative timestamps with completion at or after dispatch;
+ * after the operation's previous exchange, dispatch at or after its completion (the requests are
+ * sequential) and at least MIN_SOLANA_RPC_PACING_MS after its dispatch. Sequence numbers alone do
+ * not establish chronology. Equality is allowed at each boundary.
+ */
+function exchangeIntegrity(
+  x: CpmmHistoryExchange,
+  previous: CpmmHistoryExchange | null,
+): "ACCOUNTING_INVALID" | "CHRONOLOGY_INVALID" | "PACING_INVALID" | null {
+  if (!accountingValid(x)) return "ACCOUNTING_INVALID";
+  const d = x.entry.dispatchedAtMs;
+  const c = x.entry.completedAtMs;
+  if (!isSafeNonNegative(d) || !isSafeNonNegative(c) || c < d) return "CHRONOLOGY_INVALID";
+  if (previous !== null) {
+    // The previous exchange already passed this check, so its completion is a number.
+    if (d < previous.entry.completedAtMs!) return "CHRONOLOGY_INVALID";
+    if (d - previous.entry.dispatchedAtMs < MIN_SOLANA_RPC_PACING_MS) return "PACING_INVALID";
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Binding and anchor claims
 // ---------------------------------------------------------------------------------------------
@@ -448,7 +523,8 @@ export type CpmmBootstrapOutcome =
   | "HTTP_ERROR"
   | "RESPONSE_LIMIT_EXCEEDED"
   | "TRANSPORT_ERROR"
-  | "REQUEST_MISMATCH";
+  | "REQUEST_MISMATCH"
+  | "EXCHANGE_INVALID";
 
 export interface CpmmBootstrapAnalysis {
   readonly outcome: CpmmBootstrapOutcome;
@@ -475,6 +551,8 @@ export function analyzeCpmmBootstrap(
   ) {
     return done("REQUEST_MISMATCH", "BOOTSTRAP_PAGE");
   }
+  const integrity = exchangeIntegrity(exchange, null);
+  if (integrity) return done("EXCHANGE_INVALID", integrity);
   const transport = transportFailure(exchange);
   if (transport) return done(transport, exchange.entry.error);
   const analysis = analyzePoolActivityResponse(exchange.body!, exchange.entry.jsonRpcId as number);
@@ -599,6 +677,8 @@ export function analyzeCpmmEnumeration(input: CpmmEnumerationInput): CpmmEnumera
   if (!requestMatches(slotX, "CUTOFF_SLOT", binding, cpmmCutoffSlotBody)) {
     return cutoffFailure("INVALID_SOURCE_CUTOFF", "CUTOFF_SLOT_REQUEST_MISMATCH");
   }
+  const slotIntegrity = exchangeIntegrity(slotX, null);
+  if (slotIntegrity) return cutoffFailure("INVALID_SOURCE_CUTOFF", `CUTOFF_SLOT:${slotIntegrity}`);
   const slotTransport = transportFailure(slotX);
   if (slotTransport) return cutoffFailure("CUTOFF_UNAVAILABLE", slotTransport);
   const slotParse = parseScalarResponse(slotX.body!, slotX.entry.jsonRpcId as number);
@@ -623,6 +703,10 @@ export function analyzeCpmmEnumeration(input: CpmmEnumerationInput): CpmmEnumera
   ) {
     return cutoffFailure("INVALID_SOURCE_CUTOFF", "BLOCK_TIME_REQUEST_NOT_BOUND_TO_SLOT");
   }
+  const timeIntegrity = exchangeIntegrity(timeX, slotX);
+  if (timeIntegrity) {
+    return cutoffFailure("INVALID_SOURCE_CUTOFF", `CUTOFF_BLOCK_TIME:${timeIntegrity}`);
+  }
   const timeTransport = transportFailure(timeX);
   if (timeTransport) return cutoffFailure("CUTOFF_UNAVAILABLE", timeTransport);
   const timeParse = parseScalarResponse(timeX.body!, timeX.entry.jsonRpcId as number);
@@ -633,8 +717,6 @@ export function analyzeCpmmEnumeration(input: CpmmEnumerationInput): CpmmEnumera
   if (timeParse.value === null) return cutoffFailure("MISSING_SOURCE_CUTOFF", "BLOCK_TIME_NULL");
   if (!isValidBlockTime(timeParse.value))
     return cutoffFailure("INVALID_SOURCE_CUTOFF", "BLOCK_TIME_INVALID");
-  if (timeX.entry.completedAtMs === null)
-    return cutoffFailure("INVALID_SOURCE_CUTOFF", "BLOCK_TIME_NOT_COMPLETED");
   cutoff = {
     slot: cutoffSlot,
     blockTimeSec: timeParse.value,
@@ -645,7 +727,8 @@ export function analyzeCpmmEnumeration(input: CpmmEnumerationInput): CpmmEnumera
       id: timeX.entry.jsonRpcId as number,
       result: timeParse.value,
     },
-    retrievedAtMs: timeX.entry.completedAtMs,
+    // Non-null: the chronology check above.
+    retrievedAtMs: timeX.entry.completedAtMs!,
   };
   cutoffOutcome = "CUTOFF_BOUND";
 
@@ -681,6 +764,8 @@ export function analyzeCpmmEnumeration(input: CpmmEnumerationInput): CpmmEnumera
       return final("CUTOFF_FAILED", "PAGE_DISPATCHED_BEFORE_CUTOFF");
     }
     pagesQueried++;
+    const pageIntegrity = exchangeIntegrity(pageX, exchanges[1 + k]!);
+    if (pageIntegrity) return final("EXCHANGE_INVALID", `PAGE_${k + 1}:${pageIntegrity}`);
     const transport = transportFailure(pageX);
     if (transport) return final(transport, pageX.entry.error);
     const analysis = analyzePoolActivityResponse(pageX.body!, pageX.entry.jsonRpcId as number);
@@ -909,13 +994,34 @@ export type CpmmHistoryUsageRefusal =
   | "BOOTSTRAP_AFTER_ENUMERATION"
   | "OPTIONS_INVALID";
 
+/** An owned dispatch with no claimed exchange at the decision (audit; never usable evidence). */
+export interface CpmmUnclaimedDispatch {
+  readonly kind: CpmmHistoryRequestKind;
+  readonly seq: number;
+  readonly jsonRpcId: number;
+  readonly dispatchedAtMs: number;
+  /**
+   * NOT_SETTLED: the session had not completed it when the operation decided (genuinely
+   * unsettled); EVIDENCE_NOT_CLAIMED: it completed but no exchange evidence was claimed; otherwise
+   * the claim issue (EVIDENCE_ENTRY_MISMATCH:<field> or EVIDENCE_BODY_MISMATCH).
+   */
+  readonly reason: string;
+}
+
 export interface CpmmHistoryOperationResult {
   readonly operation: "BOOTSTRAP" | "ENUMERATION";
   /** The first failure, or the analysis outcome when there was none. */
   readonly outcome: string;
   /** Every failure in order (append-only; the first cause keeps its place). */
   readonly failures: readonly string[];
+  /**
+   * Every owned exchange claimed before the decision, once each, in dispatch order: including
+   * those a failure, cancellation or deadline kept the analysis from using. Audit evidence only;
+   * the operation is usable only when `usable` is true.
+   */
   readonly exchanges: readonly CpmmHistoryExchange[];
+  /** Owned dispatches with no claimed exchange at the decision, in dispatch order. */
+  readonly unclaimedDispatches: readonly CpmmUnclaimedDispatch[];
   readonly bootstrap: CpmmBootstrapAnalysis | null;
   readonly evidence: CpmmWitnessedHistoryEvidence | null;
   /** True only for a failure-free ANCHOR_WITNESSED enumeration with the cutoff bound. */
@@ -1142,6 +1248,7 @@ export class CpmmWitnessedHistoryCollector {
       outcome: refusal,
       failures: [refusal],
       exchanges: [],
+      unclaimedDispatches: [],
       bootstrap: null,
       evidence: null,
       usable: false,
@@ -1233,6 +1340,7 @@ export class CpmmWitnessedHistoryCollector {
       unsettledResolve = () => resolve("UNSETTLED");
     });
     let cleanupBoundArmed = false;
+    let ran = false;
     cleanupBound = () => {
       if (cleanupBoundArmed) return;
       cleanupBoundArmed = true;
@@ -1376,6 +1484,7 @@ export class CpmmWitnessedHistoryCollector {
         operatorCancelled = true;
         fail("OPERATOR_CANCELLED");
       } else {
+        ran = true;
         signal?.addEventListener("abort", onCancel, { once: true });
         timerHandles.push(
           timers.setTimeout(
@@ -1424,12 +1533,30 @@ export class CpmmWitnessedHistoryCollector {
 
     // Final decision boundary, synchronous from here on.
     // 1. Ledger and evidence reads: each owned seq exactly once in dispatch records, claimed
-    //    exchanges and the final session ledger. Unrelated entries are permitted.
+    //    exchanges and the final session ledger. Unrelated entries are permitted. Every claimed
+    //    exchange is retained for audit; every dispatch without one is listed explicitly.
     const ledger = session.getLedgerSince(ledgerStart);
+    const retained: CpmmHistoryExchange[] = [];
+    const unclaimed: CpmmUnclaimedDispatch[] = [];
     for (const s of ownSlots) {
       if (s.dispatchDuplicated) fail("DISPATCH_RECORD_DUPLICATED");
       if (s.dispatched === null) continue;
       const matches = ledger.filter((e) => e.seq === s.dispatched!.seq);
+      if (s.record !== null) {
+        retained.push(s.record);
+      } else {
+        unclaimed.push({
+          kind: s.kind,
+          seq: s.dispatched.seq,
+          jsonRpcId: s.jsonRpcId,
+          dispatchedAtMs: s.dispatched.dispatchedAtMs,
+          reason:
+            s.issue ??
+            (matches.length > 0 && matches.every((e) => e.completedAtMs !== null)
+              ? "EVIDENCE_NOT_CLAIMED"
+              : "NOT_SETTLED"),
+        });
+      }
       if (matches.length === 0) fail("LEDGER_ENTRY_MISSING");
       else if (matches.length > 1) fail("LEDGER_ENTRY_DUPLICATED");
       else if (s.record === null) {
@@ -1442,7 +1569,12 @@ export class CpmmWitnessedHistoryCollector {
     const decidedAtMs = readClock();
     // 3. The actual cancellation state, not a cached flag alone.
     if (operatorCancelled || callerAborted()) fail("OPERATOR_CANCELLED");
-    // 4. The immutable result, with no further await or callback-capable operation.
+    // 4. The deadline, against the same read: success is allowed only strictly before it, so the
+    //    cleanup grace bounds cleanup and never extends the period in which success is allowed.
+    if (ran && (deadlineExpired || (decidedAtMs !== null && decidedAtMs >= deadlineMs!))) {
+      fail("DEADLINE_EXPIRED");
+    }
+    // 5. The immutable result, with no further await or callback-capable operation.
     const finalEvidence = evidence as CpmmWitnessedHistoryEvidence | null;
     const finalBootstrap = bootstrap as CpmmBootstrapAnalysis | null;
     const outcome =
@@ -1454,7 +1586,8 @@ export class CpmmWitnessedHistoryCollector {
       operation,
       outcome,
       failures: [...failures],
-      exchanges: [...exchanges],
+      exchanges: retained,
+      unclaimedDispatches: unclaimed,
       bootstrap: finalBootstrap,
       evidence: finalEvidence,
       usable: failures.length === 0 && finalEvidence?.usable === true,

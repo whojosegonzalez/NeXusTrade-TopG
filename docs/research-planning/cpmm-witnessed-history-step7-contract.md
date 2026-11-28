@@ -1,6 +1,6 @@
 # CPMM Witnessed History and On-Chain Cutoff: Step 7 Slice 1 Implementation Contract
 
-**Status**: Contract for review, before any implementation. Revised after review (§11 records the accepted decisions). It turns the design-only proposal in assessment §8.38.31 into an implementation-ready contract and resolves its open points against the APIs at `ca35ebf6b4c9744b5ee339979b529785e769def8`. It authorizes no implementation, request, operator command, credential load or live run. All qualification flags remain `false`; CPMM stays excluded from admission.
+**Status**: Contract, revised after review; implemented locally and pending independent review (§12, §13). Revised after review (§11 records the accepted decisions). It turns the design-only proposal in assessment §8.38.31 into an implementation-ready contract and resolves its open points against the APIs at `ca35ebf6b4c9744b5ee339979b529785e769def8`. It authorizes no implementation, request, operator command, credential load or live run. All qualification flags remain `false`; CPMM stays excluded from admission.
 
 ## 0. Scope
 
@@ -277,4 +277,46 @@ The pin accepts **additions** by exact path only; there is no exact-blob mechani
 
 ## 12. Status
 
-Implementation of `CpmmWitnessedHistory.ts` remains pending review of this revised contract. Nothing here authorizes a request, a credential load or live execution, and all qualification flags remain `false`.
+**Implemented locally, pending independent review; not merged or pushed.** Branch `codex/step7-slice1-history` holds four commits:
+
+- the pure analyzer (`a8dd60a`);
+- the bounded collector (`a783255`);
+- the exact runner-pin paths (`0f58328`);
+- a review-fix commit for the four blockers found on `0f58328` (§13).
+
+Every test is synthetic and offline. No provider request, credential load, operator command or live run has been made or is authorized. All qualification flags remain `false`, and CPMM stays excluded from admission.
+
+## 13. Implementation notes and limitations (slice 1)
+
+**As implemented**, where this differs from or adds to the contract text above:
+
+- **Decision boundary order** (§2.4, as clarified in review): the ledger and evidence reads come first, then one guarded clock read, then the actual cancellation state, then the deadline against that same clock read, then the frozen result. There is no `await` after cleanup.
+- **Deadline at the boundary** (review blocker 1): success is possible only if the boundary clock read is strictly before the operation's absolute deadline. A read at or after it adds `DEADLINE_EXPIRED`. The 5,000 ms cleanup grace bounds cleanup only; it never extends the time in which success is allowed. Earlier failures keep first place.
+- **Response accounting** (review blocker 2): before any body is parsed, the pure analyzer checks every bootstrap, cutoff and page exchange against what the accepted bounded reader (`PaperRequestSession` over `readBoundedStream`) can produce. Any other shape is `ACCOUNTING_INVALID`:
+  - `maxResponseBytes` equals the request kind's cap (65,536 bytes for pages and the bootstrap, 4,096 for `getSlot` and `getBlockTime`);
+  - `COMPLETE`: a `Buffer` within the cap, `observedBodyBytes` equal to its length, `bodyComplete` true, no error and a status;
+  - `PARTIAL_OVERFLOW`: exactly the cap retained, more than the cap observed, `bodyComplete` false and `RESPONSE_TOO_LARGE`;
+  - `NOT_READ`: no body and no count, `bodyComplete` false and a recorded error.
+
+  Legitimate overflow still gives `RESPONSE_LIMIT_EXCEEDED`, unread responses give `TRANSPORT_ERROR` or `HTTP_ERROR`, and an empty `COMPLETE` body reaches the parser.
+
+- **Chronology** (review blocker 3): each exchange's timestamps must be safe non-negative integers, with completion at or after dispatch. Each exchange after the first must be dispatched at or after the previous exchange's completion (the requests are sequential), and at least `MIN_SOLANA_RPC_PACING_MS` (2,500 ms) after the previous dispatch. Equality is allowed at each boundary. A violation is `CHRONOLOGY_INVALID` or `PACING_INVALID`. Increasing sequence numbers alone are not accepted as chronology. The page-before-cutoff rule keeps its own detail, `PAGE_DISPATCHED_BEFORE_CUTOFF`.
+- **Where these failures appear**:
+  - on the cutoff pair: `CUTOFF_FAILED` with `INVALID_SOURCE_CUTOFF` and detail `CUTOFF_SLOT:<code>` or `CUTOFF_BLOCK_TIME:<code>`;
+  - on a page: the new outcome `EXCHANGE_INVALID` with detail `PAGE_<k>:<code>`;
+  - on the bootstrap: `EXCHANGE_INVALID` with the bare code.
+- **Retention** (review blocker 4): `result.exchanges` holds every owned exchange claimed before the decision, once each and in dispatch order. That includes exchanges that cancellation, the deadline or another failure kept the analysis from using. They are audit evidence only: `usable` stays false whenever there is a failure. `result.unclaimedDispatches` lists each owned dispatch without a claimed exchange, as `{ kind, seq, jsonRpcId, dispatchedAtMs, reason }`, where the reason is one of:
+  - `NOT_SETTLED`: the session ledger had not completed it at the decision, so the evidence is genuinely unsettled;
+  - `EVIDENCE_NOT_CLAIMED`: it completed but nothing was claimed;
+  - the claim issue (`EVIDENCE_ENTRY_MISMATCH:<field>` or `EVIDENCE_BODY_MISMATCH`).
+
+  Queued requests that were never dispatched appear in neither list.
+
+**Limitations** (unchanged by the fixes unless stated):
+
+- **Internal consistency only.** The accounting and chronology checks confirm that a record is consistent with the accepted reader and the session clock. They cannot prove that the bytes or timestamps are what a provider actually sent. When exchanges are re-analyzed offline they are supplied evidence.
+- **Pacing floor.** The pacing check uses the 2,500 ms floor, not a larger pacing a session might be configured with. Spacing between the bootstrap and the enumeration is not checked by the pure analyzer, because the two are analyzed separately. The session still enforces lane pacing at dispatch.
+- **Loose status check.** The accounting check requires an integer HTTP status from 0 to 999, not a specific status class. The transport classes above still decide the outcome.
+- **Not sealed.** Retained exchanges are in-memory copies only: nothing is sealed, persisted, logged or credential-scanned in this slice (slice 2).
+- **Two accepted mutation survivors** carry over from `a783255`: "usable ignores the cutoff outcome" in the analyzer, and "no sticky refusal" in the collector. Both were judged equivalent under the current call paths.
+- **Never run against a provider.** The collector has run only against synthetic scripted fetches with fake timers.

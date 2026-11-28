@@ -51,6 +51,8 @@ import {
   SYNTHETIC_MINT,
   SYNTHETIC_POOL,
   SYNTHETIC_RPC_URL,
+  asNotRead,
+  asOverflow,
   blockTimeExchange,
   bootstrapExchange,
   errorResponse,
@@ -370,28 +372,24 @@ describe("CpmmWitnessedHistory analyzer (pure)", () => {
   it("C15: transport classes for cutoff and pages (overflow, not read, non-200)", () => {
     const [s, t] = cutoffPair();
     const p = pageExchange(12, 3, S_C, MIXED_PAGE);
-    const overflow = { bodyState: "PARTIAL_OVERFLOW" as const };
-    const notRead = { bodyState: "NOT_READ" as const, body: null, observedBodyBytes: null };
-    expect(finalOf([withExchange(s!, overflow), t!, p])).toMatchObject({
+    // Legitimate bounded-reader shapes (see R2 for accounting that the reader cannot produce).
+    expect(finalOf([asOverflow(s!), t!, p])).toMatchObject({
       cutoffOutcome: "CUTOFF_UNAVAILABLE",
       detail: "RESPONSE_LIMIT_EXCEEDED",
     });
-    expect(finalOf([s!, withExchange(t!, notRead), p])).toMatchObject({
+    expect(finalOf([s!, asNotRead(t!), p])).toMatchObject({
       cutoffOutcome: "CUTOFF_UNAVAILABLE",
       detail: "TRANSPORT_ERROR",
     });
-    expect(finalOf([s!, t!, withExchange(p, overflow)]).outcome).toBe("RESPONSE_LIMIT_EXCEEDED");
-    expect(finalOf([s!, t!, withExchange(p, notRead)]).outcome).toBe("TRANSPORT_ERROR");
+    expect(finalOf([s!, t!, asOverflow(p)]).outcome).toBe("RESPONSE_LIMIT_EXCEEDED");
+    expect(finalOf([s!, t!, asNotRead(p)]).outcome).toBe("TRANSPORT_ERROR");
     expect(
-      finalOf([
-        s!,
-        t!,
-        withExchange(p, { entry: { ...p.entry, httpStatus: 500, bodyComplete: false } }),
-      ]).outcome,
+      finalOf([s!, t!, withExchange(p, { entry: { ...p.entry, httpStatus: 500 } })]).outcome,
     ).toBe("HTTP_ERROR");
-    expect(
-      finalOf([s!, t!, withExchange(p, { entry: { ...p.entry, error: "REQUEST_ABORTED" } })]),
-    ).toMatchObject({ outcome: "TRANSPORT_ERROR", detail: "REQUEST_ABORTED" });
+    expect(finalOf([s!, t!, asNotRead(p, "REQUEST_ABORTED")])).toMatchObject({
+      outcome: "TRANSPORT_ERROR",
+      detail: "REQUEST_ABORTED",
+    });
   });
 
   it("C13: pages use the unchanged activity analyzer; -32016 is CONTEXT_SLOT_NOT_REACHED", () => {
@@ -714,10 +712,9 @@ describe("CpmmWitnessedHistory analyzer (pure)", () => {
         ),
       ),
     ).toMatchObject({ outcome: "RPC_ERROR", detail: "RPC_ERROR:-32000" });
-    expect(
-      analyzeCpmmBootstrap(SYNTHETIC_BINDING, withExchange(x, { bodyState: "PARTIAL_OVERFLOW" }))
-        .outcome,
-    ).toBe("RESPONSE_LIMIT_EXCEEDED");
+    expect(analyzeCpmmBootstrap(SYNTHETIC_BINDING, asOverflow(x)).outcome).toBe(
+      "RESPONSE_LIMIT_EXCEEDED",
+    );
     // The bootstrap anchor is then witnessed by the enumeration exactly like any claim.
     expect(
       finalOf([...cutoffPair(), pageExchange(12, 3, S_C, MIXED_PAGE)], b.anchor!).outcome,
@@ -1329,7 +1326,13 @@ describe("CpmmWitnessedHistory collector (bounded, offline)", () => {
     });
     const r = await late.settle(late.collector.bootstrap(), 80_000);
     expect(r.outcome).toBe("DEADLINE_EXPIRED");
+    expect(r.failures).toEqual(["DEADLINE_EXPIRED"]);
     expect(r.usable).toBe(false);
+    // The exchange that settled at the deadline is retained for audit but never analyzed.
+    expect(r.bootstrap).toBeNull();
+    expect(r.exchanges.map((x) => [x.entry.seq, x.entry.error])).toEqual([
+      [1, "REQUEST_TIMED_OUT"],
+    ]);
   });
 
   it("C12a: waiting behind unrelated work is bounded; the queued owned request never dispatches later", async () => {
@@ -1417,7 +1420,7 @@ describe("CpmmWitnessedHistory collector (bounded, offline)", () => {
       expect(
         await h.settle(h.collector.enumerate({ anchor: ANCHOR, deadlineMs })),
         String(deadlineMs),
-      ).toMatchObject({ outcome: "OPTIONS_INVALID" });
+      ).toMatchObject({ outcome: "OPTIONS_INVALID", failures: ["OPTIONS_INVALID"] });
       expect(h.ownedCalls).toEqual([]);
     }
     expect(
@@ -1467,4 +1470,458 @@ describe("CpmmWitnessedHistory optional local regression", () => {
       });
     },
   );
+});
+
+// ---------------------------------------------------------------------------------------------
+// Review regressions on 0f58328 (R1-R4): each failed on that baseline before its fix.
+// ---------------------------------------------------------------------------------------------
+
+const PAGE_CAP = CPMM_HISTORY_LIMITS.pageMaxResponseBytes;
+const CUTOFF_CAP = CPMM_HISTORY_LIMITS.cutoffMaxResponseBytes;
+/** Whitespace-pads a COMPLETE response to `size` bytes (still valid JSON), observed count updated. */
+const padTo = (x: CpmmHistoryExchange, size: number): CpmmHistoryExchange => {
+  const text = x.body!.toString("utf8");
+  const body = Buffer.from(text + " ".repeat(size - text.length), "utf8");
+  return { ...x, body, observedBodyBytes: body.length };
+};
+const entryOf = (
+  x: CpmmHistoryExchange,
+  over: Partial<CpmmHistoryExchange["entry"]>,
+): CpmmHistoryExchange => ({ ...x, entry: { ...x.entry, ...over } });
+const HAPPY_PATH = () => [...cutoffPair(), pageExchange(12, 3, S_C, MIXED_PAGE)];
+const POSITION_DETAIL = ["CUTOFF_SLOT", "CUTOFF_BLOCK_TIME", "PAGE_1", "PAGE_2"] as const;
+const replaceAt = (i: number, f: (x: CpmmHistoryExchange) => CpmmHistoryExchange) =>
+  HAPPY_PATH().map((x, j) => (j === i ? f(x) : x));
+const expectIntegrityFailure = (
+  e: CpmmWitnessedHistoryEvidence,
+  i: number,
+  code: string,
+  label: string,
+) => {
+  expect(e.usable, label).toBe(false);
+  if (i < 2) {
+    expect(e, label).toMatchObject({
+      outcome: "CUTOFF_FAILED",
+      cutoffOutcome: "INVALID_SOURCE_CUTOFF",
+      detail: `${POSITION_DETAIL[i]}:${code}`,
+    });
+  } else {
+    expect(e, label).toMatchObject({
+      outcome: "EXCHANGE_INVALID",
+      cutoffOutcome: "CUTOFF_BOUND",
+      detail: `${POSITION_DETAIL[i]}:${code}`,
+    });
+  }
+};
+
+describe("CpmmWitnessedHistory review regressions (pure analyzer)", () => {
+  it("R2: response accounting is validated against the request-kind cap and the bounded reader before parsing", () => {
+    expect(finalOf(HAPPY_PATH()).usable).toBe(true);
+    const tampers: [string, (x: CpmmHistoryExchange) => CpmmHistoryExchange][] = [
+      ["observedBodyBytes 0 on a nonempty COMPLETE body", (x) => ({ ...x, observedBodyBytes: 0 })],
+      ["observedBodyBytes null on COMPLETE", (x) => ({ ...x, observedBodyBytes: null })],
+      ["observed count off by one", (x) => ({ ...x, observedBodyBytes: x.body!.length + 1 })],
+      ["maxResponseBytes 1", (x) => ({ ...x, maxResponseBytes: 1 })],
+      [
+        "the other kind cap",
+        (x) => ({
+          ...x,
+          maxResponseBytes:
+            x.kind === "CUTOFF_SLOT" || x.kind === "CUTOFF_BLOCK_TIME" ? PAGE_CAP : CUTOFF_CAP,
+        }),
+      ],
+      ["padded beyond the kind cap, observed updated", (x) => padTo(x, x.maxResponseBytes + 1)],
+      ["COMPLETE with bodyComplete false", (x) => entryOf(x, { bodyComplete: false })],
+      ["COMPLETE with a recorded error", (x) => entryOf(x, { error: "REQUEST_ABORTED" })],
+      ["COMPLETE without a status", (x) => entryOf(x, { httpStatus: null })],
+      ["PARTIAL_OVERFLOW observed within the cap", (x) => asOverflow(x, x.maxResponseBytes)],
+      [
+        "PARTIAL_OVERFLOW retaining less than the cap",
+        (x) => ({ ...asOverflow(x), body: Buffer.alloc(x.maxResponseBytes - 1, 0x20) }),
+      ],
+      [
+        "PARTIAL_OVERFLOW marked bodyComplete",
+        (x) => entryOf(asOverflow(x), { bodyComplete: true }),
+      ],
+      ["NOT_READ carrying a body", (x) => ({ ...asNotRead(x), body: x.body })],
+      ["NOT_READ carrying an observed count", (x) => ({ ...asNotRead(x), observedBodyBytes: 0 })],
+      ["NOT_READ without an error", (x) => entryOf(asNotRead(x), { error: null })],
+      ["a body that is not a Buffer", (x) => ({ ...x, body: new Uint8Array(x.body!) as never })],
+    ];
+    for (let i = 0; i < 3; i++) {
+      for (const [label, f] of tampers) {
+        expectIntegrityFailure(
+          finalOf(replaceAt(i, f)),
+          i,
+          "ACCOUNTING_INVALID",
+          `${POSITION_DETAIL[i]}: ${label}`,
+        );
+      }
+    }
+
+    // Bootstrap exchanges are held to the same accounting.
+    const boot = bootstrapExchange(1, 1, [anchorRec()]);
+    expect(analyzeCpmmBootstrap(SYNTHETIC_BINDING, boot).outcome).toBe("BOOTSTRAP_ANCHOR");
+    for (const [label, f] of tampers) {
+      expect(analyzeCpmmBootstrap(SYNTHETIC_BINDING, f(boot)), label).toMatchObject({
+        outcome: "EXCHANGE_INVALID",
+        detail: "ACCOUNTING_INVALID",
+        anchor: null,
+      });
+    }
+
+    // Legitimate controls: a COMPLETE body exactly at the cap, an empty COMPLETE body, a
+    // bounded-reader overflow, and unread responses keep their transport classes.
+    expect(finalOf(replaceAt(0, (x) => padTo(x, CUTOFF_CAP))).usable).toBe(true);
+    expect(finalOf(replaceAt(1, (x) => padTo(x, CUTOFF_CAP))).usable).toBe(true);
+    expect(finalOf(replaceAt(2, (x) => padTo(x, PAGE_CAP))).usable).toBe(true);
+    expect(analyzeCpmmBootstrap(SYNTHETIC_BINDING, padTo(boot, PAGE_CAP)).outcome).toBe(
+      "BOOTSTRAP_ANCHOR",
+    );
+    const empty = (x: CpmmHistoryExchange) => ({
+      ...x,
+      body: Buffer.alloc(0),
+      observedBodyBytes: 0,
+    });
+    expect(finalOf(replaceAt(0, empty))).toMatchObject({
+      cutoffOutcome: "INVALID_SOURCE_CUTOFF",
+      detail: "NOT_JSON",
+    });
+    for (let i = 0; i < 2; i++) {
+      expect(finalOf(replaceAt(i, (x) => asOverflow(x))), `overflow ${i}`).toMatchObject({
+        outcome: "CUTOFF_FAILED",
+        cutoffOutcome: "CUTOFF_UNAVAILABLE",
+        detail: "RESPONSE_LIMIT_EXCEEDED",
+      });
+      expect(finalOf(replaceAt(i, (x) => asNotRead(x))), `not read ${i}`).toMatchObject({
+        cutoffOutcome: "CUTOFF_UNAVAILABLE",
+        detail: "TRANSPORT_ERROR",
+      });
+      expect(
+        finalOf(replaceAt(i, (x) => asNotRead(x, "HTTP_429_RECEIVED", 429))),
+        `429 ${i}`,
+      ).toMatchObject({ cutoffOutcome: "CUTOFF_UNAVAILABLE", detail: "HTTP_ERROR" });
+    }
+    expect(finalOf(replaceAt(2, (x) => asOverflow(x, PAGE_CAP + 10_000))).outcome).toBe(
+      "RESPONSE_LIMIT_EXCEEDED",
+    );
+    expect(finalOf(replaceAt(2, (x) => asNotRead(x, "REQUEST_ABORTED")))).toMatchObject({
+      outcome: "TRANSPORT_ERROR",
+      detail: "REQUEST_ABORTED",
+    });
+    expect(finalOf(replaceAt(2, (x) => asNotRead(x, "RESPONSE_TOO_LARGE", 200))).outcome).toBe(
+      "TRANSPORT_ERROR",
+    );
+    expect(finalOf(replaceAt(2, (x) => entryOf(x, { httpStatus: 500 }))).outcome).toBe(
+      "HTTP_ERROR",
+    );
+    expect(analyzeCpmmBootstrap(SYNTHETIC_BINDING, asOverflow(boot)).outcome).toBe(
+      "RESPONSE_LIMIT_EXCEEDED",
+    );
+    expect(analyzeCpmmBootstrap(SYNTHETIC_BINDING, asNotRead(boot)).outcome).toBe(
+      "TRANSPORT_ERROR",
+    );
+  });
+
+  it("R3: chronology: timestamp ranges, dispatch/completion order, sequential dependencies and pacing", () => {
+    const [s0, t0, p0] = HAPPY_PATH() as [
+      CpmmHistoryExchange,
+      CpmmHistoryExchange,
+      CpmmHistoryExchange,
+    ];
+    const at = (x: CpmmHistoryExchange, dispatchedAtMs: number, completedAtMs: number | null) =>
+      entryOf(x, { dispatchedAtMs, completedAtMs });
+    // The reviewed reproductions.
+    expectIntegrityFailure(
+      finalOf([entryOf(s0, { completedAtMs: t0.entry.dispatchedAtMs + 1 }), t0, p0]),
+      1,
+      "CHRONOLOGY_INVALID",
+      "getSlot completed after getBlockTime was dispatched",
+    );
+    expectIntegrityFailure(
+      finalOf([s0, entryOf(t0, { completedAtMs: -1 }), p0]),
+      1,
+      "CHRONOLOGY_INVALID",
+      "getBlockTime completedAtMs -1",
+    );
+    // Ranges and per-exchange order.
+    const own: [string, number, (x: CpmmHistoryExchange) => CpmmHistoryExchange][] = [
+      ["negative dispatch", 0, (x) => at(x, -1, 5)],
+      ["fractional dispatch", 0, (x) => at(x, 1.5, 200)],
+      ["unsafe completion", 0, (x) => at(x, 100, Number.MAX_SAFE_INTEGER + 2)],
+      [
+        "completion before dispatch",
+        0,
+        (x) => entryOf(x, { completedAtMs: x.entry.dispatchedAtMs - 1 }),
+      ],
+      ["not completed", 0, (x) => entryOf(x, { completedAtMs: null })],
+      ["block time not completed", 1, (x) => entryOf(x, { completedAtMs: null })],
+      [
+        "page completion before dispatch",
+        2,
+        (x) => entryOf(x, { completedAtMs: x.entry.dispatchedAtMs - 1 }),
+      ],
+      ["page not completed", 2, (x) => entryOf(x, { completedAtMs: null })],
+      ["page completion NaN", 2, (x) => entryOf(x, { completedAtMs: Number.NaN })],
+    ];
+    for (const [label, i, f] of own) {
+      expectIntegrityFailure(finalOf(replaceAt(i, f)), i, "CHRONOLOGY_INVALID", label);
+    }
+    // Increasing sequence numbers alone do not establish chronology: getBlockTime dispatched
+    // before getSlot was.
+    expectIntegrityFailure(
+      finalOf([s0, at(t0, s0.entry.dispatchedAtMs - 3_000, s0.entry.dispatchedAtMs - 2_900), p0]),
+      1,
+      "CHRONOLOGY_INVALID",
+      "dispatched before its predecessor",
+    );
+    // Pacing between consecutive owned dispatches (MIN_SOLANA_RPC_PACING_MS).
+    const tFast = at(t0, s0.entry.dispatchedAtMs + 2_499, s0.entry.dispatchedAtMs + 2_600);
+    expectIntegrityFailure(finalOf([s0, tFast, p0]), 1, "PACING_INVALID", "block time pacing");
+    const pFast = at(p0, t0.entry.dispatchedAtMs + 2_499, t0.entry.dispatchedAtMs + 2_600);
+    expectIntegrityFailure(finalOf([s0, t0, pFast]), 2, "PACING_INVALID", "page pacing");
+    // A later page dispatched before the previous page completed.
+    const p1 = pageExchange(12, 3, S_C, fullPage(999, 100));
+    const p2 = pageExchange(13, 4, S_C, [anchorRec()], fullPage(999, 100).at(-1)!.signature);
+    expect(finalOf([s0, t0, p1, p2]).usable).toBe(true);
+    expectIntegrityFailure(
+      finalOf([s0, t0, entryOf(p1, { completedAtMs: p2.entry.dispatchedAtMs + 1 }), p2]),
+      3,
+      "CHRONOLOGY_INVALID",
+      "page 2 before page 1 completed",
+    );
+    // The page-before-cutoff rule keeps its own detail.
+    expect(
+      finalOf([s0, t0, entryOf(p0, { dispatchedAtMs: t0.entry.completedAtMs! - 1 })]),
+    ).toMatchObject({ outcome: "CUTOFF_FAILED", detail: "PAGE_DISPATCHED_BEFORE_CUTOFF" });
+
+    // Legitimate equality boundaries: completion equal to dispatch, the next dispatch equal to
+    // the previous completion, and spacing exactly the pacing minimum.
+    const d = 50_000;
+    const eq = finalOf([
+      at(s0, d, d + 2_500),
+      at(t0, d + 2_500, d + 2_500),
+      at(p0, d + 5_000, d + 5_000),
+    ]);
+    expect(eq.usable).toBe(true);
+    expect(eq.cutoff?.retrievedAtMs).toBe(d + 2_500);
+    expect(finalOf([at(s0, 0, 0), at(t0, 2_500, 2_600), at(p0, 5_000, 5_100)]).usable).toBe(true);
+    // Bootstrap chronology.
+    const boot = bootstrapExchange(1, 1, [anchorRec()]);
+    for (const f of [
+      (x: CpmmHistoryExchange) => entryOf(x, { completedAtMs: -1 }),
+      (x: CpmmHistoryExchange) => entryOf(x, { completedAtMs: null }),
+      (x: CpmmHistoryExchange) => entryOf(x, { dispatchedAtMs: -5, completedAtMs: 0 }),
+    ]) {
+      expect(analyzeCpmmBootstrap(SYNTHETIC_BINDING, f(boot))).toMatchObject({
+        outcome: "EXCHANGE_INVALID",
+        detail: "CHRONOLOGY_INVALID",
+        anchor: null,
+      });
+    }
+    expect(
+      analyzeCpmmBootstrap(
+        SYNTHETIC_BINDING,
+        entryOf(boot, { completedAtMs: boot.entry.dispatchedAtMs }),
+      ).outcome,
+    ).toBe("BOOTSTRAP_ANCHOR");
+  });
+});
+
+describe("CpmmWitnessedHistory review regressions (collector)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ now: 1_000_000, toFake: ["Date", "setTimeout", "clearTimeout"] });
+  });
+  afterEach(() => {
+    for (const s of harnessSessions.splice(0)) s.stop("TEST_CLEANUP");
+    vi.useRealTimers();
+  });
+
+  /** A harness whose clock jumps to `decideAt` when the collector's cleanup clears its timers. */
+  const cleanupJump = (decideAt: number, extra: HarnessConfig = {}) => {
+    let skew = 0;
+    return harness({
+      ...extra,
+      clock: () => Date.now() + skew,
+      timers: {
+        setTimeout: (fn, ms) => setTimeout(fn, ms),
+        clearTimeout: (handle) => {
+          skew = decideAt - Date.now();
+          clearTimeout(handle as ReturnType<typeof setTimeout>);
+        },
+      },
+    });
+  };
+
+  it("R1: the deadline is rechecked at the final decision boundary; cleanup grace never extends success", async () => {
+    expect(Date.now()).toBe(1_000_000);
+    const h = cleanupJump(1_030_001);
+    const r = await h.settle(h.collector.enumerate({ anchor: ANCHOR, deadlineMs: 1_030_000 }));
+    expect(h.ownedCalls).toHaveLength(3);
+    expect(r.startedAtMs).toBe(1_000_000);
+    expect(r.decidedAtMs).toBe(1_030_001);
+    expect(r.evidence?.outcome).toBe("ANCHOR_WITNESSED");
+    expect(r).toMatchObject({ outcome: "DEADLINE_EXPIRED", failures: ["DEADLINE_EXPIRED"] });
+    expect(r.usable).toBe(false);
+  });
+
+  it("R1: a decision exactly at the deadline has expired; one just before it has not", async () => {
+    const start = Date.now();
+    const at = cleanupJump(start + 30_000);
+    const r = await at.settle(
+      at.collector.enumerate({ anchor: ANCHOR, deadlineMs: start + 30_000 }),
+    );
+    expect(r).toMatchObject({ outcome: "DEADLINE_EXPIRED", usable: false });
+    const start2 = Date.now();
+    const before = cleanupJump(start2 + 29_999);
+    const ok = await before.settle(
+      before.collector.enumerate({ anchor: ANCHOR, deadlineMs: start2 + 30_000 }),
+    );
+    expect(ok).toMatchObject({ outcome: "ANCHOR_WITNESSED", failures: [], usable: true });
+    expect(ok.decidedAtMs).toBe(start2 + 29_999);
+    // Bootstrap: the same boundary rule against its own deadline.
+    const start3 = Date.now();
+    const b = cleanupJump(start3 + 10_001);
+    expect(await b.settle(b.collector.bootstrap())).toMatchObject({
+      outcome: "DEADLINE_EXPIRED",
+      usable: false,
+    });
+  });
+
+  it("R1: an earlier failure keeps first place when the deadline also passes during cleanup", async () => {
+    const start = Date.now();
+    const h = cleanupJump(start + 30_001, {
+      observe: (e, forward) => (e.entry.seq === 2 ? undefined : forward(e)),
+    });
+    const r = await h.settle(h.collector.enumerate({ anchor: ANCHOR, deadlineMs: start + 30_000 }));
+    expect(r.failures[0]).toBe("EVIDENCE_MISSING");
+    expect(r.failures).toContain("DEADLINE_EXPIRED");
+    expect(r.outcome).toBe("EVIDENCE_MISSING");
+    expect(r.usable).toBe(false);
+  });
+
+  it("R4: claimed dispatched exchanges are retained when cancellation prevents success", async () => {
+    const c = new AbortController();
+    const h = harness({
+      observe: (e, forward) => {
+        forward(e);
+        if (e.entry.seq === 1) c.abort();
+      },
+    });
+    const r = await h.settle(h.collector.enumerate({ anchor: ANCHOR, signal: c.signal }));
+    expect(r.outcome).toBe("OPERATOR_CANCELLED");
+    expect(r.usable).toBe(false);
+    expect(h.fetchFn).toHaveBeenCalledTimes(1);
+    expect(h.session.getLedgerSince(0).map((e) => e.seq)).toEqual([1]);
+    expect(r.exchanges.map((x) => [x.kind, x.entry.seq, x.bodyState])).toEqual([
+      ["CUTOFF_SLOT", 1, "COMPLETE"],
+    ]);
+    expect(r.exchanges[0]!.requestBody).toBe(cpmmCutoffSlotBody(1));
+    expect(r.exchanges[0]!.body?.toString("utf8")).toBe(scalarResponse(1, S_C));
+    expect(r.unclaimedDispatches).toEqual([]);
+    expect(Object.isFrozen(r.exchanges[0])).toBe(true);
+  });
+
+  it("R4: claimed exchanges are retained when the deadline prevents success", async () => {
+    const start = Date.now();
+    let skew = 0;
+    const h = harness({
+      clock: () => Date.now() + skew,
+      observe: (e, forward) => {
+        forward(e);
+        if (e.entry.seq === 2) skew = start + 30_000 - Date.now();
+      },
+    });
+    const r = await h.settle(h.collector.enumerate({ anchor: ANCHOR, deadlineMs: start + 30_000 }));
+    expect(r).toMatchObject({ outcome: "DEADLINE_EXPIRED", usable: false });
+    expect(h.ownedCalls).toHaveLength(2);
+    expect(r.exchanges.map((x) => [x.kind, x.entry.seq])).toEqual([
+      ["CUTOFF_SLOT", 1],
+      ["CUTOFF_BLOCK_TIME", 2],
+    ]);
+    expect(r.unclaimedDispatches).toEqual([]);
+  });
+
+  it("R4: dispatched but unclaimed or unsettled evidence is explicit, never silently dropped or duplicated", async () => {
+    // Evidence never forwarded, then cancellation: the dispatch is listed as not claimed.
+    const c = new AbortController();
+    const h = harness({
+      observe: (e) => {
+        if (e.entry.seq === 1) c.abort();
+      },
+    });
+    const r = await h.settle(h.collector.enumerate({ anchor: ANCHOR, signal: c.signal }));
+    expect(r.failures).toEqual(["OPERATOR_CANCELLED", "EVIDENCE_MISSING"]);
+    expect(r.exchanges).toEqual([]);
+    expect(r.unclaimedDispatches).toEqual([
+      {
+        kind: "CUTOFF_SLOT",
+        seq: 1,
+        jsonRpcId: 1,
+        dispatchedAtMs: h.session.getLedgerSince(0)[0]!.dispatchedAtMs,
+        reason: "EVIDENCE_NOT_CLAIMED",
+      },
+    ]);
+    expect(r.usable).toBe(false);
+
+    // Duplicated evidence: the first claim is retained once; the issue is explicit.
+    const dup = harness({
+      observe: (e, forward) => {
+        forward(e);
+        if (e.entry.seq === 1) forward(e);
+      },
+    });
+    const d = await dup.settle(dup.collector.enumerate({ anchor: ANCHOR }));
+    expect(d.failures[0]).toBe("EVIDENCE_DUPLICATED");
+    expect(d.exchanges.map((x) => x.entry.seq)).toEqual([1]);
+    expect(d.unclaimedDispatches).toEqual([]);
+
+    // A forged claim (body mismatch): nothing is claimed and the claim issue is the reason.
+    const forged = harness({
+      observe: (e, forward) =>
+        forward(e.entry.seq === 1 ? { ...e, requestBody: cpmmCutoffSlotBody(99) } : e),
+    });
+    const f = await forged.settle(forged.collector.enumerate({ anchor: ANCHOR }));
+    expect(f.failures[0]).toBe("EVIDENCE_BODY_MISMATCH");
+    expect(f.exchanges).toEqual([]);
+    expect(f.unclaimedDispatches.map((u) => [u.seq, u.reason])).toEqual([
+      [1, "EVIDENCE_BODY_MISMATCH"],
+    ]);
+
+    // A completed run retains every owned exchange exactly once, in dispatch order.
+    const ok = harness();
+    const o = await ok.settle(ok.collector.enumerate({ anchor: ANCHOR }));
+    expect(o.usable).toBe(true);
+    expect(o.exchanges.map((x) => x.entry.seq)).toEqual([1, 2, 3]);
+    expect(o.unclaimedDispatches).toEqual([]);
+
+    // Genuinely unsettled: the dispatch never settled before the bounded decision.
+    class HangingSession extends PaperRequestSession {
+      override dispatch(req: PaperRequestDispatch) {
+        return new Promise<never>(() => {
+          req.onDispatched?.({
+            seq: 1,
+            lane: "SOLANA_RPC",
+            owner: "FLOW",
+            purpose: req.purpose,
+            requestedIdentity: req.requestedIdentity,
+            jsonRpcId: req.jsonRpcId ?? null,
+            dispatchedAtMs: Date.now(),
+            completedAtMs: null,
+            httpStatus: null,
+            bodyComplete: false,
+            error: null,
+          });
+        });
+      }
+    }
+    const hung = harness({ SessionClass: HangingSession });
+    const t0 = Date.now();
+    const u = await hung.settle(hung.collector.bootstrap(), 20_000);
+    expect(u.failures[0]).toBe("CLEANUP_UNSETTLED");
+    expect(u.exchanges).toEqual([]);
+    expect(u.unclaimedDispatches).toEqual([
+      { kind: "BOOTSTRAP_PAGE", seq: 1, jsonRpcId: 1, dispatchedAtMs: t0, reason: "NOT_SETTLED" },
+    ]);
+  });
 });
