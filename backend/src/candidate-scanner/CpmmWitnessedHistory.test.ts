@@ -1925,3 +1925,188 @@ describe("CpmmWitnessedHistory review regressions (collector)", () => {
     ]);
   });
 });
+
+// ---------------------------------------------------------------------------------------------
+// Review regression on eee53cf (R5): a session stopped by another owner prevents success.
+// ---------------------------------------------------------------------------------------------
+
+describe("CpmmWitnessedHistory review regressions (session state at the decision)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ now: 1_000_000, toFake: ["Date", "setTimeout", "clearTimeout"] });
+  });
+  afterEach(() => {
+    for (const s of harnessSessions.splice(0)) s.stop("TEST_CLEANUP");
+    vi.useRealTimers();
+  });
+
+  const OTHER = "OTHER_OWNER_STOPPED";
+  const seqKinds = (r: { exchanges: readonly CpmmHistoryExchange[] }) =>
+    r.exchanges.map((x) => [x.kind, x.entry.seq]);
+  const ALL_THREE = [
+    ["CUTOFF_SLOT", 1],
+    ["CUTOFF_BLOCK_TIME", 2],
+    ["PAGE", 3],
+  ];
+
+  it("R5: another observer stopping the session from the final page response prevents success", async () => {
+    const ref: { session: PaperRequestSession | null } = { session: null };
+    const c = new AbortController();
+    const h = harness({
+      observe: (e, forward) => {
+        forward(e);
+        if (e.entry.purpose === CPMM_HISTORY_PURPOSES.PAGE) ref.session!.stop(OTHER);
+      },
+    });
+    ref.session = h.session;
+    const start = Date.now();
+    const r = await h.settle(
+      h.collector.enumerate({ anchor: ANCHOR, signal: c.signal, deadlineMs: start + 30_000 }),
+    );
+    expect(c.signal.aborted).toBe(false);
+    expect(r.decidedAtMs!).toBeLessThan(start + 30_000);
+    expect(r.evidence?.outcome).toBe("ANCHOR_WITNESSED");
+    expect(r).toMatchObject({ outcome: "SESSION_STOPPED", failures: ["SESSION_STOPPED"] });
+    expect(r.usable).toBe(false);
+    expect(seqKinds(r)).toEqual(ALL_THREE);
+    expect(r.unclaimedDispatches).toEqual([]);
+    expect(h.session.getStopReason()).toBe(OTHER);
+    expect(h.ownedCalls).toHaveLength(3);
+  });
+
+  it("R5: a stop during cleanup or during the final clock read prevents success", async () => {
+    // During cleanup: another owner stops the session while the collector clears its timers.
+    const ref: { session: PaperRequestSession | null } = { session: null };
+    const cleanup = harness({
+      timers: {
+        setTimeout: (fn, ms) => setTimeout(fn, ms),
+        clearTimeout: (handle) => {
+          ref.session!.stop(OTHER);
+          clearTimeout(handle as ReturnType<typeof setTimeout>);
+        },
+      },
+    });
+    ref.session = cleanup.session;
+    const a = await cleanup.settle(cleanup.collector.enumerate({ anchor: ANCHOR }));
+    expect(a).toMatchObject({ outcome: "SESSION_STOPPED", failures: ["SESSION_STOPPED"] });
+    expect(a.usable).toBe(false);
+    expect(seqKinds(a)).toEqual(ALL_THREE);
+    expect(cleanup.session.getStopReason()).toBe(OTHER);
+
+    // During the final guarded clock read (armed once cleanup starts).
+    let armed = false;
+    class StopOnReadSession extends PaperRequestSession {
+      override now(): number {
+        const v = super.now();
+        if (armed) this.stop(OTHER);
+        return v;
+      }
+    }
+    const read = harness({
+      SessionClass: StopOnReadSession,
+      timers: {
+        setTimeout: (fn, ms) => setTimeout(fn, ms),
+        clearTimeout: (handle) => {
+          armed = true;
+          clearTimeout(handle as ReturnType<typeof setTimeout>);
+        },
+      },
+    });
+    const b = await read.settle(read.collector.enumerate({ anchor: ANCHOR }));
+    expect(b).toMatchObject({ outcome: "SESSION_STOPPED", failures: ["SESSION_STOPPED"] });
+    expect(b.usable).toBe(false);
+    expect(b.evidence?.outcome).toBe("ANCHOR_WITNESSED");
+    expect(seqKinds(b)).toEqual(ALL_THREE);
+    expect(read.session.getStopReason()).toBe(OTHER);
+
+    // A session-state accessor that throws at the decision counts as not open.
+    let throwing = false;
+    class ThrowingStateSession extends PaperRequestSession {
+      override isOpen(): boolean {
+        if (throwing) throw new Error("state unavailable");
+        return super.isOpen();
+      }
+    }
+    const thrown = harness({
+      SessionClass: ThrowingStateSession,
+      timers: {
+        setTimeout: (fn, ms) => setTimeout(fn, ms),
+        clearTimeout: (handle) => {
+          throwing = true;
+          clearTimeout(handle as ReturnType<typeof setTimeout>);
+        },
+      },
+    });
+    const t = await thrown.settle(thrown.collector.enumerate({ anchor: ANCHOR }));
+    throwing = false;
+    expect(t).toMatchObject({ outcome: "SESSION_STOPPED", usable: false });
+    expect(seqKinds(t)).toEqual(ALL_THREE);
+
+    // The bootstrap is held to the same rule.
+    const bref: { session: PaperRequestSession | null } = { session: null };
+    const boot = harness({
+      observe: (e, forward) => {
+        forward(e);
+        bref.session!.stop(OTHER);
+      },
+    });
+    bref.session = boot.session;
+    const br = await boot.settle(boot.collector.bootstrap());
+    expect(br).toMatchObject({ outcome: "SESSION_STOPPED", usable: false });
+    expect(br.bootstrap?.outcome).toBe("BOOTSTRAP_ANCHOR");
+    expect(br.exchanges.map((x) => x.entry.seq)).toEqual([1]);
+  });
+
+  it("R5: controls: an open session still succeeds and the collector never stops it; an earlier failure keeps first place", async () => {
+    const ok = harness();
+    const o = await ok.settle(ok.collector.enumerate({ anchor: ANCHOR }));
+    expect(o).toMatchObject({ outcome: "ANCHOR_WITNESSED", failures: [], usable: true });
+    expect(ok.session.isOpen()).toBe(true);
+    expect(ok.session.getStopReason()).toBeNull();
+    // Failed operations do not stop the shared session either (cleanup stays owned-only).
+    const c = new AbortController();
+    const cancelled = harness({
+      observe: (e, forward) => {
+        forward(e);
+        if (e.entry.seq === 1) c.abort();
+      },
+    });
+    const x = await cancelled.settle(
+      cancelled.collector.enumerate({ anchor: ANCHOR, signal: c.signal }),
+    );
+    expect(x.outcome).toBe("OPERATOR_CANCELLED");
+    expect(cancelled.session.isOpen()).toBe(true);
+
+    // Already stopped before the operation: a refusal that sends nothing reports only its own
+    // reason; an operation that runs reports SESSION_STOPPED once and sends nothing.
+    const pre = harness();
+    pre.session.stop(OTHER);
+    expect(
+      await pre.settle(pre.collector.enumerate({ anchor: ANCHOR, deadlineMs: Date.now() })),
+    ).toMatchObject({ outcome: "OPTIONS_INVALID", failures: ["OPTIONS_INVALID"] });
+    const pre2 = harness();
+    pre2.session.stop(OTHER);
+    const p2 = await pre2.settle(pre2.collector.enumerate({ anchor: ANCHOR }));
+    expect(p2).toMatchObject({ outcome: "SESSION_STOPPED", failures: ["SESSION_STOPPED"] });
+    expect(p2.exchanges).toEqual([]);
+    expect(pre2.ownedCalls).toEqual([]);
+
+    // Earlier failure (seq 2 evidence never forwarded), then a stop from the page observer.
+    const ref: { session: PaperRequestSession | null } = { session: null };
+    const h = harness({
+      observe: (e, forward) => {
+        if (e.entry.seq !== 2) forward(e);
+        if (e.entry.purpose === CPMM_HISTORY_PURPOSES.CUTOFF_BLOCK_TIME) ref.session!.stop(OTHER);
+      },
+    });
+    ref.session = h.session;
+    const r = await h.settle(h.collector.enumerate({ anchor: ANCHOR }));
+    expect(r.failures[0]).toBe("EVIDENCE_MISSING");
+    expect(r.failures).toContain("SESSION_STOPPED");
+    expect(r.outcome).toBe("EVIDENCE_MISSING");
+    expect(r.usable).toBe(false);
+    expect(seqKinds(r)).toEqual([["CUTOFF_SLOT", 1]]);
+    expect(r.unclaimedDispatches.map((u) => [u.seq, u.reason])).toEqual([
+      [2, "EVIDENCE_NOT_CLAIMED"],
+    ]);
+  });
+});

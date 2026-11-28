@@ -282,7 +282,8 @@ The pin accepts **additions** by exact path only; there is no exact-blob mechani
 - the pure analyzer (`a8dd60a`);
 - the bounded collector (`a783255`);
 - the exact runner-pin paths (`0f58328`);
-- a review-fix commit for the four blockers found on `0f58328` (§13).
+- a review-fix commit for the four blockers found on `0f58328` (`eee53cf`, §13);
+- a review-fix commit for the session-state blocker found on `eee53cf` (§13).
 
 Every test is synthetic and offline. No provider request, credential load, operator command or live run has been made or is authorized. All qualification flags remain `false`, and CPMM stays excluded from admission.
 
@@ -290,8 +291,9 @@ Every test is synthetic and offline. No provider request, credential load, opera
 
 **As implemented**, where this differs from or adds to the contract text above:
 
-- **Decision boundary order** (§2.4, as clarified in review): the ledger and evidence reads come first, then one guarded clock read, then the actual cancellation state, then the deadline against that same clock read, then the frozen result. There is no `await` after cleanup.
+- **Decision boundary order** (§2.4, as clarified in review): the ledger and evidence reads come first, then one guarded clock read, then the actual cancellation state, then the deadline against that same clock read, then the actual session state, then the frozen result. There is no `await` after cleanup.
 - **Deadline at the boundary** (review blocker 1): success is possible only if the boundary clock read is strictly before the operation's absolute deadline. A read at or after it adds `DEADLINE_EXPIRED`. The 5,000 ms cleanup grace bounds cleanup only; it never extends the time in which success is allowed. Earlier failures keep first place.
+- **Session state at the boundary** (review of `eee53cf`): after the guarded clock read, the collector reads `session.isOpen()`. A session that another owner stopped, or that is otherwise not open, prevents success with `SESSION_STOPPED`. That covers a stop from the final response observer, during cleanup, or during the final clock read. A throwing accessor counts as not open. Earlier failures keep first place, and every claimed exchange stays retained. The collector only reads the session state: cleanup remains owned-only, and the collector never stops the shared session.
 - **Response accounting** (review blocker 2): before any body is parsed, the pure analyzer checks every bootstrap, cutoff and page exchange against what the accepted bounded reader (`PaperRequestSession` over `readBoundedStream`) can produce. Any other shape is `ACCOUNTING_INVALID`:
   - `maxResponseBytes` equals the request kind's cap (65,536 bytes for pages and the bootstrap, 4,096 for `getSlot` and `getBlockTime`);
   - `COMPLETE`: a `Buffer` within the cap, `observedBodyBytes` equal to its length, `bodyComplete` true, no error and a status;

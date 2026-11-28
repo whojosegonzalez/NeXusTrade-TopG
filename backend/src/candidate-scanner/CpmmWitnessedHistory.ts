@@ -1292,6 +1292,15 @@ export class CpmmWitnessedHistoryCollector {
       lastMs = v;
       return v;
     };
+    // Guarded session-state read: `isOpen()` is true only for an OPEN session with no stop reason;
+    // a throwing accessor counts as not open.
+    const sessionOpen = (): boolean => {
+      try {
+        return session.isOpen() === true;
+      } catch {
+        return false;
+      }
+    };
 
     const signal: AbortSignal | undefined = isRecord(options)
       ? (options.signal as AbortSignal | undefined)
@@ -1574,7 +1583,11 @@ export class CpmmWitnessedHistoryCollector {
     if (ran && (deadlineExpired || (decidedAtMs !== null && decidedAtMs >= deadlineMs!))) {
       fail("DEADLINE_EXPIRED");
     }
-    // 5. The immutable result, with no further await or callback-capable operation.
+    // 5. The actual session state, sampled after the clock read (which may itself run another
+    //    owner's code): a stopped or otherwise non-open session prevents success. The collector
+    //    only reads the state; it never stops the shared session.
+    if (ran && !sessionOpen()) fail("SESSION_STOPPED");
+    // 6. The immutable result, with no further await or callback-capable operation.
     const finalEvidence = evidence as CpmmWitnessedHistoryEvidence | null;
     const finalBootstrap = bootstrap as CpmmBootstrapAnalysis | null;
     const outcome =
