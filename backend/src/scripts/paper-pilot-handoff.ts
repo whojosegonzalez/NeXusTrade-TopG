@@ -158,6 +158,11 @@ export const ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER = Object.freeze([
   // The bounded retrospective cap-1 transaction retrieval and its tests (section 8.38.27).
   "backend/src/scripts/cpmm-retrospective-transaction.ts",
   "backend/src/scripts/cpmm-retrospective-transaction.test.ts",
+  // The isolated CPMM witnessed-history analyzer and collector, their tests and portable
+  // synthetic fixtures (Step 7 slice 1; docs/research-planning/cpmm-witnessed-history-step7-contract.md).
+  "backend/src/candidate-scanner/CpmmWitnessedHistory.ts",
+  "backend/src/candidate-scanner/CpmmWitnessedHistory.test.ts",
+  "backend/src/candidate-scanner/fixtures/SyntheticCpmmHistoryFixture.ts",
 ]);
 
 export interface ReviewedTreeEntry {

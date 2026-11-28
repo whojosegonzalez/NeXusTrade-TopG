@@ -1236,6 +1236,9 @@ describe("Watched-evidence handoff (offline integration)", () => {
       "backend/src/scripts/cpmm-pool-activity-check.test.ts",
       "backend/src/scripts/cpmm-retrospective-transaction.ts",
       "backend/src/scripts/cpmm-retrospective-transaction.test.ts",
+      "backend/src/candidate-scanner/CpmmWitnessedHistory.ts",
+      "backend/src/candidate-scanner/CpmmWitnessedHistory.test.ts",
+      "backend/src/candidate-scanner/fixtures/SyntheticCpmmHistoryFixture.ts",
     ];
     // The wrapper and its sequence core are pinned (compared with the pinned commit, clean).
     expect(PIN_PATHS).toContain("scripts/paper-pilot-sequence.ps1");
@@ -1350,6 +1353,15 @@ describe("Watched-evidence handoff (offline integration)", () => {
       "backend/src/scripts/cpmm-retrospective-transaction.fixtures.ts",
       "backend/src/scripts/cpmm-retrospective-transactions.ts",
       "backend/src/candidate-scanner/cpmm-retrospective-transaction.ts",
+      "backend/src/candidate-scanner/CpmmWitnessedHistory.test-support.ts",
+      "backend/src/candidate-scanner/CpmmWitnessedHistoryCollector.ts",
+      "backend/src/candidate-scanner/CpmmWitnessedHistory.fixtures.ts",
+      "backend/src/candidate-scanner/cpmm-witnessed-history.ts",
+      "backend/src/scripts/CpmmWitnessedHistory.ts",
+      "backend/src/candidate-scanner/fixtures/SyntheticCpmmHistoryFixture.test.ts",
+      "backend/src/candidate-scanner/fixtures/SyntheticCpmmHistoryFixtures.ts",
+      "backend/src/candidate-scanner/fixtures/CapturedCpmmHistoryFixture.ts",
+      "backend/src/candidate-scanner/fixtures",
       "backend/src/candidate-scanner",
       "backend/src/candidate-scanner/BoundedAmmV4CreationWatch.ts/extra.ts",
     ]) {
