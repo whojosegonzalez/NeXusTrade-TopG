@@ -27,7 +27,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PublicKey } from "@solana/web3.js";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { encodeBase58 } from "../providers/solana-rpc/SolanaRpcMintAccountParser.js";
 import {
   FIXTURE_CPMM_POOL_ADDRESS,
@@ -7371,6 +7371,22 @@ describe("Evidence schema 3: acquisition-bound, v1-capable request policy", () =
 // ---------------------------------------------------------------------------------------------
 
 describe("Evidence schema 4: history linkage (stage B)", () => {
+  // Stage B creates many bundles: copies made in a test are removed after it, and this block's
+  // fixtures when it ends, so no single cleanup hook carries the whole temporary tree.
+  let firstDir = 0;
+  const removeCreated = (kind: "copy" | "any") => {
+    for (const name of readdirSync(TMP)) {
+      const m = /^(root|copy)-(\d+)$/.exec(name);
+      if (m && (kind === "any" || m[1] === kind) && Number(m[2]) > firstDir) {
+        rmSync(path.join(TMP, name), { recursive: true, force: true });
+      }
+    }
+  };
+  beforeAll(() => {
+    firstDir = dirCounter;
+  });
+  afterEach(() => removeCreated("copy"));
+  afterAll(() => removeCreated("any"));
   const V1_REQUEST = { maxSupportedTransactionVersion: 1 } as const;
   const v1TxResult = (sig: string): unknown => {
     const t = txResult(sig) as Record<string, unknown> & {
@@ -7433,6 +7449,7 @@ describe("Evidence schema 4: history linkage (stage B)", () => {
       b: CpmmHistoryOperationResult | null,
       ledgerClaim: CpmmAnchorClaim,
     ) => CpmmAnchorClaim,
+    foreignKeys?: "START" | "END",
   ) {
     const box: { c: CpmmWitnessedHistoryCollector | null } = { c: null };
     const e = env(
@@ -7462,8 +7479,18 @@ describe("Evidence schema 4: history linkage (stage B)", () => {
       for (let i = 0; i < 80 && !done; i++) await e.to(e.clock.now + 500);
       return p;
     };
+    // Another owner's exchanges of 70 distinct purposes: the recorder keeps 64 keys and counts the
+    // rest as overflowed keys, while still incrementing the keys it already holds.
+    const overflowKeys = () => {
+      for (let i = 0; i < 70; i++) {
+        e.recorder.observeExchange({
+          entry: { lane: "SOLANA_RPC", owner: "FLOW", purpose: `OTHER_OWNER_${i}` },
+        } as unknown as PaperRequestExchangeEvidence);
+      }
+    };
     let b: CpmmHistoryOperationResult | null = null;
     if (bootstrap === "IN_WINDOW") e.markStart();
+    if (foreignKeys === "START") overflowKeys();
     if (bootstrap !== "NONE") b = await settle(collector.bootstrap());
     if (bootstrap !== "IN_WINDOW") e.markStart();
     // The genuine observation run (as genuineRun), v1-capable.
@@ -7489,6 +7516,7 @@ describe("Evidence schema 4: history linkage (stage B)", () => {
     const ledgerClaim = cpmmAnchorFromLedgerRecord(record)!;
     expect(ledgerClaim).not.toBeNull();
     const en = await settle(collector.enumerate({ anchor: anchorOf(b, ledgerClaim) }));
+    if (foreignKeys === "END") overflowKeys();
     const snapshot = e.finish(report);
     return { e, snapshot, report, bootstrap: b, enumeration: en, ledgerClaim };
   }
@@ -7538,9 +7566,10 @@ describe("Evidence schema 4: history linkage (stage B)", () => {
     bootstrap: Timing,
     anchorOf: Parameters<typeof linkedRun>[1],
     label: string,
+    foreignKeys?: "START" | "END",
   ): Promise<Bundles> {
     const acquisition = await sealAcquisition("success", `acquisition-${label}`);
-    const run = await linkedRun(bootstrap, anchorOf);
+    const run = await linkedRun(bootstrap, anchorOf, foreignKeys);
     const b =
       run.bootstrap === null
         ? null
@@ -7565,7 +7594,11 @@ describe("Evidence schema 4: history linkage (stage B)", () => {
       observation: sealedObservation(
         observationInput(run, { acquisitionDir: acquisition.outDir, historyDirs }),
       ),
-      schema3: sealedObservation(observationInput(run, { acquisitionDir: acquisition.outDir })),
+      // The same run sealed as schema 3, only where a test compares the two.
+      schema3:
+        label === "both"
+          ? sealedObservation(observationInput(run, { acquisitionDir: acquisition.outDir }))
+          : "",
     };
   }
   const cache = new Map<string, Promise<Bundles>>();
@@ -8000,6 +8033,247 @@ describe("Evidence schema 4: history linkage (stage B)", () => {
     const uv = verifyLinked(unread, x, allDirs(x));
     expect(uv.integrity).toEqual({ ok: true, problems: [] });
     expect(roleOf(uv, "ENUMERATION").ledgerAnchor).toBe("UNAVAILABLE");
+  });
+
+  // --- review of 8e6d940: each regression reproduced before its fix ---------------------------
+
+  // Each rewritten copy is removed once verified, so the suite's temporary tree stays small.
+  const withSession = (x: Bundles, edit: (d: Record<string, unknown>) => void) => {
+    const c = copyOf(x.observation);
+    try {
+      reseal(c, CPMM_EVIDENCE_FILES.sessionLedger, edit);
+      const v = verifyLinked(c, x, allDirs(x));
+      expect(v.integrity).toEqual({ ok: true, problems: [] });
+      return v;
+    } finally {
+      rmSync(c, { recursive: true, force: true });
+    }
+  };
+  const windowOf = (d: Record<string, unknown>) =>
+    (d.window as { value: Record<string, unknown>[] }).value;
+  const byKeyOf = (d: Record<string, unknown>) =>
+    (d.otherExchanges as { byKey: { purpose: string; count: number }[]; keysOverflowed: number })
+      .byKey;
+
+  it("SB1: the recorded window bounds must agree with the window before any linkage is granted", async () => {
+    const x = await both();
+    const session = readJson(x.observation, CPMM_EVIDENCE_FILES.sessionLedger);
+    expect(session).toMatchObject({ start: 0, endLength: { status: "READ", value: 5 } });
+    expect(windowOf(session).map((e) => e.seq)).toEqual([1, 2, 3, 4, 5]);
+    // The reviewed reproduction: endLength 4 while the window holds seq 5.
+    const shorter = withSession(x, (d) => void ((d.endLength as { value: number }).value = 4));
+    for (const role of ["BOOTSTRAP", "ENUMERATION"]) {
+      expect(roleOf(shorter, role).status, role).toBe("CONTRADICTED");
+      expect(roleOf(shorter, role).findings, role).toContain(
+        "CONTRADICTED:OBSERVATION_WINDOW:SEQUENCE_UNEXPECTED:5",
+      );
+      expect(roleOf(shorter, role).overlappingSeqs, role).toEqual([]);
+    }
+    // A longer end, a missing seq, impossible bounds and unavailable bounds.
+    const longer = withSession(x, (d) => void ((d.endLength as { value: number }).value = 6));
+    expect(roleOf(longer, "ENUMERATION").findings).toContain(
+      "CONTRADICTED:OBSERVATION_WINDOW:SEQUENCE_MISSING:6",
+    );
+    const missing = withSession(x, (d) => {
+      (d.window as { value: unknown[] }).value = windowOf(d).filter((e) => e.seq !== 3);
+    });
+    expect(roleOf(missing, "BOOTSTRAP").findings).toContain(
+      "CONTRADICTED:OBSERVATION_WINDOW:SEQUENCE_MISSING:3",
+    );
+    const impossible = withSession(x, (d) => void (d.start = 6));
+    expect(roleOf(impossible, "BOOTSTRAP")).toMatchObject({
+      status: "CONTRADICTED",
+      findings: ["CONTRADICTED:OBSERVATION_WINDOW:BOUNDS_IMPOSSIBLE"],
+    });
+    const unavailable = withSession(
+      x,
+      (d) => void (d.endLength = { status: "READ_FAILED", code: "THREW" }),
+    );
+    for (const role of ["BOOTSTRAP", "ENUMERATION"]) {
+      expect(roleOf(unavailable, role)).toMatchObject({
+        status: "OBSERVATION_WINDOW_UNAVAILABLE",
+        findings: ["OBSERVATION_WINDOW_UNAVAILABLE:END_LENGTH"],
+        overlappingSeqs: [],
+      });
+    }
+    expect(unavailable.historyLinkage!.otherExchangeCounts).toEqual([]);
+    // Linkage findings never reach observation integrity, retention or rederivation.
+    const plain = verifyLinked(x.observation, x, allDirs(x));
+    expect(shorter.retention).toEqual(plain.retention);
+    expect(shorter.rederivation).toEqual(plain.rederivation);
+    // Legitimate outside-window and NO_OVERLAP evidence is unchanged.
+    const y = await before();
+    expect(roleOf(verifyLinked(y.observation, y, allDirs(y)), "BOOTSTRAP").status).toBe(
+      "NO_OVERLAP",
+    );
+  });
+
+  it("SB2: facts established in both snapshots are compared even while one is in flight", async () => {
+    const x = await both();
+    const pageSeq = x.run.enumeration.exchanges.at(-1)!.entry.seq;
+    expect(x.run.enumeration.exchanges.at(-1)!.entry.httpStatus).toBe(200);
+    const inFlight = (fields: Record<string, unknown>) =>
+      withSession(x, (d) => {
+        Object.assign(
+          windowOf(d).find((e) => e.seq === pageSeq)!,
+          { completedAtMs: null, bodyComplete: false },
+          fields,
+        );
+        byKeyOf(d).find((k) => k.purpose === "CPMM_HISTORY_PAGE")!.count = 0;
+      });
+    // The reviewed reproduction: HTTP 503 recorded for the dispatch the history saw answer 200.
+    const contradicted = inFlight({ httpStatus: 503 });
+    expect(roleOf(contradicted, "ENUMERATION")).toMatchObject({
+      status: "CONTRADICTED",
+      findings: [`CONTRADICTED:LEDGER_ENTRY:${pageSeq}`],
+    });
+    const errored = inFlight({ httpStatus: null, error: "REQUEST_TIMED_OUT" });
+    expect(roleOf(errored, "ENUMERATION").status).toBe("CONTRADICTED");
+    // Controls: still unknown, or the same status already known, before a later completion.
+    for (const known of [null, 200]) {
+      expect(roleOf(inFlight({ httpStatus: known }), "ENUMERATION"), String(known)).toMatchObject({
+        status: "LINKED",
+        findings: [],
+      });
+    }
+  });
+
+  it("SB2b: an in-flight history entry's established facts are compared with a settled observation entry", async () => {
+    const x = await both();
+    const pageSeq = x.run.enumeration.exchanges.at(-1)!.entry.seq;
+    // A history bundle rewritten consistently (stage A digests updated) so that its page entry is
+    // still in flight with a known status, then linked by its new digest.
+    const rewriteHistory = (status: number | null) => {
+      const dir = copyOf(x.enumeration.dir);
+      const file = (rel: string) => path.join(dir, ...rel.split("/"));
+      const write = (rel: string, doc: unknown) =>
+        writeFileSync(file(rel), `${JSON.stringify(doc, null, 2)}\n`);
+      const ledger = readJson(dir, "session-ledger.json");
+      const owned = (ledger.owned as Record<string, unknown>[]).find((e) => e.seq === pageSeq)!;
+      Object.assign(owned, { completedAtMs: null, httpStatus: status, bodyComplete: false });
+      write("session-ledger.json", ledger);
+      const entryOf = (rel: string) => {
+        const b = readFileSync(file(rel));
+        return { path: rel, bytes: b.length, sha256: sha(b) };
+      };
+      const report = readJson(dir, "report.json");
+      report.files = (report.files as { path: string }[]).map((f) => entryOf(f.path));
+      write("report.json", report);
+      const manifest = readJson(dir, "history-manifest.json");
+      manifest.files = (manifest.files as { path: string }[]).map((f) => entryOf(f.path));
+      write("history-manifest.json", manifest);
+      const digest = sha(readFileSync(file("history-manifest.json")));
+      const observation = copyOf(x.observation);
+      const links = [
+        { role: "BOOTSTRAP", manifestSha256: x.bootstrap!.manifestSha256 },
+        { role: "ENUMERATION", manifestSha256: digest },
+      ];
+      reseal(observation, CPMM_HISTORY_LINKS_FILE, (d) => void (d.links = links));
+      reseal(observation, CPMM_EVIDENCE_FILES.manifest, (m) => void (m.historyLinks = links));
+      const v = verifyLinked(observation, x, { bootstrap: x.bootstrap!.dir, enumeration: dir });
+      expect(v.integrity).toEqual({ ok: true, problems: [] });
+      const role = roleOf(v, "ENUMERATION");
+      expect(role.history!.integrity.ok).toBe(true);
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(observation, { recursive: true, force: true });
+      return role;
+    };
+    expect(rewriteHistory(503)).toMatchObject({
+      status: "CONTRADICTED",
+      findings: [`CONTRADICTED:LEDGER_ENTRY:${pageSeq}`],
+    });
+    // Control: the same status already known, completing later in the observation's snapshot.
+    expect(rewriteHistory(200)).toMatchObject({ status: "LINKED", findings: [] });
+  });
+
+  it("SB3: retained counts are still checked when the recorder's keys overflowed", async () => {
+    const x = await both();
+    // The reviewed reproduction: overflow plus a retained count that disagrees.
+    const overflowed = withSession(x, (d) => {
+      (d.otherExchanges as { keysOverflowed: number }).keysOverflowed = 1;
+      byKeyOf(d).find((k) => k.purpose === "CPMM_HISTORY_PAGE")!.count = 2;
+    });
+    expect(roleOf(overflowed, "ENUMERATION")).toMatchObject({
+      status: "CONTRADICTED",
+      findings: ["CONTRADICTED:OTHER_EXCHANGE_COUNT:CPMM_HISTORY_PAGE"],
+    });
+    expect(overflowed.historyLinkage!.otherExchangeCounts).toContainEqual({
+      purpose: "CPMM_HISTORY_PAGE",
+      observed: 2,
+      linked: 1,
+      agrees: false,
+    });
+    // Overflow with every retained count agreeing: linked, every count compared.
+    const agreeing = withSession(x, (d) => {
+      (d.otherExchanges as { keysOverflowed: number }).keysOverflowed = 1;
+    });
+    expect(agreeing.historyLinkage!.roles.map((r) => r.status)).toEqual(["LINKED", "LINKED"]);
+    expect(agreeing.historyLinkage!.otherExchangeCounts.every((c) => c.agrees === true)).toBe(true);
+    // An absent key under overflow is unavailable (never assumed zero); without overflow it is zero.
+    const absent = (overflow: number) =>
+      withSession(x, (d) => {
+        (d.otherExchanges as { keysOverflowed: number }).keysOverflowed = overflow;
+        (d.otherExchanges as { byKey: unknown[] }).byKey = byKeyOf(d).filter(
+          (k) => k.purpose !== "CPMM_HISTORY_PAGE",
+        );
+      });
+    const unavailable = absent(1);
+    expect(roleOf(unavailable, "ENUMERATION")).toMatchObject({
+      status: "LINKED",
+      findings: ["OTHER_EXCHANGE_COUNT_UNAVAILABLE:CPMM_HISTORY_PAGE"],
+    });
+    expect(unavailable.historyLinkage!.otherExchangeCounts).toContainEqual({
+      purpose: "CPMM_HISTORY_PAGE",
+      observed: null,
+      linked: 1,
+      agrees: null,
+    });
+    expect(roleOf(absent(0), "ENUMERATION").findings).toEqual([
+      "CONTRADICTED:OTHER_EXCHANGE_COUNT:CPMM_HISTORY_PAGE",
+    ]);
+    // An unreadable overflow counter: no count is compared, and that is said explicitly.
+    const malformed = withSession(x, (d) => {
+      (d.otherExchanges as { keysOverflowed: unknown }).keysOverflowed = "many";
+    });
+    expect(malformed.historyLinkage!.otherExchangeCounts).toEqual([]);
+    for (const role of ["BOOTSTRAP", "ENUMERATION"]) {
+      expect(roleOf(malformed, role)).toMatchObject({
+        status: "LINKED",
+        findings: ["OTHER_EXCHANGE_COUNTS_UNAVAILABLE"],
+      });
+    }
+  });
+
+  it("SB3 controls: genuine recorder overflow with and without the history keys retained", async () => {
+    // Overflow after the history keys were retained: they keep counting and are compared.
+    const late = await once("overflow-end", () =>
+      bundlesFor("IN_WINDOW", (b) => b!.bootstrap!.anchor!, "overflow-end", "END"),
+    );
+    const lateSession = readJson(late.observation, CPMM_EVIDENCE_FILES.sessionLedger);
+    expect(get(lateSession, "otherExchanges", "keysOverflowed")).toBeGreaterThan(0);
+    const lv = verifyLinked(late.observation, late, allDirs(late));
+    expect(lv.historyLinkage!.roles.map((r) => [r.status, r.findings])).toEqual([
+      ["LINKED", []],
+      ["LINKED", []],
+    ]);
+    expect(lv.historyLinkage!.otherExchangeCounts.map((c) => c.agrees)).toEqual([
+      true,
+      true,
+      true,
+      true,
+    ]);
+    // Overflow before any history exchange: their keys were never retained, so unavailable.
+    const early = await once("overflow-start", () =>
+      bundlesFor("IN_WINDOW", (b) => b!.bootstrap!.anchor!, "overflow-start", "START"),
+    );
+    const ev = verifyLinked(early.observation, early, allDirs(early));
+    expect(ev.historyLinkage!.roles.map((r) => r.status)).toEqual(["LINKED", "LINKED"]);
+    expect(roleOf(ev, "ENUMERATION").findings).toEqual([
+      "OTHER_EXCHANGE_COUNT_UNAVAILABLE:CPMM_HISTORY_CUTOFF_SLOT",
+      "OTHER_EXCHANGE_COUNT_UNAVAILABLE:CPMM_HISTORY_CUTOFF_BLOCK_TIME",
+      "OTHER_EXCHANGE_COUNT_UNAVAILABLE:CPMM_HISTORY_PAGE",
+    ]);
+    expect(ev.historyLinkage!.otherExchangeCounts.every((c) => c.observed === null)).toBe(true);
   });
 
   it("L03: seal-time refusals write nothing", async () => {

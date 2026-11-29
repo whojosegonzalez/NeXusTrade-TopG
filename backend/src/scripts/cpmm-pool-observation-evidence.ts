@@ -1438,9 +1438,11 @@ export interface CpmmHistoryLinkage {
   /** Per history purpose of a linked role: the observation's count against the linked seqs. */
   readonly otherExchangeCounts: readonly {
     readonly purpose: string;
-    readonly observed: number;
+    /** Null when the recorder's keys overflowed and this purpose's key was not retained. */
+    readonly observed: number | null;
     readonly linked: number;
-    readonly agrees: boolean;
+    /** Null when `observed` is unavailable (never assumed to be zero). */
+    readonly agrees: boolean | null;
   }[];
   /** Literal false in every outcome: linkage shows consistency, never one session. */
   readonly sessionIdentityEstablished: false;
@@ -2774,6 +2776,98 @@ const ROLE_PURPOSES: Readonly<Record<CpmmHistoryLinkRole, readonly string[]>> = 
   ENUMERATION: ["CPMM_HISTORY_CUTOFF_SLOT", "CPMM_HISTORY_CUTOFF_BLOCK_TIME", "CPMM_HISTORY_PAGE"],
 });
 
+type ObservationWindow =
+  | {
+      readonly status: "CONSISTENT";
+      readonly start: number;
+      readonly endLength: number;
+      readonly entries: readonly Record<string, unknown>[];
+    }
+  | { readonly status: "UNAVAILABLE"; readonly finding: string }
+  | { readonly status: "INCONSISTENT"; readonly findings: readonly string[] };
+
+/** A window larger than any session could record is impossible (and never iterated). */
+const MAX_WINDOW_SPAN = 100_000;
+
+/**
+ * The observation's session-ledger window against its recorded bounds (`start`, `endLength`):
+ * the entries must be exactly the seqs `start + 1 .. endLength`, each once. The end is the
+ * recorded one, never derived from the entries.
+ */
+function observationWindow(session: Record<string, unknown>): ObservationWindow {
+  const start = get(session, "start");
+  const endLength =
+    get(session, "endLength", "status") === "READ" ? get(session, "endLength", "value") : undefined;
+  const value =
+    get(session, "window", "status") === "READ" ? get(session, "window", "value") : undefined;
+  if (!isInt(start))
+    return { status: "UNAVAILABLE", finding: "OBSERVATION_WINDOW_UNAVAILABLE:START" };
+  if (!isInt(endLength)) {
+    return { status: "UNAVAILABLE", finding: "OBSERVATION_WINDOW_UNAVAILABLE:END_LENGTH" };
+  }
+  if (!Array.isArray(value)) {
+    return { status: "UNAVAILABLE", finding: "OBSERVATION_WINDOW_UNAVAILABLE:ENTRIES" };
+  }
+  const prefix = "CONTRADICTED:OBSERVATION_WINDOW:";
+  if (endLength < start || endLength - start > MAX_WINDOW_SPAN) {
+    return { status: "INCONSISTENT", findings: [`${prefix}BOUNDS_IMPOSSIBLE`] };
+  }
+  const findings: string[] = [];
+  const seen = new Map<number, number>();
+  for (const e of value as unknown[]) {
+    const seq = get(e, "seq");
+    if (!isInt(seq)) {
+      findings.push(`${prefix}SEQUENCE_INVALID`);
+      continue;
+    }
+    seen.set(seq, (seen.get(seq) ?? 0) + 1);
+  }
+  for (const [seq, n] of [...seen.entries()].sort((a, b) => a[0] - b[0])) {
+    if (n > 1) findings.push(`${prefix}SEQUENCE_DUPLICATED:${seq}`);
+    if (seq <= start || seq > endLength) findings.push(`${prefix}SEQUENCE_UNEXPECTED:${seq}`);
+  }
+  for (let seq = start + 1; seq <= endLength; seq++) {
+    if (!seen.has(seq)) findings.push(`${prefix}SEQUENCE_MISSING:${seq}`);
+  }
+  return findings.length > 0
+    ? { status: "INCONSISTENT", findings: [...new Set(findings)] }
+    : { status: "CONSISTENT", start, endLength, entries: value as Record<string, unknown>[] };
+}
+
+/**
+ * One seq in both snapshots: the dispatch fields are identical; once both have settled, every
+ * field is. While either is still in flight, progress between the snapshots is allowed, but a
+ * fact it already records (an HTTP status, an error, a complete body) must hold in the other
+ * snapshot too: unknown may become known, never something else.
+ */
+function ledgerEntryConflicts(
+  w: Record<string, unknown>,
+  e: CpmmHistoryLinkageFields["owned"][number],
+): boolean {
+  const history = e as unknown as Record<string, unknown>;
+  if (HISTORY_DISPATCH_FIELDS.some((k) => !deepEqual(get(w, k), history[k]))) return true;
+  const settled = (x: Record<string, unknown>) => x.completedAtMs !== null;
+  if (settled(w) && settled(history)) {
+    return HISTORY_LEDGER_FIELDS.some((k) => !deepEqual(get(w, k), history[k]));
+  }
+  const established = (from: Record<string, unknown>, other: Record<string, unknown>) => {
+    if (settled(from)) return false;
+    for (const k of ["httpStatus", "error"] as const) {
+      const known = from[k];
+      if (known === null) continue;
+      if (
+        settled(other)
+          ? !deepEqual(known, other[k])
+          : other[k] !== null && !deepEqual(known, other[k])
+      ) {
+        return true;
+      }
+    }
+    return from.bodyComplete === true && other.bodyComplete !== true;
+  };
+  return established(w, history) || established(history, w);
+}
+
 /**
  * Stage B linkage, per linked role: the supplied history bundle verified afresh (with the
  * observation's acquisition), its digest, role, acquisition and binding, every owned seq against
@@ -2796,13 +2890,11 @@ function checkHistoryLinkage(
   );
   const planBinding = get(docs.get(CPMM_EVIDENCE_FILES.plan), "plan", "binding");
   const session = docs.get(CPMM_EVIDENCE_FILES.sessionLedger)!;
-  const start = get(session, "start");
-  const windowValue =
-    get(session, "window", "status") === "READ" ? get(session, "window", "value") : undefined;
-  const window =
-    isInt(start) && Array.isArray(windowValue) ? (windowValue as Record<string, unknown>[]) : null;
+  // The recorded bounds decide the window, and only once the entries agree with them exactly.
+  const windowState = observationWindow(session);
+  const window = windowState.status === "CONSISTENT" ? windowState.entries : null;
   const inWindow = (seq: number) =>
-    window !== null && seq > (start as number) && seq <= (start as number) + window.length;
+    windowState.status === "CONSISTENT" && seq > windowState.start && seq <= windowState.endLength;
   const ledgerRecords =
     get(docs.get(CPMM_EVIDENCE_FILES.ledger), "records", "status") === "READ"
       ? get(docs.get(CPMM_EVIDENCE_FILES.ledger), "records", "value")
@@ -2868,23 +2960,21 @@ function checkHistoryLinkage(
       findings.push("CONTRADICTED:ACQUISITION_DIGEST");
     }
     if (canonical(l.binding) !== canonical(planBinding)) findings.push("CONTRADICTED:BINDING");
+    if (windowState.status === "UNAVAILABLE") findings.push(windowState.finding);
+    if (windowState.status === "INCONSISTENT") findings.push(...windowState.findings);
     // Owned seqs only: an enumeration's recorded bootstrap entry belongs to the bootstrap role.
-    for (const e of l.owned) {
+    // Nothing is placed inside or outside a window whose bounds are unknown or contradicted.
+    for (const e of window === null ? [] : l.owned) {
       if (!inWindow(e.seq)) {
         base.outsideSeqs.push(e.seq);
-        if (window !== null) findings.push(`OUTSIDE_OBSERVATION_WINDOW:${e.seq}`);
+        findings.push(`OUTSIDE_OBSERVATION_WINDOW:${e.seq}`);
         continue;
       }
-      const matches = window!.filter((w) => get(w, "seq") === e.seq);
-      const w = matches.length === 1 ? matches[0]! : null;
-      const settledBoth =
-        w !== null && e.completedAtMs !== null && get(w, "completedAtMs") !== null;
-      const fields = settledBoth ? HISTORY_LEDGER_FIELDS : HISTORY_DISPATCH_FIELDS;
-      if (w === null || fields.some((k) => !deepEqual(get(w, k), e[k]))) {
-        findings.push(`CONTRADICTED:LEDGER_ENTRY:${e.seq}`);
-      } else base.overlappingSeqs.push(e.seq);
+      // A consistent window holds every seq in its bounds exactly once.
+      const w = window!.find((x) => get(x, "seq") === e.seq)!;
+      if (ledgerEntryConflicts(w, e)) findings.push(`CONTRADICTED:LEDGER_ENTRY:${e.seq}`);
+      else base.overlappingSeqs.push(e.seq);
     }
-    if (window === null) findings.push("OBSERVATION_WINDOW_UNAVAILABLE");
     // A LEDGER_RECORD anchor: the observation's accounting record at that sequence.
     if (l.anchor !== null && l.anchor.source === "LEDGER_RECORD") {
       const claim = l.anchor;
@@ -2904,7 +2994,7 @@ function checkHistoryLinkage(
     done(
       findings.some((f) => f.startsWith("CONTRADICTED:"))
         ? "CONTRADICTED"
-        : window === null
+        : windowState.status === "UNAVAILABLE"
           ? "OBSERVATION_WINDOW_UNAVAILABLE"
           : base.overlappingSeqs.length > 0
             ? "LINKED"
@@ -2916,12 +3006,27 @@ function checkHistoryLinkage(
   }
 
   // Other-exchange counts, per purpose of each evaluated role, over all linked roles at once:
-  // a seq counts once, for its own role, when the observation's window holds it settled.
+  // a seq counts once, for its own role, when the observation's window holds it settled. The
+  // recorder keeps incrementing the keys it retained after its key capacity is reached; overflow
+  // concerns additional keys only, so a retained count is always compared, and an absent key is
+  // zero without overflow but unavailable with it.
   const otherExchanges = get(session, "otherExchanges");
   const byKey = get(otherExchanges, "byKey");
-  const countable =
-    window !== null && get(otherExchanges, "keysOverflowed") === 0 && Array.isArray(byKey);
-  const counts: { purpose: string; observed: number; linked: number; agrees: boolean }[] = [];
+  const keysOverflowed = get(otherExchanges, "keysOverflowed");
+  const countable = window !== null && Array.isArray(byKey) && isInt(keysOverflowed);
+  const counts: {
+    purpose: string;
+    observed: number | null;
+    linked: number;
+    agrees: boolean | null;
+  }[] = [];
+  if (window !== null && !countable) {
+    for (const item of evaluated) {
+      if (item.linkage !== null) {
+        (item.role.findings as string[]).push("OTHER_EXCHANGE_COUNTS_UNAVAILABLE");
+      }
+    }
+  }
   if (countable) {
     for (const item of evaluated) {
       if (item.linkage === null) continue;
@@ -2932,9 +3037,14 @@ function checkHistoryLinkage(
             get(k, "owner") === "FLOW" &&
             get(k, "purpose") === purpose,
         );
-        const observed = isInt(get(observedEntry, "count"))
-          ? (get(observedEntry, "count") as number)
-          : 0;
+        const retained = observedEntry !== undefined;
+        const observed = retained
+          ? isInt(get(observedEntry, "count"))
+            ? (get(observedEntry, "count") as number)
+            : null
+          : keysOverflowed === 0
+            ? 0
+            : null;
         const linked = evaluated
           .flatMap((x) => x.linkage?.owned ?? [])
           .filter(
@@ -2943,8 +3053,15 @@ function checkHistoryLinkage(
               inWindow(e.seq) &&
               window!.some((w) => get(w, "seq") === e.seq && get(w, "completedAtMs") !== null),
           ).length;
-        counts.push({ purpose, observed, linked, agrees: observed === linked });
-        if (observed !== linked) {
+        counts.push({
+          purpose,
+          observed,
+          linked,
+          agrees: observed === null ? null : observed === linked,
+        });
+        if (observed === null) {
+          (item.role.findings as string[]).push(`OTHER_EXCHANGE_COUNT_UNAVAILABLE:${purpose}`);
+        } else if (observed !== linked) {
           const findings = item.role.findings as string[];
           findings.push(`CONTRADICTED:OTHER_EXCHANGE_COUNT:${purpose}`);
           (item.role as { status: CpmmHistoryLinkStatus }).status = "CONTRADICTED";
