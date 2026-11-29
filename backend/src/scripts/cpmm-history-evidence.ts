@@ -3284,3 +3284,55 @@ export function verifyCpmmHistoryEvidence(
 ): CpmmHistoryEvidenceVerification {
   return inspect(dir, options).result;
 }
+
+/** The history fields observation linkage (stage B) needs, from the same verified documents. */
+export interface CpmmHistoryLinkageFields {
+  readonly operation: "BOOTSTRAP" | "ENUMERATION";
+  /** Of the exact manifest bytes this inspection read and verified. */
+  readonly manifestSha256: string;
+  readonly acquisitionManifestSha256: string;
+  /** The acquisition-derived binding recorded in the plan (integrity-checked, §5). */
+  readonly binding: { readonly poolAddress: string; readonly candidateMint: string };
+  /** The collector's recorded binding input, or null when it recorded none. */
+  readonly inputBinding: { readonly poolAddress: string; readonly candidateMint: string } | null;
+  /** The bundle's owned ledger entries with exactly the ledger fields (never `bootstrapEntry`). */
+  readonly owned: readonly PaperRequestLedgerEntry[];
+  /** The collector's recorded claim (`inputs.anchor`) and its status. */
+  readonly anchor: CpmmAnchorClaim | null;
+  readonly anchorStatus: "NOT_APPLICABLE" | "NOT_CONSUMED" | "VALID" | "INVALID";
+}
+
+/**
+ * Read-only: one inspection of a history bundle, returning its verification and, only when
+ * integrity holds, frozen copies of the linkage fields from the same parsed and verified documents
+ * (nothing is read again). Reads only `dir` and the dependency directories in `options`.
+ */
+export function readCpmmHistoryEvidenceForLinkage(
+  dir: string,
+  options?: CpmmHistoryEvidenceVerificationOptions,
+): {
+  readonly verification: CpmmHistoryEvidenceVerification;
+  readonly linkage: CpmmHistoryLinkageFields | null;
+} {
+  const { result, docs } = inspect(dir, options);
+  if (docs === null || !result.integrity.ok || result.manifestSha256 === null) {
+    return Object.freeze({ verification: result, linkage: null });
+  }
+  const plan = docs.get(CPMM_HISTORY_EVIDENCE_FILES.plan)!;
+  const ledger = docs.get(CPMM_HISTORY_EVIDENCE_FILES.sessionLedger)!;
+  const linkage = deepFreezeOwn({
+    operation: plan.operation as CpmmHistoryLinkageFields["operation"],
+    manifestSha256: result.manifestSha256,
+    acquisitionManifestSha256: get(plan, "dependencies", "acquisitionManifestSha256") as string,
+    binding: copyJson(
+      get(plan, "acquisitionDerived", "binding"),
+    ) as CpmmHistoryLinkageFields["binding"],
+    inputBinding: copyJson(
+      get(plan, "inputs", "binding"),
+    ) as CpmmHistoryLinkageFields["inputBinding"],
+    owned: copyJson(ledger.owned) as PaperRequestLedgerEntry[],
+    anchor: copyJson(get(plan, "inputs", "anchor")) as CpmmAnchorClaim | null,
+    anchorStatus: get(plan, "inputs", "anchorStatus") as CpmmHistoryLinkageFields["anchorStatus"],
+  });
+  return Object.freeze({ verification: result, linkage });
+}

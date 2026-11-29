@@ -15,6 +15,11 @@
  *   and retention are reported separately; retention is derived from the sealed evidence, never
  *   from recorded completeness flags. An integrity failure stops all further processing.
  *
+ * - **History linkage** (schema 4, Step 7 slice 2 stage B): an observation may link sealed history
+ *   bundles by manifest digest (`history-links.json`). Linkage is a separate result, computed only
+ *   for schema 4 after observation integrity passes; it never changes integrity, retention or
+ *   rederivation, and never establishes that bundles came from one session.
+ *
  * Importing this module is inert: it reads no environment, configuration, clock or network, has
  * no CLI, and starts nothing. File-system access happens only inside the two exported functions.
  */
@@ -53,6 +58,11 @@ import {
   cpmmGetTransactionRequestBody,
   type CpmmMaxSupportedTransactionVersion,
 } from "../candidate-scanner/RaydiumCpmmTransactionSourceAdapter.js";
+import {
+  readCpmmHistoryEvidenceForLinkage,
+  type CpmmHistoryEvidenceVerification,
+  type CpmmHistoryLinkageFields,
+} from "./cpmm-history-evidence.js";
 import {
   verifyCpmmPoolAcquisitionForBinding,
   type CpmmPoolAcquisitionVerification,
@@ -107,6 +117,35 @@ export const CPMM_EVIDENCE_SCHEMA_POLICIES: Readonly<
     maxSupportedTransactionVersion: 1,
   }),
 });
+/**
+ * Schema 4 (Step 7 slice 2 stage B): acquisition-bound and v1-capable exactly as schema 3, plus
+ * `history-links.json` linking history bundles by manifest digest. Kept apart from the frozen
+ * schema 1-3 policy table so their constants, sealed bytes and checks stay unchanged; a schema 4
+ * manifest is recognised by its own key set (it also lists the links), never by a version alone.
+ */
+export const CPMM_HISTORY_LINKED_EVIDENCE_SCHEMA_VERSION = 4 as const;
+export const CPMM_HISTORY_LINKED_SCHEMA_POLICY: CpmmEvidenceSchemaPolicy = Object.freeze({
+  acquisitionBound: true,
+  maxSupportedTransactionVersion: 1,
+});
+export const CPMM_HISTORY_LINKS_FILE = "history-links.json" as const;
+const HISTORY_LINKS_KIND = "CPMM_OBSERVATION_HISTORY_LINKS";
+const HISTORY_ROLES = ["BOOTSTRAP", "ENUMERATION"] as const;
+export type CpmmHistoryLinkRole = (typeof HISTORY_ROLES)[number];
+type AnySchemaVersion = EvidenceSchemaVersion | typeof CPMM_HISTORY_LINKED_EVIDENCE_SCHEMA_VERSION;
+const policyOf = (v: AnySchemaVersion): CpmmEvidenceSchemaPolicy =>
+  v === CPMM_HISTORY_LINKED_EVIDENCE_SCHEMA_VERSION
+    ? CPMM_HISTORY_LINKED_SCHEMA_POLICY
+    : CPMM_EVIDENCE_SCHEMA_POLICIES[v];
+const BASE_MANIFEST_KEYS = [
+  "kind",
+  "version",
+  "evidenceSchemaVersion",
+  "componentVersions",
+  "files",
+] as const;
+const LINKED_MANIFEST_KEYS = [...BASE_MANIFEST_KEYS, "historyLinks"] as const;
+
 /** The policy of a known schema; null for anything else (no prototype lookup, no coercion). */
 function schemaPolicy(v: unknown): CpmmEvidenceSchemaPolicy | null {
   switch (v) {
@@ -170,6 +209,8 @@ const FILE_KINDS: Readonly<Record<string, string>> = Object.freeze({
   [CPMM_EVIDENCE_FILES.exchangeIndex]: "CPMM_OBSERVATION_EXCHANGE_INDEX",
   [CPMM_EVIDENCE_FILES.recording]: "CPMM_OBSERVATION_RECORDING",
   [CPMM_EVIDENCE_FILES.report]: "CPMM_OBSERVATION_REPORT",
+  // Schema 4 only: listed nowhere else, so an earlier schema can never carry it.
+  "history-links.json": "CPMM_OBSERVATION_HISTORY_LINKS",
 });
 const EXCHANGE_FILE_KIND = "CPMM_OBSERVATION_EXCHANGE";
 
@@ -472,6 +513,11 @@ export interface SealCpmmObservationInput {
   readonly poolContext: CpmmPoolContextInput;
   /** Optional absolute path to a sealed acquisition bundle. Only its manifest digest is persisted. */
   readonly acquisitionDir?: string;
+  /**
+   * Schema 4 only (with `acquisitionDir` and the v1-capable plan): sealed history bundles to link.
+   * Each is verified before any write; only its manifest digest is persisted, never the path.
+   */
+  readonly historyDirs?: { readonly bootstrap?: string; readonly enumeration?: string };
   /** Endpoint URLs and extra secrets for redaction; never persisted. */
   readonly credentials: {
     readonly urls: readonly string[];
@@ -856,7 +902,7 @@ function prepare(input: unknown): {
       "lateActivity",
     ],
     "INPUT",
-    ["writeEvidenceFile", "acquisitionDir"],
+    ["writeEvidenceFile", "acquisitionDir", "historyDirs"],
   );
   if (typeof i.projectRoot !== "string" || !path.isAbsolute(i.projectRoot)) {
     invalid("PROJECT_ROOT_INVALID");
@@ -891,13 +937,40 @@ function prepare(input: unknown): {
     }
     acquisitionManifestSha256 = binding.manifestSha256;
   }
-  const schemaVersion: EvidenceSchemaVersion =
-    acquisitionManifestSha256 === null
-      ? CPMM_EVIDENCE_SCHEMA_VERSION
-      : v1Capable
-        ? CPMM_V1_CAPABLE_EVIDENCE_SCHEMA_VERSION
-        : BOUND_SCHEMA_VERSION;
-  const requestPolicy = CPMM_EVIDENCE_SCHEMA_POLICIES[schemaVersion];
+  // Schema 4: each history bundle verified (with the same acquisition) before anything is written.
+  let historyLinks: { role: CpmmHistoryLinkRole; manifestSha256: string }[] | null = null;
+  if (i.historyDirs !== undefined) {
+    if (!v1Capable || acquisitionManifestSha256 === null || typeof i.acquisitionDir !== "string") {
+      invalid("HISTORY_LINKS_REQUIRE_V1_ACQUISITION");
+    }
+    const dirs = exactRecord(i.historyDirs, [], "HISTORY_DIRS", ["bootstrap", "enumeration"]);
+    historyLinks = [];
+    for (const role of HISTORY_ROLES) {
+      const dir = dirs[role === "BOOTSTRAP" ? "bootstrap" : "enumeration"];
+      if (dir === undefined) continue;
+      if (typeof dir !== "string" || !path.isAbsolute(dir)) invalid("HISTORY_DIRECTORY_INVALID");
+      const view = readHistoryForLink(role, dir, i.acquisitionDir, dirs.bootstrap);
+      if (view.linkage === null) refused(`HISTORY_LINK:INTEGRITY:${role}`);
+      if (view.linkage.operation !== role) refused(`HISTORY_LINK:ROLE_MISMATCH:${role}`);
+      if (view.linkage.acquisitionManifestSha256 !== acquisitionManifestSha256) {
+        refused(`HISTORY_LINK:ACQUISITION_DIGEST:${role}`);
+      }
+      if (canonical(view.linkage.binding) !== canonical(plan.binding)) {
+        refused(`HISTORY_LINK:BINDING:${role}`);
+      }
+      historyLinks.push({ role, manifestSha256: view.linkage.manifestSha256 });
+    }
+    if (historyLinks.length === 0) invalid("HISTORY_LINKS_EMPTY");
+  }
+  const schemaVersion: AnySchemaVersion =
+    historyLinks !== null
+      ? CPMM_HISTORY_LINKED_EVIDENCE_SCHEMA_VERSION
+      : acquisitionManifestSha256 === null
+        ? CPMM_EVIDENCE_SCHEMA_VERSION
+        : v1Capable
+          ? CPMM_V1_CAPABLE_EVIDENCE_SCHEMA_VERSION
+          : BOUND_SCHEMA_VERSION;
+  const requestPolicy = policyOf(schemaVersion);
   const late =
     i.lateActivity === null
       ? null
@@ -988,7 +1061,7 @@ function prepare(input: unknown): {
     const requestBody = sealer.seal(ex.requestBody, TEXT_SCOPE);
     // Schema 3's writer refuses a request that did not carry its policy exactly (schemas 1 and 2
     // keep their historical behaviour: verification reports such a request as a mismatch).
-    if (schemaVersion === CPMM_V1_CAPABLE_EVIDENCE_SCHEMA_VERSION) {
+    if (requestPolicy.maxSupportedTransactionVersion === 1) {
       const sig = entry.requestedIdentity;
       const id = entry.jsonRpcId;
       if (ex.method !== "POST" || !isValidSolanaSignature(sig) || !isInt(id) || id < 1) {
@@ -1131,6 +1204,15 @@ function prepare(input: unknown): {
       lateActivity: late,
     }),
   ];
+  if (historyLinks !== null) {
+    files.push(
+      render(CPMM_HISTORY_LINKS_FILE, {
+        kind: HISTORY_LINKS_KIND,
+        version: CPMM_EVIDENCE_SCHEMA_VERSION,
+        links: historyLinks,
+      }),
+    );
+  }
   for (const f of files) scanRendered(f, secrets);
   const digest = (f: RenderedFile): CpmmEvidenceManifestEntry => ({
     path: f.path,
@@ -1171,6 +1253,7 @@ function prepare(input: unknown): {
     evidenceSchemaVersion: schemaVersion,
     componentVersions: versions,
     files: entries,
+    ...(historyLinks === null ? {} : { historyLinks }),
   });
   scanRendered(manifest, secrets);
   return {
@@ -1306,7 +1389,61 @@ export interface CpmmEvidenceVerification {
    * observation integrity.
    */
   readonly acquisitionBinding?: CpmmAcquisitionBinding;
+  /**
+   * Schema 4 only, after observation integrity passes. A separate result: it never changes
+   * observation integrity, retention or rederivation, and each history bundle keeps its own
+   * usability and limitations.
+   */
+  readonly historyLinkage?: CpmmHistoryLinkage;
   readonly flags: typeof CPMM_EVIDENCE_FALSE_FLAGS;
+}
+
+export type CpmmHistoryLinkStatus =
+  | "LINKED"
+  | "NO_OVERLAP"
+  | "MISSING_DEPENDENCY"
+  | "DIGEST_MISMATCH"
+  | "DEPENDENCY_INVALID"
+  | "CONTRADICTED"
+  /** The observation's own session-ledger window was not read: overlap is unknown. */
+  | "OBSERVATION_WINDOW_UNAVAILABLE";
+
+export interface CpmmHistoryRoleLinkage {
+  readonly role: CpmmHistoryLinkRole;
+  readonly status: CpmmHistoryLinkStatus;
+  readonly findings: readonly string[];
+  /** The digest `history-links.json` records for this role. */
+  readonly linkedManifestSha256: string;
+  /** Of the manifest bytes read from the supplied directory (null when none were read). */
+  readonly manifestSha256: string | null;
+  /** History seqs inside the observation window, each matched there. */
+  readonly overlappingSeqs: readonly number[];
+  /** History seqs outside the window: neither confirmation nor contradiction. */
+  readonly outsideSeqs: readonly number[];
+  /** A LEDGER_RECORD anchor against the observation's accounting records. */
+  readonly ledgerAnchor: "CONFIRMED" | "CONTRADICTED" | "UNAVAILABLE" | "NOT_APPLICABLE";
+  /** The history bundle's own results, preserved as its verifier returned them. */
+  readonly history: {
+    readonly operation: CpmmHistoryEvidenceVerification["operation"];
+    readonly integrity: CpmmHistoryEvidenceVerification["integrity"];
+    readonly dependencies: CpmmHistoryEvidenceVerification["dependencies"];
+    readonly reanalysis: CpmmHistoryEvidenceVerification["reanalysis"];
+    readonly usability: CpmmHistoryEvidenceVerification["usability"];
+    readonly bootstrapAnchor: CpmmHistoryEvidenceVerification["bootstrapAnchor"];
+  } | null;
+}
+
+export interface CpmmHistoryLinkage {
+  readonly roles: readonly CpmmHistoryRoleLinkage[];
+  /** Per history purpose of a linked role: the observation's count against the linked seqs. */
+  readonly otherExchangeCounts: readonly {
+    readonly purpose: string;
+    readonly observed: number;
+    readonly linked: number;
+    readonly agrees: boolean;
+  }[];
+  /** Literal false in every outcome: linkage shows consistency, never one session. */
+  readonly sessionIdentityEstablished: false;
 }
 
 export type CpmmRederivationStatus =
@@ -1389,8 +1526,10 @@ export interface CpmmTransactionRederivation extends CpmmComponentRederivation {
 export interface CpmmEvidenceVerificationOptions {
   /** The credential values the run's adapter was given (the adapter's own `secrets` rule). */
   readonly analysisSecrets?: readonly string[];
-  /** Absolute path to the acquisition bundle for a version 2 or 3 observation. */
+  /** Absolute path to the acquisition bundle for a version 2, 3 or 4 observation. */
   readonly acquisitionDir?: string;
+  /** Schema 4 only (never read for schemas 1-3): the linked history bundles' directories. */
+  readonly historyDirs?: { readonly bootstrap?: string; readonly enumeration?: string };
 }
 
 /**
@@ -2076,6 +2215,7 @@ export function verifyCpmmObservationEvidence(
     rederivation: CpmmRederivation = NOT_ATTEMPTED,
     sealedClaims: CpmmEvidenceVerification["sealedClaims"] = null,
     acquisitionBinding?: CpmmAcquisitionBinding,
+    historyLinkage?: CpmmHistoryLinkage,
   ): CpmmEvidenceVerification =>
     deepFreezeOwn({
       outDir,
@@ -2087,6 +2227,7 @@ export function verifyCpmmObservationEvidence(
       poolContextProvenance,
       acquisitionProvenance: poolContextProvenance === ACQUIRED_BOUND ? ACQUIRED_BOUND : "OPEN_G3",
       ...(acquisitionBinding === undefined ? {} : { acquisitionBinding }),
+      ...(historyLinkage === undefined ? {} : { historyLinkage }),
       flags: CPMM_EVIDENCE_FALSE_FLAGS,
     });
   const integrityFailure = () => result({ status: "NOT_EVALUATED", reasons: [] }, null);
@@ -2116,9 +2257,9 @@ export function verifyCpmmObservationEvidence(
   }
   manifestSha256 = sha256(manifestBytes);
   const manifest = parseStrict(manifestBytes);
-  if (
-    !sameKeys(manifest, ["kind", "version", "evidenceSchemaVersion", "componentVersions", "files"])
-  ) {
+  // Schemas 1-3 have exactly the base key set; schema 4 alone adds its history links.
+  const linkedManifest = sameKeys(manifest, LINKED_MANIFEST_KEYS);
+  if (!sameKeys(manifest, BASE_MANIFEST_KEYS) && !linkedManifest) {
     problems.push("MANIFEST_SCHEMA_INVALID");
     return integrityFailure();
   }
@@ -2127,7 +2268,11 @@ export function verifyCpmmObservationEvidence(
   if (m.version !== CPMM_EVIDENCE_MANIFEST_VERSION) problems.push("MANIFEST_VERSION_UNSUPPORTED");
   const schemaVersion = m.evidenceSchemaVersion;
   // Unknown schemas are refused; a known one fixes the binding and the request policy.
-  const policy = schemaPolicy(schemaVersion);
+  const policy = linkedManifest
+    ? schemaVersion === CPMM_HISTORY_LINKED_EVIDENCE_SCHEMA_VERSION
+      ? CPMM_HISTORY_LINKED_SCHEMA_POLICY
+      : null
+    : schemaPolicy(schemaVersion);
   if (policy === null) problems.push("EVIDENCE_SCHEMA_VERSION_UNSUPPORTED");
   if (
     !sameKeys(m.componentVersions, CPMM_COMPONENT_VERSION_KEYS) ||
@@ -2142,7 +2287,10 @@ export function verifyCpmmObservationEvidence(
     return integrityFailure();
   }
   if (problems.length > 0 || policy === null) return integrityFailure();
-  const evidenceVersion = schemaVersion as EvidenceSchemaVersion;
+  const evidenceVersion = schemaVersion as AnySchemaVersion;
+  const requiredFiles = linkedManifest
+    ? [...CPMM_EVIDENCE_REQUIRED_FILES, CPMM_HISTORY_LINKS_FILE]
+    : CPMM_EVIDENCE_REQUIRED_FILES;
 
   // 2. Entries: schema, confined unique sorted paths, bounded sizes, required files.
   const listed = new Map<string, { bytes: number; sha256: string }>();
@@ -2161,7 +2309,7 @@ export function verifyCpmmObservationEvidence(
     }
     const p = get(e, "path") as string;
     const bytes = get(e, "bytes") as number;
-    const known = CPMM_EVIDENCE_REQUIRED_FILES.includes(p) || EXCHANGE_FILE.test(p);
+    const known = requiredFiles.includes(p) || EXCHANGE_FILE.test(p);
     if (!known) {
       problems.push(
         // A manifest path is portable data, not a host path: absolute on either platform
@@ -2183,7 +2331,7 @@ export function verifyCpmmObservationEvidence(
     listed.set(p, { bytes, sha256: get(e, "sha256") as string });
   }
   if (total > VL.maxTotalBytes) problems.push("MANIFEST_TOTAL_TOO_LARGE");
-  for (const f of CPMM_EVIDENCE_REQUIRED_FILES) {
+  for (const f of requiredFiles) {
     if (!listed.has(f)) problems.push(`REQUIRED_FILE_NOT_LISTED:${f}`);
   }
   if (problems.length > 0) return integrityFailure();
@@ -2218,6 +2366,7 @@ export function verifyCpmmObservationEvidence(
 
   try {
     checkDocuments(docs, listed, problems, evidenceVersion);
+    if (linkedManifest) checkHistoryLinksDocument(docs, m.historyLinks, problems);
   } catch {
     problems.push("EVIDENCE_STRUCTURE_INVALID");
   }
@@ -2252,6 +2401,8 @@ export function verifyCpmmObservationEvidence(
           ctx.acquisitionManifestSha256 as string,
         )
       : undefined;
+    // Schema 4 alone reads `historyDirs`, and only now, after observation integrity holds.
+    const historyLinkage = linkedManifest ? checkHistoryLinkage(docs, options) : undefined;
     return result(
       { status: reasons.length === 0 ? "COMPLETE" : "INCOMPLETE", reasons },
       acquisitionBinding === undefined
@@ -2262,6 +2413,7 @@ export function verifyCpmmObservationEvidence(
       rederive(docs, credentials, policy.maxSupportedTransactionVersion),
       claims,
       acquisitionBinding,
+      historyLinkage,
     );
   } catch {
     problems.push("EVIDENCE_STRUCTURE_INVALID");
@@ -2306,9 +2458,9 @@ function checkDocuments(
   docs: Map<string, Record<string, unknown>>,
   listed: Map<string, { bytes: number; sha256: string }>,
   problems: string[],
-  schemaVersion: EvidenceSchemaVersion,
+  schemaVersion: AnySchemaVersion,
 ): void {
-  const policy = CPMM_EVIDENCE_SCHEMA_POLICIES[schemaVersion];
+  const policy = policyOf(schemaVersion);
   // Kinds and versions.
   for (const [p, doc] of docs) {
     const kind = EXCHANGE_FILE.test(p) ? EXCHANGE_FILE_KIND : FILE_KINDS[p];
@@ -2547,6 +2699,264 @@ function checkDocuments(
       problems.push(`EXCHANGE_SESSION_LEDGER_MISMATCH:${p}`);
     }
   }
+}
+
+/** Schema 4's links document: one per role at most, roles in order, equal to the manifest's. */
+function checkHistoryLinksDocument(
+  docs: Map<string, Record<string, unknown>>,
+  manifestLinks: unknown,
+  problems: string[],
+): void {
+  const doc = docs.get(CPMM_HISTORY_LINKS_FILE);
+  const links = get(doc, "links");
+  const valid =
+    sameKeys(doc, ["kind", "version", "links"]) &&
+    Array.isArray(links) &&
+    links.length >= 1 &&
+    links.length <= HISTORY_ROLES.length &&
+    links.every(
+      (l, i) =>
+        sameKeys(l, ["role", "manifestSha256"]) &&
+        HISTORY_ROLES.includes(get(l, "role") as CpmmHistoryLinkRole) &&
+        (i === 0 ||
+          HISTORY_ROLES.indexOf(get(l, "role") as CpmmHistoryLinkRole) >
+            HISTORY_ROLES.indexOf(get(links[i - 1], "role") as CpmmHistoryLinkRole)) &&
+        typeof get(l, "manifestSha256") === "string" &&
+        HEX64.test(get(l, "manifestSha256") as string),
+    );
+  if (!valid) problems.push("HISTORY_LINKS_INVALID");
+  else if (!deepEqual(links, manifestLinks)) problems.push("HISTORY_LINKS_MANIFEST_MISMATCH");
+}
+
+/** One history bundle, inspected once with the observation's own acquisition dependency. */
+function readHistoryForLink(
+  role: CpmmHistoryLinkRole,
+  dir: string,
+  acquisitionDir: unknown,
+  bootstrapDir: unknown,
+): ReturnType<typeof readCpmmHistoryEvidenceForLinkage> {
+  return readCpmmHistoryEvidenceForLinkage(dir, {
+    ...(typeof acquisitionDir === "string" ? { acquisitionDir } : {}),
+    ...(role === "ENUMERATION" && typeof bootstrapDir === "string" ? { bootstrapDir } : {}),
+  });
+}
+
+/** `historyDirs` through own data properties only; read for schema 4 alone. */
+function historyDirectories(options: unknown): Record<string, unknown> {
+  const record = options === undefined ? null : plainRecord(options);
+  const d = record === null ? undefined : getOwnDesc(record, "historyDirs");
+  const dirs = d !== undefined && "value" in d ? plainRecord(d.value) : null;
+  const out: Record<string, unknown> = {};
+  for (const k of ["bootstrap", "enumeration"]) {
+    const e = dirs === null ? undefined : getOwnDesc(dirs, k);
+    out[k] = e !== undefined && "value" in e ? e.value : undefined;
+  }
+  return out;
+}
+
+const HISTORY_LEDGER_FIELDS = [
+  "seq",
+  "lane",
+  "owner",
+  "purpose",
+  "requestedIdentity",
+  "jsonRpcId",
+  "dispatchedAtMs",
+  "completedAtMs",
+  "httpStatus",
+  "bodyComplete",
+  "error",
+] as const;
+/** Fixed at dispatch; the rest may legitimately complete between the two snapshots. */
+const HISTORY_DISPATCH_FIELDS = HISTORY_LEDGER_FIELDS.slice(0, 7);
+const ROLE_PURPOSES: Readonly<Record<CpmmHistoryLinkRole, readonly string[]>> = Object.freeze({
+  BOOTSTRAP: ["CPMM_HISTORY_BOOTSTRAP_PAGE"],
+  ENUMERATION: ["CPMM_HISTORY_CUTOFF_SLOT", "CPMM_HISTORY_CUTOFF_BLOCK_TIME", "CPMM_HISTORY_PAGE"],
+});
+
+/**
+ * Stage B linkage, per linked role: the supplied history bundle verified afresh (with the
+ * observation's acquisition), its digest, role, acquisition and binding, every owned seq against
+ * the observation's session-ledger window, the observation's other-exchange counts for the linked
+ * roles' purposes, and a LEDGER_RECORD anchor against the observation's accounting records.
+ */
+function checkHistoryLinkage(
+  docs: Map<string, Record<string, unknown>>,
+  options: unknown,
+): CpmmHistoryLinkage {
+  const links = get(docs.get(CPMM_HISTORY_LINKS_FILE), "links") as {
+    role: CpmmHistoryLinkRole;
+    manifestSha256: string;
+  }[];
+  const dirs = historyDirectories(options);
+  const acquisitionDir = acquisitionDirectory(options);
+  const observationAcquisition = get(
+    docs.get(CPMM_EVIDENCE_FILES.poolContext),
+    "acquisitionManifestSha256",
+  );
+  const planBinding = get(docs.get(CPMM_EVIDENCE_FILES.plan), "plan", "binding");
+  const session = docs.get(CPMM_EVIDENCE_FILES.sessionLedger)!;
+  const start = get(session, "start");
+  const windowValue =
+    get(session, "window", "status") === "READ" ? get(session, "window", "value") : undefined;
+  const window =
+    isInt(start) && Array.isArray(windowValue) ? (windowValue as Record<string, unknown>[]) : null;
+  const inWindow = (seq: number) =>
+    window !== null && seq > (start as number) && seq <= (start as number) + window.length;
+  const ledgerRecords =
+    get(docs.get(CPMM_EVIDENCE_FILES.ledger), "records", "status") === "READ"
+      ? get(docs.get(CPMM_EVIDENCE_FILES.ledger), "records", "value")
+      : undefined;
+
+  const evaluated: {
+    role: CpmmHistoryRoleLinkage;
+    linkage: CpmmHistoryLinkageFields | null;
+  }[] = [];
+  for (const link of links) {
+    const findings: string[] = [];
+    const dir = dirs[link.role === "BOOTSTRAP" ? "bootstrap" : "enumeration"];
+    const base = {
+      role: link.role,
+      linkedManifestSha256: link.manifestSha256,
+      overlappingSeqs: [] as number[],
+      outsideSeqs: [] as number[],
+      ledgerAnchor: "NOT_APPLICABLE" as CpmmHistoryRoleLinkage["ledgerAnchor"],
+    };
+    const done = (
+      status: CpmmHistoryLinkStatus,
+      manifestSha256: string | null,
+      history: CpmmHistoryRoleLinkage["history"],
+      linkage: CpmmHistoryLinkageFields | null = null,
+    ) => evaluated.push({ role: { ...base, status, findings, manifestSha256, history }, linkage });
+    if (typeof dir !== "string" || !path.isAbsolute(dir)) {
+      findings.push("HISTORY_DIRECTORY_NOT_SUPPLIED");
+      done("MISSING_DEPENDENCY", null, null);
+      continue;
+    }
+    const view = readHistoryForLink(link.role, dir, acquisitionDir, dirs.bootstrap);
+    const v = view.verification;
+    const history = {
+      operation: v.operation,
+      integrity: v.integrity,
+      dependencies: v.dependencies,
+      reanalysis: v.reanalysis,
+      usability: v.usability,
+      bootstrapAnchor: v.bootstrapAnchor,
+    };
+    if (v.manifestSha256 === null) {
+      findings.push("HISTORY_MANIFEST_UNAVAILABLE");
+      done("MISSING_DEPENDENCY", null, null);
+      continue;
+    }
+    if (v.manifestSha256 !== link.manifestSha256) {
+      findings.push("HISTORY_MANIFEST_DIGEST");
+      done("DIGEST_MISMATCH", v.manifestSha256, history);
+      continue;
+    }
+    const l = view.linkage;
+    if (l === null) {
+      findings.push("HISTORY_INTEGRITY");
+      done("DEPENDENCY_INVALID", v.manifestSha256, history);
+      continue;
+    }
+    if (l.operation !== link.role) {
+      findings.push("HISTORY_ROLE_MISMATCH");
+      done("DEPENDENCY_INVALID", v.manifestSha256, history);
+      continue;
+    }
+    if (l.acquisitionManifestSha256 !== observationAcquisition) {
+      findings.push("CONTRADICTED:ACQUISITION_DIGEST");
+    }
+    if (canonical(l.binding) !== canonical(planBinding)) findings.push("CONTRADICTED:BINDING");
+    // Owned seqs only: an enumeration's recorded bootstrap entry belongs to the bootstrap role.
+    for (const e of l.owned) {
+      if (!inWindow(e.seq)) {
+        base.outsideSeqs.push(e.seq);
+        if (window !== null) findings.push(`OUTSIDE_OBSERVATION_WINDOW:${e.seq}`);
+        continue;
+      }
+      const matches = window!.filter((w) => get(w, "seq") === e.seq);
+      const w = matches.length === 1 ? matches[0]! : null;
+      const settledBoth =
+        w !== null && e.completedAtMs !== null && get(w, "completedAtMs") !== null;
+      const fields = settledBoth ? HISTORY_LEDGER_FIELDS : HISTORY_DISPATCH_FIELDS;
+      if (w === null || fields.some((k) => !deepEqual(get(w, k), e[k]))) {
+        findings.push(`CONTRADICTED:LEDGER_ENTRY:${e.seq}`);
+      } else base.overlappingSeqs.push(e.seq);
+    }
+    if (window === null) findings.push("OBSERVATION_WINDOW_UNAVAILABLE");
+    // A LEDGER_RECORD anchor: the observation's accounting record at that sequence.
+    if (l.anchor !== null && l.anchor.source === "LEDGER_RECORD") {
+      const claim = l.anchor;
+      if (!Array.isArray(ledgerRecords)) base.ledgerAnchor = "UNAVAILABLE";
+      else {
+        const records = ledgerRecords.filter((r) => get(r, "sequence") === claim.ledgerSequence);
+        const r = records.length === 1 ? records[0] : undefined;
+        const confirmed =
+          r !== undefined &&
+          get(r, "signature") === claim.signature &&
+          get(r, "verifiedSlot") === claim.slot &&
+          (claim.blockTimeSec === null || get(r, "verifiedBlockTimeSec") === claim.blockTimeSec);
+        base.ledgerAnchor = confirmed ? "CONFIRMED" : "CONTRADICTED";
+        if (!confirmed) findings.push("CONTRADICTED:LEDGER_ANCHOR");
+      }
+    }
+    done(
+      findings.some((f) => f.startsWith("CONTRADICTED:"))
+        ? "CONTRADICTED"
+        : window === null
+          ? "OBSERVATION_WINDOW_UNAVAILABLE"
+          : base.overlappingSeqs.length > 0
+            ? "LINKED"
+            : "NO_OVERLAP",
+      v.manifestSha256,
+      history,
+      l,
+    );
+  }
+
+  // Other-exchange counts, per purpose of each evaluated role, over all linked roles at once:
+  // a seq counts once, for its own role, when the observation's window holds it settled.
+  const otherExchanges = get(session, "otherExchanges");
+  const byKey = get(otherExchanges, "byKey");
+  const countable =
+    window !== null && get(otherExchanges, "keysOverflowed") === 0 && Array.isArray(byKey);
+  const counts: { purpose: string; observed: number; linked: number; agrees: boolean }[] = [];
+  if (countable) {
+    for (const item of evaluated) {
+      if (item.linkage === null) continue;
+      for (const purpose of ROLE_PURPOSES[item.role.role]) {
+        const observedEntry = (byKey as unknown[]).find(
+          (k) =>
+            get(k, "lane") === "SOLANA_RPC" &&
+            get(k, "owner") === "FLOW" &&
+            get(k, "purpose") === purpose,
+        );
+        const observed = isInt(get(observedEntry, "count"))
+          ? (get(observedEntry, "count") as number)
+          : 0;
+        const linked = evaluated
+          .flatMap((x) => x.linkage?.owned ?? [])
+          .filter(
+            (e) =>
+              e.purpose === purpose &&
+              inWindow(e.seq) &&
+              window!.some((w) => get(w, "seq") === e.seq && get(w, "completedAtMs") !== null),
+          ).length;
+        counts.push({ purpose, observed, linked, agrees: observed === linked });
+        if (observed !== linked) {
+          const findings = item.role.findings as string[];
+          findings.push(`CONTRADICTED:OTHER_EXCHANGE_COUNT:${purpose}`);
+          (item.role as { status: CpmmHistoryLinkStatus }).status = "CONTRADICTED";
+        }
+      }
+    }
+  }
+  return deepFreezeOwn({
+    roles: evaluated.map((x) => x.role),
+    otherExchangeCounts: counts,
+    sessionIdentityEstablished: false as const,
+  });
 }
 
 /** Conservative retention reasons from the sealed evidence (recorded flags are not trusted). */
@@ -3450,7 +3860,7 @@ function readAnalysisCredentials(options: unknown): AnalysisCredentials {
     const o = plainRecord(options);
     if (o === null) return { status: "INVALID" };
     const keys = reflectOwnKeys(o);
-    if (keys.some((k) => k !== "analysisSecrets" && k !== "acquisitionDir"))
+    if (keys.some((k) => k !== "analysisSecrets" && k !== "acquisitionDir" && k !== "historyDirs"))
       return { status: "INVALID" };
     const d = getOwnDesc(o, "analysisSecrets");
     if (d === undefined) return { status: "NOT_SUPPLIED" };

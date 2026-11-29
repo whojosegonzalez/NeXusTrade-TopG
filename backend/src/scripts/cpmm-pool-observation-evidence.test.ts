@@ -66,6 +66,7 @@ import {
 import { CpmmResolutionAccountingLedger } from "../candidate-scanner/CpmmResolutionAccountingLedger.js";
 import {
   PaperRequestSession,
+  type PaperRequestExchangeEvidence,
   type PaperRequestSessionTimers,
 } from "../candidate-scanner/PaperRequestSession.js";
 import {
@@ -95,13 +96,32 @@ import {
   CPMM_EVIDENCE_ROOT_SEGMENTS,
   CPMM_EVIDENCE_SCHEMA_POLICIES,
   CPMM_EVIDENCE_VERIFIER_LIMITS,
+  CPMM_HISTORY_LINKED_SCHEMA_POLICY,
+  CPMM_HISTORY_LINKS_FILE,
   CPMM_V1_CAPABLE_EVIDENCE_SCHEMA_VERSION,
   sealCpmmObservationEvidence,
   verifyCpmmObservationEvidence,
+  type CpmmEvidenceVerificationOptions,
   type CpmmLedgerStructuralCheck,
   type CpmmOwnerWrapperStructuralCheck,
   type SealCpmmObservationInput,
 } from "./cpmm-pool-observation-evidence.js";
+import {
+  readCpmmHistoryEvidenceForLinkage,
+  sealCpmmHistoryEvidence,
+  verifyCpmmHistoryEvidence,
+} from "./cpmm-history-evidence.js";
+import {
+  CpmmWitnessedHistoryCollector,
+  cpmmAnchorFromLedgerRecord,
+  type CpmmAnchorClaim,
+  type CpmmHistoryOperationResult,
+} from "../candidate-scanner/CpmmWitnessedHistory.js";
+import {
+  pageResponse,
+  scalarResponse,
+  syntheticSignature,
+} from "../candidate-scanner/fixtures/SyntheticCpmmHistoryFixture.js";
 
 // ---------------------------------------------------------------------------------------------
 // Fixtures
@@ -517,6 +537,15 @@ function env(
     ownerLimits?: Partial<CpmmConnectionOwnerLimits> | undefined;
     /** The adapter's request policy (default 0, the historical cap). */
     maxSupportedTransactionVersion?: 0 | 1 | undefined;
+    /** Stage B: a history collector's observer and its scripted responses (others stay scripted). */
+    history?:
+      | {
+          observe: (ev: unknown) => void;
+          respond: (body: string) => Response | null;
+        }
+      | undefined;
+    /** Stage B: the ledger window starts, and the recorder observes, only from `markStart()`. */
+    deferStart?: boolean | undefined;
   } = {},
   ledgerLimits: typeof LEDGER_LIMITS = LEDGER_LIMITS,
 ) {
@@ -535,17 +564,28 @@ function env(
   };
   const script: Responder[] = [];
   const fetchFn = (async (_url: unknown, init: RequestInit) => {
+    const historyResponse = transport.history?.respond(String(init.body)) ?? null;
+    if (historyResponse !== null) return historyResponse;
     const r = script.shift();
     if (!r) throw new Error("UNSCRIPTED_REQUEST");
     return r({ id: JSON.parse(String(init.body)).id });
   }) as unknown as typeof fetch;
   const evidence = createCpmmExchangeEvidenceRecorder({ maxPendingEvidence: 8 });
   const recorderLimits = { ...RLIMITS, ...limits };
+  const recording = { open: transport.deferStart !== true };
   const recorder = createCpmmPoolObservationRecorder({ limits: recorderLimits });
   const fanOut = createExchangeObserverFanOut({
     observers: [
       { label: "adapter-evidence", observe: (ev) => evidence.observe(ev) },
-      { label: "observation-recorder", observe: (ev) => recorder.observeExchange(ev) },
+      {
+        label: "observation-recorder",
+        observe: (ev) => {
+          if (recording.open) recorder.observeExchange(ev);
+        },
+      },
+      ...(transport.history
+        ? [{ label: "history-collector", observe: transport.history.observe }]
+        : []),
       ...(transport.onExchange
         ? [{ label: "test-clock", observe: () => transport.onExchange!(state) }]
         : []),
@@ -562,7 +602,11 @@ function env(
   });
   evidence.bind(session);
   session.open();
-  const sessionLedgerStart = session.getLedgerLength();
+  let sessionLedgerStart = session.getLedgerLength();
+  const markStart = () => {
+    sessionLedgerStart = session.getLedgerLength();
+    recording.open = true;
+  };
   const adapter = new RaydiumCpmmTransactionSourceAdapter({
     pool: POOL,
     session,
@@ -646,6 +690,11 @@ function env(
     to,
     finish,
     binding: adapter.getBinding(),
+    session,
+    timers,
+    ledger,
+    markStart,
+    clock: state,
     get c(): FakeClient {
       return f.instances[0]!;
     },
@@ -2154,6 +2203,8 @@ describe("CPMM observation evidence: verification", () => {
       "../candidate-scanner/CpmmResolutionAccountingLedger.js",
       "../candidate-scanner/ExactPoolHistoryEnumerator.js",
       "../candidate-scanner/RaydiumCpmmTransactionSourceAdapter.js",
+      // Schema 4 only: the read-only stage A history verifier (offline; no dispatch).
+      "./cpmm-history-evidence.js",
       // Offline verifier only; the observation module never calls acquisition or dispatch.
       "./cpmm-pool-acquisition-evidence.js",
       "./evidence-credential-sanitizer.js",
@@ -7312,5 +7363,719 @@ describe("Evidence schema 3: acquisition-bound, v1-capable request policy", () =
         },
       ],
     });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Evidence schema 4: history linkage (Step 7 slice 2 stage B)
+// ---------------------------------------------------------------------------------------------
+
+describe("Evidence schema 4: history linkage (stage B)", () => {
+  const V1_REQUEST = { maxSupportedTransactionVersion: 1 } as const;
+  const v1TxResult = (sig: string): unknown => {
+    const t = txResult(sig) as Record<string, unknown> & {
+      transaction: { message: Record<string, unknown> };
+    };
+    t.version = 1;
+    t.transaction.message.transactionConfig = {
+      priorityFee: 5_000,
+      computeUnitLimit: 200_000,
+      loadedAccountsDataSizeLimit: null,
+      heapSize: null,
+    };
+    return t;
+  };
+  const v1Responder: Responder = async ({ id }) =>
+    new Response(JSON.stringify({ jsonrpc: "2.0", id, result: v1TxResult(signatureOf(1)) }), {
+      status: 200,
+    });
+  const HISTORY_VERSIONS = {
+    historyCollector: "1111111",
+    requestSession: "4444444",
+    acquisitionEvidence: "6666666",
+    sanitizer: "573738f",
+    historyEvidence: "7777777",
+  };
+  const HISTORY_SESSION_LIMITS = {
+    lifetimeMs: 600_000,
+    maxHttpAttempts: 40,
+    requestTimeoutMs: 10_000,
+    solanaRpc: { ...LANES.SOLANA_RPC },
+  };
+  // History around the observed swap: cutoff after it, the bootstrap anchor before it.
+  const S_C = SLOT + 100;
+  const T_C = BLOCK_TIME + 40;
+  const A = { signature: syntheticSignature(77), slot: SLOT - 50, blockTime: BLOCK_TIME - 60 };
+  const OLDER = { signature: syntheticSignature(78), slot: SLOT - 80, blockTime: BLOCK_TIME - 90 };
+  const NEWER = { signature: syntheticSignature(79), slot: SLOT + 90, blockTime: BLOCK_TIME + 36 };
+  const OBSERVED = { signature: signatureOf(1), slot: SLOT, blockTime: BLOCK_TIME };
+  const BOOTSTRAP_PAGE = [A, OLDER];
+  const PAGE = [NEWER, OBSERVED, A, OLDER];
+  const historyRespond = (body: string): Response | null => {
+    const req = JSON.parse(body) as { id: number; method: string; params: unknown[] };
+    const reply = (text: string) => new Response(text, { status: 200 });
+    if (req.method === "getSlot") return reply(scalarResponse(req.id, S_C));
+    if (req.method === "getBlockTime") return reply(scalarResponse(req.id, T_C));
+    if (req.method !== "getSignaturesForAddress") return null;
+    const config = req.params[1] as Record<string, unknown>;
+    return reply(pageResponse(req.id, "minContextSlot" in config ? PAGE : BOOTSTRAP_PAGE));
+  };
+
+  type Timing = "NONE" | "BEFORE_START" | "IN_WINDOW";
+  /**
+   * One shared session: optionally a bootstrap (inside or before the observation window), the
+   * genuine v1-capable observation run, then an enumeration anchored on the bootstrap or on the
+   * observation's own accounting record; the recorder finishes last.
+   */
+  async function linkedRun(
+    bootstrap: Timing,
+    anchorOf: (
+      b: CpmmHistoryOperationResult | null,
+      ledgerClaim: CpmmAnchorClaim,
+    ) => CpmmAnchorClaim,
+  ) {
+    const box: { c: CpmmWitnessedHistoryCollector | null } = { c: null };
+    const e = env(
+      {},
+      {},
+      {
+        maxSupportedTransactionVersion: 1,
+        deferStart: true,
+        history: {
+          observe: (ev) => box.c?.onExchangeComplete(ev as PaperRequestExchangeEvidence),
+          respond: historyRespond,
+        },
+      },
+    );
+    const collector = new CpmmWitnessedHistoryCollector({
+      session: e.session,
+      rpcUrl: RPC_URL,
+      binding: e.binding,
+      pool: POOL,
+      acquisitionContextSlot: FIXTURE.poolAccount.slot,
+      timers: e.timers,
+    });
+    box.c = collector;
+    const settle = async <T>(p: Promise<T>): Promise<T> => {
+      let done = false;
+      void p.then(() => (done = true));
+      for (let i = 0; i < 80 && !done; i++) await e.to(e.clock.now + 500);
+      return p;
+    };
+    let b: CpmmHistoryOperationResult | null = null;
+    if (bootstrap === "IN_WINDOW") e.markStart();
+    if (bootstrap !== "NONE") b = await settle(collector.bootstrap());
+    if (bootstrap !== "IN_WINDOW") e.markStart();
+    // The genuine observation run (as genuineRun), v1-capable.
+    const p = e.owner.run();
+    e.c.open();
+    await e.to(Math.max(e.clock.now, OBS_START) + 10);
+    e.c.message(ackFrame());
+    await flush();
+    await e.to(RECEIVED_AT);
+    e.script.push(v1Responder);
+    e.c.message(notif(1));
+    await flush();
+    await e.to(RECEIVED_AT + 3_000);
+    e.c.message(notif(1));
+    e.c.emit("ping", Buffer.from([9, 9]));
+    await flush();
+    await e.to(NOMINAL_END);
+    e.c.message(unsubAck());
+    await flush();
+    await e.to(NOMINAL_END + 10);
+    const report = await p;
+    const record = e.ledger.records().find((r) => r.signature === signatureOf(1))!;
+    const ledgerClaim = cpmmAnchorFromLedgerRecord(record)!;
+    expect(ledgerClaim).not.toBeNull();
+    const en = await settle(collector.enumerate({ anchor: anchorOf(b, ledgerClaim) }));
+    const snapshot = e.finish(report);
+    return { e, snapshot, report, bootstrap: b, enumeration: en, ledgerClaim };
+  }
+  type Linked = Awaited<ReturnType<typeof linkedRun>>;
+
+  const sealHistory = (
+    result: CpmmHistoryOperationResult,
+    acquisitionDir: string,
+    bundleId: string,
+    bootstrap?: { dir: string; result: CpmmHistoryOperationResult },
+  ) => {
+    const r = sealCpmmHistoryEvidence({
+      projectRoot: freshRoot(),
+      bundleId,
+      operation: result.operation,
+      result,
+      acquisitionDir,
+      sessionLimits: HISTORY_SESSION_LIMITS,
+      componentVersions: HISTORY_VERSIONS,
+      stopReasonAfterDecision: null,
+      credentials: { urls: [...CREDENTIALS.urls], additional: [...CREDENTIALS.additional] },
+      ...(bootstrap === undefined ? {} : { bootstrap }),
+    });
+    if (!r.ok) throw new Error(`history seal failed: ${r.code}`);
+    return { dir: r.outDir, manifestSha256: r.manifestSha256 };
+  };
+  const observationInput = (run: Linked, over: Partial<SealCpmmObservationInput> = {}) =>
+    sealInput(run.snapshot, run.e.recorder, {
+      plan: { ...plan(), transactionRequest: V1_REQUEST } as SealCpmmObservationInput["plan"],
+      ...over,
+    });
+  const sealedObservation = (input: SealCpmmObservationInput) => {
+    const r = sealCpmmObservationEvidence(input);
+    if (!r.ok) throw new Error(`observation seal failed: ${r.status} ${r.code}`);
+    return r.outDir;
+  };
+
+  interface Bundles {
+    run: Linked;
+    acquisitionDir: string;
+    bootstrap: { dir: string; manifestSha256: string } | null;
+    enumeration: { dir: string; manifestSha256: string };
+    observation: string;
+    schema3: string;
+  }
+  async function bundlesFor(
+    bootstrap: Timing,
+    anchorOf: Parameters<typeof linkedRun>[1],
+    label: string,
+  ): Promise<Bundles> {
+    const acquisition = await sealAcquisition("success", `acquisition-${label}`);
+    const run = await linkedRun(bootstrap, anchorOf);
+    const b =
+      run.bootstrap === null
+        ? null
+        : sealHistory(run.bootstrap, acquisition.outDir, `bootstrap-${label}`);
+    const enumeration = sealHistory(
+      run.enumeration,
+      acquisition.outDir,
+      `enumeration-${label}`,
+      b !== null && run.enumeration.inputs?.anchor?.source === "BOOTSTRAP_PAGE"
+        ? { dir: b.dir, result: run.bootstrap! }
+        : undefined,
+    );
+    const historyDirs = {
+      ...(b === null ? {} : { bootstrap: b.dir }),
+      enumeration: enumeration.dir,
+    };
+    return {
+      run,
+      acquisitionDir: acquisition.outDir,
+      bootstrap: b,
+      enumeration,
+      observation: sealedObservation(
+        observationInput(run, { acquisitionDir: acquisition.outDir, historyDirs }),
+      ),
+      schema3: sealedObservation(observationInput(run, { acquisitionDir: acquisition.outDir })),
+    };
+  }
+  const cache = new Map<string, Promise<Bundles>>();
+  const once = (label: string, make: () => Promise<Bundles>) => {
+    if (!cache.has(label)) cache.set(label, make());
+    return cache.get(label)!;
+  };
+  const both = () =>
+    once("both", () => bundlesFor("IN_WINDOW", (b) => b!.bootstrap!.anchor!, "both"));
+  const before = () =>
+    once("before", () => bundlesFor("BEFORE_START", (b) => b!.bootstrap!.anchor!, "before"));
+  const ledgerAnchored = () => once("ledger", () => bundlesFor("NONE", (_b, c) => c, "ledger"));
+  const wrongAnchor = (label: string, edit: (c: Record<string, unknown>) => void) =>
+    once(`wrong-anchor-${label}`, () =>
+      bundlesFor(
+        "NONE",
+        (_b, c) => {
+          const claim = { ...c } as Record<string, unknown>;
+          edit(claim);
+          return claim as unknown as CpmmAnchorClaim;
+        },
+        `wrong-anchor-${label}`,
+      ),
+    );
+  const verifyLinked = (dir: string, x: Bundles, historyDirs: Record<string, unknown>) =>
+    verifyCpmmObservationEvidence(dir, {
+      acquisitionDir: x.acquisitionDir,
+      analysisSecrets: [...ANALYSIS.analysisSecrets],
+      historyDirs: historyDirs as { bootstrap?: string; enumeration?: string },
+    });
+  const roleOf = (v: ReturnType<typeof verifyCpmmObservationEvidence>, role: string) =>
+    v.historyLinkage!.roles.find((r) => r.role === role)!;
+  const allDirs = (x: Bundles) => ({
+    ...(x.bootstrap === null ? {} : { bootstrap: x.bootstrap.dir }),
+    enumeration: x.enumeration.dir,
+  });
+
+  it("L01: schemas 1-3 are unchanged and never read historyDirs", async () => {
+    const x = await both();
+    const throwing: Record<string, unknown> = {
+      acquisitionDir: x.acquisitionDir,
+      analysisSecrets: [...ANALYSIS.analysisSecrets],
+    };
+    Object.defineProperty(throwing, "historyDirs", {
+      enumerable: true,
+      get() {
+        throw new Error("historyDirs must not be read for schemas 1-3");
+      },
+    });
+    // Schema 3 of the same run: exactly the base manifest keys, no links file, no linkage result.
+    const plain = verifyCpmmObservationEvidence(x.schema3, {
+      acquisitionDir: x.acquisitionDir,
+      analysisSecrets: [...ANALYSIS.analysisSecrets],
+    });
+    const withDirs = verifyCpmmObservationEvidence(
+      x.schema3,
+      throwing as CpmmEvidenceVerificationOptions,
+    );
+    expect(withDirs).toEqual(plain);
+    expect(plain.integrity).toEqual({ ok: true, problems: [] });
+    expect(plain).not.toHaveProperty("historyLinkage");
+    expect(Object.keys(readJson(x.schema3, CPMM_EVIDENCE_FILES.manifest)).sort()).toEqual([
+      "componentVersions",
+      "evidenceSchemaVersion",
+      "files",
+      "kind",
+      "version",
+    ]);
+    expect(existsSync(path.join(x.schema3, CPMM_HISTORY_LINKS_FILE))).toBe(false);
+    // Schemas 1 and 2 likewise ignore historyDirs.
+    const { dir: schema1 } = await shared;
+    expect(
+      verifyCpmmObservationEvidence(schema1, throwing as CpmmEvidenceVerificationOptions),
+    ).toEqual(
+      verifyCpmmObservationEvidence(schema1, {
+        acquisitionDir: x.acquisitionDir,
+        analysisSecrets: [...ANALYSIS.analysisSecrets],
+      }),
+    );
+    // The frozen schema 1-3 policy table is unchanged; schema 4 has its own policy.
+    expect(CPMM_EVIDENCE_SCHEMA_POLICIES).toEqual({
+      1: { acquisitionBound: false, maxSupportedTransactionVersion: 0 },
+      2: { acquisitionBound: true, maxSupportedTransactionVersion: 0 },
+      3: { acquisitionBound: true, maxSupportedTransactionVersion: 1 },
+    });
+    expect(CPMM_HISTORY_LINKED_SCHEMA_POLICY).toEqual({
+      acquisitionBound: true,
+      maxSupportedTransactionVersion: 1,
+    });
+    // A links file in a schema 3 bundle is an unknown path; a schema 3 manifest with links (or a
+    // schema 4 manifest without them) is unsupported.
+    const extra = copyOf(x.schema3);
+    cpSync(
+      path.join(x.observation, CPMM_HISTORY_LINKS_FILE),
+      path.join(extra, CPMM_HISTORY_LINKS_FILE),
+    );
+    reseal(extra, CPMM_EVIDENCE_FILES.manifest, (m) => {
+      const b = readFileSync(path.join(extra, CPMM_HISTORY_LINKS_FILE));
+      (m.files as unknown[]).push({
+        path: CPMM_HISTORY_LINKS_FILE,
+        bytes: b.length,
+        sha256: sha(b),
+      });
+      (m.files as { path: string }[]).sort((a, c) => (a.path < c.path ? -1 : 1));
+    });
+    expect(verifyCpmmObservationEvidence(extra).integrity.problems).toContain(
+      `MANIFEST_PATH_UNKNOWN:${CPMM_HISTORY_LINKS_FILE}`,
+    );
+    const three = copyOf(x.observation);
+    reseal(three, CPMM_EVIDENCE_FILES.manifest, (m) => void (m.evidenceSchemaVersion = 3));
+    expect(verifyCpmmObservationEvidence(three).integrity).toEqual({
+      ok: false,
+      problems: ["EVIDENCE_SCHEMA_VERSION_UNSUPPORTED"],
+    });
+    const four = copyOf(x.schema3);
+    reseal(four, CPMM_EVIDENCE_FILES.manifest, (m) => void (m.evidenceSchemaVersion = 4));
+    expect(verifyCpmmObservationEvidence(four).integrity).toEqual({
+      ok: false,
+      problems: ["EVIDENCE_SCHEMA_VERSION_UNSUPPORTED"],
+    });
+  });
+
+  it("L02: schema 4 links both roles by digest; linkage stays separate from observation results", async () => {
+    const x = await both();
+    const manifest = readJson(x.observation, CPMM_EVIDENCE_FILES.manifest);
+    const links = [
+      { role: "BOOTSTRAP", manifestSha256: x.bootstrap!.manifestSha256 },
+      { role: "ENUMERATION", manifestSha256: x.enumeration.manifestSha256 },
+    ];
+    expect(manifest).toMatchObject({ evidenceSchemaVersion: 4, historyLinks: links });
+    expect(readJson(x.observation, CPMM_HISTORY_LINKS_FILE)).toEqual({
+      kind: "CPMM_OBSERVATION_HISTORY_LINKS",
+      version: 1,
+      links,
+    });
+    for (const f of [CPMM_HISTORY_LINKS_FILE, CPMM_EVIDENCE_FILES.manifest]) {
+      const text = readFileSync(path.join(x.observation, f), "utf8");
+      expect(text.includes(TMP) || text.includes(TMP.split(path.sep).join("/")), f).toBe(false);
+    }
+    expect(readJson(x.observation, CPMM_EVIDENCE_FILES.poolContext)).toMatchObject({ version: 4 });
+    expect(readJson(x.observation, CPMM_EVIDENCE_FILES.report)).toMatchObject({
+      version: 4,
+      transactionRequest: V1_REQUEST,
+    });
+
+    const v = verifyLinked(x.observation, x, allDirs(x));
+    const schema3 = verifyCpmmObservationEvidence(x.schema3, {
+      acquisitionDir: x.acquisitionDir,
+      analysisSecrets: [...ANALYSIS.analysisSecrets],
+    });
+    // Observation integrity, retention and rederivation are exactly those of the same run as schema 3.
+    expect(v.integrity).toEqual({ ok: true, problems: [] });
+    expect(v.retention).toEqual(schema3.retention);
+    expect(v.rederivation).toEqual(schema3.rederivation);
+    expect(v.acquisitionBinding).toEqual(schema3.acquisitionBinding);
+    expect(v.flags).toEqual(CPMM_EVIDENCE_FALSE_FLAGS);
+    const bootstrapSeq = x.run.bootstrap!.exchanges[0]!.entry.seq;
+    const enumerationSeqs = x.run.enumeration.exchanges.map((e) => e.entry.seq);
+    expect(v.historyLinkage).toEqual({
+      roles: [
+        {
+          role: "BOOTSTRAP",
+          status: "LINKED",
+          findings: [],
+          linkedManifestSha256: x.bootstrap!.manifestSha256,
+          manifestSha256: x.bootstrap!.manifestSha256,
+          overlappingSeqs: [bootstrapSeq],
+          outsideSeqs: [],
+          ledgerAnchor: "NOT_APPLICABLE",
+          history: expect.objectContaining({
+            operation: "BOOTSTRAP",
+            usability: { usable: false, reasons: ["NOT_AN_ENUMERATION"] },
+            bootstrapAnchor: expect.objectContaining({ status: "ESTABLISHED" }),
+          }),
+        },
+        {
+          role: "ENUMERATION",
+          status: "LINKED",
+          findings: [],
+          linkedManifestSha256: x.enumeration.manifestSha256,
+          manifestSha256: x.enumeration.manifestSha256,
+          overlappingSeqs: enumerationSeqs,
+          outsideSeqs: [],
+          ledgerAnchor: "NOT_APPLICABLE",
+          history: expect.objectContaining({
+            operation: "ENUMERATION",
+            usability: { usable: true, reasons: [] },
+          }),
+        },
+      ],
+      otherExchangeCounts: [
+        { purpose: "CPMM_HISTORY_BOOTSTRAP_PAGE", observed: 1, linked: 1, agrees: true },
+        { purpose: "CPMM_HISTORY_CUTOFF_SLOT", observed: 1, linked: 1, agrees: true },
+        { purpose: "CPMM_HISTORY_CUTOFF_BLOCK_TIME", observed: 1, linked: 1, agrees: true },
+        { purpose: "CPMM_HISTORY_PAGE", observed: 1, linked: 1, agrees: true },
+      ],
+      sessionIdentityEstablished: false,
+    });
+    // The enumeration's recorded bootstrap entry is never counted twice.
+    expect(readJson(x.enumeration.dir, "session-ledger.json").bootstrapEntry).toMatchObject({
+      seq: bootstrapSeq,
+    });
+  });
+
+  it("L02: missing, altered or wrong history dependencies", async () => {
+    const x = await both();
+    // Missing directory: only the bootstrap is evaluated and counted.
+    const onlyBootstrap = verifyLinked(x.observation, x, { bootstrap: x.bootstrap!.dir });
+    expect(roleOf(onlyBootstrap, "BOOTSTRAP").status).toBe("LINKED");
+    expect(roleOf(onlyBootstrap, "ENUMERATION")).toMatchObject({
+      status: "MISSING_DEPENDENCY",
+      findings: ["HISTORY_DIRECTORY_NOT_SUPPLIED"],
+      history: null,
+    });
+    expect(onlyBootstrap.historyLinkage!.otherExchangeCounts.map((c) => c.purpose)).toEqual([
+      "CPMM_HISTORY_BOOTSTRAP_PAGE",
+    ]);
+    expect(verifyLinked(x.observation, x, {}).historyLinkage!.roles.map((r) => r.status)).toEqual([
+      "MISSING_DEPENDENCY",
+      "MISSING_DEPENDENCY",
+    ]);
+    // Swapped directories: each digest mismatches; the enumeration keeps its own (now unusable) results.
+    const swapped = verifyLinked(x.observation, x, {
+      bootstrap: x.enumeration.dir,
+      enumeration: x.bootstrap!.dir,
+    });
+    expect(swapped.historyLinkage!.roles.map((r) => [r.status, r.findings])).toEqual([
+      ["DIGEST_MISMATCH", ["HISTORY_MANIFEST_DIGEST"]],
+      ["DIGEST_MISMATCH", ["HISTORY_MANIFEST_DIGEST"]],
+    ]);
+    // A tampered history file under the same manifest: its own verifier fails.
+    const broken = copyOf(x.enumeration.dir);
+    const planFile = path.join(broken, "history-plan.json");
+    const bytes = readFileSync(planFile);
+    bytes[bytes.length - 2] = bytes[bytes.length - 2]! ^ 0x01;
+    writeFileSync(planFile, bytes);
+    const invalid = roleOf(
+      verifyLinked(x.observation, x, { bootstrap: x.bootstrap!.dir, enumeration: broken }),
+      "ENUMERATION",
+    );
+    expect(invalid).toMatchObject({
+      status: "DEPENDENCY_INVALID",
+      findings: ["HISTORY_INTEGRITY"],
+    });
+    expect(invalid.history!.integrity.ok).toBe(false);
+    // The enumeration verified without its bootstrap dependency: linked, but its usability preserved as false.
+    const unusable = roleOf(
+      verifyLinked(x.observation, x, { enumeration: x.enumeration.dir }),
+      "ENUMERATION",
+    );
+    expect(unusable.status).toBe("LINKED");
+    expect(unusable.history!.usability.usable).toBe(false);
+    // The links file must equal the manifest's links, one per role in order.
+    const linksOnly = copyOf(x.observation);
+    reseal(linksOnly, CPMM_HISTORY_LINKS_FILE, (d) => void (d.links as unknown[]).pop());
+    expect(verifyLinked(linksOnly, x, allDirs(x)).integrity).toEqual({
+      ok: false,
+      problems: ["HISTORY_LINKS_MANIFEST_MISMATCH"],
+    });
+    const duplicateRole = copyOf(x.observation);
+    const twice = [
+      { role: "ENUMERATION", manifestSha256: x.enumeration.manifestSha256 },
+      { role: "ENUMERATION", manifestSha256: x.enumeration.manifestSha256 },
+    ];
+    reseal(duplicateRole, CPMM_HISTORY_LINKS_FILE, (d) => void (d.links = twice));
+    reseal(duplicateRole, CPMM_EVIDENCE_FILES.manifest, (m) => void (m.historyLinks = twice));
+    expect(verifyLinked(duplicateRole, x, allDirs(x)).integrity).toEqual({
+      ok: false,
+      problems: ["HISTORY_LINKS_INVALID"],
+    });
+    // A wrong role: the links file names the enumeration's digest as the bootstrap.
+    const wrongRole = copyOf(x.observation);
+    const roleLinks = [{ role: "BOOTSTRAP", manifestSha256: x.enumeration.manifestSha256 }];
+    reseal(wrongRole, CPMM_HISTORY_LINKS_FILE, (d) => void (d.links = roleLinks));
+    reseal(wrongRole, CPMM_EVIDENCE_FILES.manifest, (m) => void (m.historyLinks = roleLinks));
+    const wr = verifyLinked(wrongRole, x, { bootstrap: x.enumeration.dir });
+    expect(wr.integrity.ok).toBe(true);
+    expect(wr.historyLinkage!.roles).toEqual([
+      expect.objectContaining({
+        status: "DEPENDENCY_INVALID",
+        findings: ["HISTORY_ROLE_MISMATCH"],
+      }),
+    ]);
+    // A history bound to a different acquisition: contradicted (observation results unchanged).
+    const otherAcquisition = await sealAcquisition("success", "acquisition-other-history");
+    const foreign = sealHistory(x.run.enumeration, otherAcquisition.outDir, "enumeration-foreign", {
+      dir: sealHistory(x.run.bootstrap!, otherAcquisition.outDir, "bootstrap-foreign").dir,
+      result: x.run.bootstrap!,
+    });
+    const foreignLinks = [{ role: "ENUMERATION", manifestSha256: foreign.manifestSha256 }];
+    const relinked = copyOf(x.observation);
+    reseal(relinked, CPMM_HISTORY_LINKS_FILE, (d) => void (d.links = foreignLinks));
+    reseal(relinked, CPMM_EVIDENCE_FILES.manifest, (m) => void (m.historyLinks = foreignLinks));
+    const fr = roleOf(verifyLinked(relinked, x, { enumeration: foreign.dir }), "ENUMERATION");
+    expect(fr.status).toBe("CONTRADICTED");
+    expect(fr.findings).toContain("CONTRADICTED:ACQUISITION_DIGEST");
+    // A different pool binding in the observation's plan: contradicted for every role.
+    const rebound = copyOf(x.observation);
+    reseal(rebound, CPMM_EVIDENCE_FILES.plan, (d) => {
+      (d.plan as { binding: { candidateMint: string } }).binding.candidateMint = WSOL_MINT;
+    });
+    const rb = verifyLinked(rebound, x, allDirs(x));
+    expect(
+      rb.historyLinkage!.roles.map((r) => r.findings.includes("CONTRADICTED:BINDING")),
+    ).toEqual([true, true]);
+  });
+
+  it("L02: ledger-entry and other-exchange-count contradictions; linkage never changes observation integrity", async () => {
+    const x = await both();
+    const enumerationSeq = x.run.enumeration.exchanges[0]!.entry.seq;
+    const entryEdit = copyOf(x.observation);
+    reseal(entryEdit, CPMM_EVIDENCE_FILES.sessionLedger, (d) => {
+      const w = (d.window as { value: Record<string, number>[] }).value.find(
+        (e) => e.seq === enumerationSeq,
+      )!;
+      w.dispatchedAtMs = w.dispatchedAtMs! + 1;
+    });
+    const ev = verifyLinked(entryEdit, x, allDirs(x));
+    expect(ev.integrity.ok).toBe(true);
+    expect(roleOf(ev, "ENUMERATION")).toMatchObject({
+      status: "CONTRADICTED",
+      findings: [`CONTRADICTED:LEDGER_ENTRY:${enumerationSeq}`],
+    });
+    expect(roleOf(ev, "BOOTSTRAP").status).toBe("LINKED");
+    const countEdit = copyOf(x.observation);
+    reseal(countEdit, CPMM_EVIDENCE_FILES.sessionLedger, (d) => {
+      const k = (d.otherExchanges as { byKey: { purpose: string; count: number }[] }).byKey.find(
+        (e) => e.purpose === "CPMM_HISTORY_PAGE",
+      )!;
+      k.count += 1;
+    });
+    const cv = verifyLinked(countEdit, x, allDirs(x));
+    expect(cv.integrity.ok).toBe(true);
+    expect(roleOf(cv, "ENUMERATION")).toMatchObject({
+      status: "CONTRADICTED",
+      findings: ["CONTRADICTED:OTHER_EXCHANGE_COUNT:CPMM_HISTORY_PAGE"],
+    });
+    expect(cv.historyLinkage!.otherExchangeCounts).toContainEqual({
+      purpose: "CPMM_HISTORY_PAGE",
+      observed: 2,
+      linked: 1,
+      agrees: false,
+    });
+    // An exchange still in flight in one snapshot (never seen completing by the recorder) compares
+    // by its dispatch fields only, and is not counted.
+    const pageSeq = x.run.enumeration.exchanges.at(-1)!.entry.seq;
+    const inFlight = copyOf(x.observation);
+    reseal(inFlight, CPMM_EVIDENCE_FILES.sessionLedger, (d) => {
+      const w = (d.window as { value: Record<string, unknown>[] }).value.find(
+        (e) => e.seq === pageSeq,
+      )!;
+      Object.assign(w, { completedAtMs: null, httpStatus: null, bodyComplete: false });
+      const k = (d.otherExchanges as { byKey: { purpose: string; count: number }[] }).byKey.find(
+        (e) => e.purpose === "CPMM_HISTORY_PAGE",
+      )!;
+      k.count = 0;
+    });
+    const fv = verifyLinked(inFlight, x, allDirs(x));
+    expect(fv.integrity).toEqual({ ok: true, problems: [] });
+    expect(roleOf(fv, "ENUMERATION")).toMatchObject({ status: "LINKED", findings: [] });
+    expect(fv.historyLinkage!.otherExchangeCounts).toContainEqual({
+      purpose: "CPMM_HISTORY_PAGE",
+      observed: 0,
+      linked: 0,
+      agrees: true,
+    });
+    // Contradicted linkage leaves the observation's own results untouched.
+    const plain = verifyLinked(x.observation, x, allDirs(x));
+    for (const v of [ev, cv]) {
+      expect(v.historyLinkage!.sessionIdentityEstablished).toBe(false);
+      expect(v.flags).toEqual(CPMM_EVIDENCE_FALSE_FLAGS);
+    }
+    expect(cv.rederivation).toEqual(plain.rederivation);
+  });
+
+  it("L02: seqs outside the window are reported; zero overlap is NO_OVERLAP, never LINKED", async () => {
+    const x = await before();
+    const v = verifyLinked(x.observation, x, allDirs(x));
+    const bootstrapSeq = x.run.bootstrap!.exchanges[0]!.entry.seq;
+    expect(v.integrity.ok).toBe(true);
+    expect(roleOf(v, "BOOTSTRAP")).toMatchObject({
+      status: "NO_OVERLAP",
+      findings: [`OUTSIDE_OBSERVATION_WINDOW:${bootstrapSeq}`],
+      overlappingSeqs: [],
+      outsideSeqs: [bootstrapSeq],
+    });
+    expect(roleOf(v, "ENUMERATION").status).toBe("LINKED");
+    expect(v.historyLinkage!.otherExchangeCounts[0]).toEqual({
+      purpose: "CPMM_HISTORY_BOOTSTRAP_PAGE",
+      observed: 0,
+      linked: 0,
+      agrees: true,
+    });
+    expect(v.historyLinkage!.sessionIdentityEstablished).toBe(false);
+  });
+
+  it("L02: LEDGER_RECORD anchors are checked against the observation's accounting records", async () => {
+    const x = await ledgerAnchored();
+    const v = verifyLinked(x.observation, x, allDirs(x));
+    expect(v.historyLinkage!.roles).toEqual([
+      expect.objectContaining({
+        role: "ENUMERATION",
+        status: "LINKED",
+        ledgerAnchor: "CONFIRMED",
+        history: expect.objectContaining({ usability: { usable: true, reasons: [] } }),
+      }),
+    ]);
+    for (const [label, edit, usable] of [
+      ["sequence", (c: Record<string, unknown>) => void ((c.ledgerSequence as number) += 50), true],
+      ["signature", (c: Record<string, unknown>) => void (c.signature = A.signature), false],
+      ["slot", (c: Record<string, unknown>) => void ((c.slot as number) -= 1), false],
+      ["block-time", (c: Record<string, unknown>) => void ((c.blockTimeSec as number) -= 1), false],
+    ] as const) {
+      const w = await wrongAnchor(label, edit);
+      const wv = verifyLinked(w.observation, w, allDirs(w));
+      const role = roleOf(wv, "ENUMERATION");
+      expect(role, label).toMatchObject({
+        status: "CONTRADICTED",
+        ledgerAnchor: "CONTRADICTED",
+        findings: ["CONTRADICTED:LEDGER_ANCHOR"],
+      });
+      // The history bundle's own usability is preserved as its verifier returned it.
+      expect(role.history!.usability.usable, label).toBe(usable);
+    }
+    // Unreadable accounting records: the anchor cannot be checked, never confirmed.
+    const unread = copyOf(x.observation);
+    reseal(
+      unread,
+      CPMM_EVIDENCE_FILES.ledger,
+      (d) => void (d.records = { status: "NOT_SUPPLIED" }),
+    );
+    const uv = verifyLinked(unread, x, allDirs(x));
+    expect(uv.integrity).toEqual({ ok: true, problems: [] });
+    expect(roleOf(uv, "ENUMERATION").ledgerAnchor).toBe("UNAVAILABLE");
+  });
+
+  it("L03: seal-time refusals write nothing", async () => {
+    const x = await both();
+    const attempt = (over: Partial<SealCpmmObservationInput>) => {
+      const root = freshRoot();
+      const r = sealCpmmObservationEvidence(
+        observationInput(x.run, { projectRoot: root, acquisitionDir: x.acquisitionDir, ...over }),
+      );
+      expect(readdirSync(root)).toEqual([]);
+      return r;
+    };
+    expect(attempt({ historyDirs: { bootstrap: x.enumeration.dir } })).toMatchObject({
+      status: "SEAL_REFUSED",
+      code: "HISTORY_LINK:ROLE_MISMATCH:BOOTSTRAP",
+    });
+    const brokenDir = copyOf(x.enumeration.dir);
+    writeFileSync(path.join(brokenDir, "extra.json"), "{}");
+    expect(attempt({ historyDirs: { enumeration: brokenDir } })).toMatchObject({
+      status: "SEAL_REFUSED",
+      code: "HISTORY_LINK:INTEGRITY:ENUMERATION",
+    });
+    const otherAcquisition = await sealAcquisition("success", "acquisition-l03");
+    const foreign = sealHistory(x.run.bootstrap!, otherAcquisition.outDir, "bootstrap-l03");
+    expect(attempt({ historyDirs: { bootstrap: foreign.dir } })).toMatchObject({
+      status: "SEAL_REFUSED",
+      code: "HISTORY_LINK:ACQUISITION_DIGEST:BOOTSTRAP",
+    });
+    expect(attempt({ historyDirs: {} })).toMatchObject({
+      status: "SEAL_INPUT_INVALID",
+      code: "HISTORY_LINKS_EMPTY",
+    });
+    expect(attempt({ historyDirs: { enumeration: "relative/dir" } })).toMatchObject({
+      status: "SEAL_INPUT_INVALID",
+      code: "HISTORY_DIRECTORY_INVALID",
+    });
+    expect(
+      attempt({
+        historyDirs: { enumeration: x.enumeration.dir },
+        plan: plan() as SealCpmmObservationInput["plan"],
+      }),
+    ).toMatchObject({ status: "SEAL_INPUT_INVALID", code: "HISTORY_LINKS_REQUIRE_V1_ACQUISITION" });
+    const { acquisitionDir: _a, ...noAcquisition } = observationInput(x.run, {
+      historyDirs: { enumeration: x.enumeration.dir },
+    });
+    void _a;
+    const root = freshRoot();
+    expect(sealCpmmObservationEvidence({ ...noAcquisition, projectRoot: root })).toMatchObject({
+      status: "SEAL_INPUT_INVALID",
+      code: "TRANSACTION_REQUEST_POLICY_REQUIRES_ACQUISITION",
+    });
+    expect(readdirSync(root)).toEqual([]);
+  });
+
+  it("L03: the stage A linkage helper returns frozen fields from the same verified inspection", async () => {
+    const x = await both();
+    const view = readCpmmHistoryEvidenceForLinkage(x.enumeration.dir, {
+      acquisitionDir: x.acquisitionDir,
+      bootstrapDir: x.bootstrap!.dir,
+    });
+    expect(view.verification).toEqual(
+      verifyCpmmHistoryEvidence(x.enumeration.dir, {
+        acquisitionDir: x.acquisitionDir,
+        bootstrapDir: x.bootstrap!.dir,
+      }),
+    );
+    expect(view.linkage).toMatchObject({
+      operation: "ENUMERATION",
+      manifestSha256: x.enumeration.manifestSha256,
+      anchorStatus: "VALID",
+      owned: JSON.parse(JSON.stringify(x.run.enumeration.ledger!.entries)),
+    });
+    expect(Object.isFrozen(view.linkage)).toBe(true);
+    expect(Object.isFrozen(view.linkage!.owned[0])).toBe(true);
+    const broken = copyOf(x.enumeration.dir);
+    writeFileSync(path.join(broken, "extra.json"), "{}");
+    expect(readCpmmHistoryEvidenceForLinkage(broken).linkage).toBeNull();
   });
 });
