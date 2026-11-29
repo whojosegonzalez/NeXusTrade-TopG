@@ -433,6 +433,14 @@ function exchangeIntegrity(
   return null;
 }
 
+/**
+ * The analyzer's own accounting and chronology check, exported unchanged so offline verification
+ * can apply it to every retained exchange, including those no analysis consumed.
+ */
+export const cpmmHistoryExchangeIntegrity = exchangeIntegrity;
+/** The response cap each request kind is dispatched with, exported unchanged. */
+export const cpmmHistoryResponseCap = capFor;
+
 // ---------------------------------------------------------------------------------------------
 // Binding and anchor claims
 // ---------------------------------------------------------------------------------------------
@@ -1008,6 +1016,62 @@ export interface CpmmUnclaimedDispatch {
   readonly reason: string;
 }
 
+/**
+ * Frozen snapshots of the inputs the operation held, taken by the collector (never the caller's
+ * objects). A field is `null` when the value was not established, not consumed or not applicable;
+ * no effective value is ever filled in.
+ */
+export interface CpmmHistoryOperationInputs {
+  /** The collector's own copy of the binding when validated at construction; otherwise null. */
+  readonly binding: CpmmAdapterBinding | null;
+  /** Enumeration: the constructor value when a safe non-negative integer; bootstrap: null. */
+  readonly acquisitionContextSlot: number | null;
+  /**
+   * Enumeration: the collector's copy of the supplied claim, taken once when the operation body
+   * starts and used for every check and analysis step; null unless that copy is a valid claim.
+   */
+  readonly anchor: CpmmAnchorClaim | null;
+  /** NOT_APPLICABLE (bootstrap), NOT_CONSUMED (the body never ran), VALID or INVALID. */
+  readonly anchorStatus: "NOT_APPLICABLE" | "NOT_CONSUMED" | "VALID" | "INVALID";
+  /** The effective absolute deadline; null after a start clock failure or OPTIONS_INVALID. */
+  readonly deadlineMs: number | null;
+  readonly deadlineSupplied: boolean;
+  readonly signalSupplied: boolean;
+}
+
+/**
+ * CLAIMED: dispatched with a claimed exchange. UNCLAIMED: dispatched without one (`detail` is the
+ * unclaimed reason). DECLINED: never dispatched, and the session's dispatch promise was observed to
+ * settle before the decision (`detail` is the session's refusal code; DISPATCH_EXCEPTION when it
+ * rejected or threw; DISPATCH_NOT_RECORDED when it reported a dispatch that never reached the
+ * dispatch record, a session contract violation). PENDING: never dispatched and no settlement
+ * observed before the decision. A sticky owned refusal alone never makes a request DECLINED.
+ */
+export type CpmmHistoryRequestDisposition = "CLAIMED" | "UNCLAIMED" | "DECLINED" | "PENDING";
+
+/** One owned request slot, in creation order, as it stood at the decision. */
+export interface CpmmHistoryRequestRecord {
+  readonly kind: CpmmHistoryRequestKind;
+  readonly jsonRpcId: number;
+  /** The guarded clock reading the collector used when constructing the request. */
+  readonly createdAtMs: number;
+  readonly timeoutMs: number;
+  readonly maxResponseBytes: number;
+  readonly dispatchedSeq: number | null;
+  readonly disposition: CpmmHistoryRequestDisposition;
+  readonly detail: string | null;
+  /** The owned refusal the collector made sticky while the request was queued, or null. */
+  readonly stickyRefusal: string | null;
+}
+
+/** The frozen ledger snapshot the final cross-check used; `endLength` is derived from it. */
+export interface CpmmHistoryLedgerSnapshot {
+  readonly startLength: number;
+  readonly endLength: number;
+  /** Every entry from `startLength` on (owned and unrelated), with exactly the ledger fields. */
+  readonly entries: readonly PaperRequestLedgerEntry[];
+}
+
 export interface CpmmHistoryOperationResult {
   readonly operation: "BOOTSTRAP" | "ENUMERATION";
   /** The first failure, or the analysis outcome when there was none. */
@@ -1028,6 +1092,18 @@ export interface CpmmHistoryOperationResult {
   readonly usable: boolean;
   readonly startedAtMs: number | null;
   readonly decidedAtMs: number | null;
+  /** Null for usage refusals, which consumed nothing. */
+  readonly inputs: CpmmHistoryOperationInputs | null;
+  /** Every owned request slot in creation order (empty for usage refusals). */
+  readonly requests: readonly CpmmHistoryRequestRecord[];
+  /** Null for usage refusals, which read no ledger. */
+  readonly ledger: CpmmHistoryLedgerSnapshot | null;
+  /**
+   * The session-open value sampled once at the decision boundary (after the final clock read);
+   * null when the operation sent nothing and the state was not sampled. This is the collector's
+   * observation; any later stop-reason read by a caller is a separate, later fact.
+   */
+  readonly sessionOpenAtDecision: boolean | null;
   readonly nonCertifications: typeof CPMM_HISTORY_NON_CERTIFICATIONS;
 }
 
@@ -1037,6 +1113,12 @@ interface OwnedSlot {
   readonly requestBody: string;
   readonly jsonRpcId: number;
   readonly maxResponseBytes: number;
+  readonly createdAtMs: number;
+  readonly timeoutMs: number;
+  /** Set once while queued; the session declines the request whenever it reaches it. */
+  stickyRefusal: string | null;
+  /** A settlement of session.dispatch observed before the decision with no dispatch record. */
+  declined: string | null;
   dispatched: PaperRequestLedgerEntry | null;
   dispatchDuplicated: boolean;
   record: CpmmHistoryExchange | null;
@@ -1068,6 +1150,35 @@ const OWNED_REFUSAL = Object.freeze({
   deadline: "CPMM_HISTORY_DEADLINE_EXPIRED",
   closed: "CPMM_HISTORY_OPERATION_CLOSED",
 });
+
+/** A primitive value as read; an object or function becomes undefined (never a valid field). */
+const primitiveField = (v: unknown): unknown =>
+  v !== null && (typeof v === "object" || typeof v === "function") ? undefined : v;
+
+/**
+ * The collector's own frozen copy of a supplied anchor claim: each known field read exactly once,
+ * primitives only, so the caller's object is never frozen or re-read. The copy is valid exactly
+ * when the supplied fields are (object-valued fields are invalid either way); a non-record is null.
+ */
+function copyAnchorClaim(a: unknown): CpmmAnchorClaim | null {
+  if (!isRecord(a)) return null;
+  const source = primitiveField(a.source);
+  const copy: Record<string, unknown> = {
+    source,
+    signature: primitiveField(a.signature),
+    slot: primitiveField(a.slot),
+    blockTimeSec: primitiveField(a.blockTimeSec),
+  };
+  if (source === "BOOTSTRAP_PAGE") copy.bootstrapSeq = primitiveField(a.bootstrapSeq);
+  if (source === "LEDGER_RECORD") copy.ledgerSequence = primitiveField(a.ledgerSequence);
+  return Object.freeze(copy) as unknown as CpmmAnchorClaim;
+}
+
+/** Exactly the ledger fields of an entry, as a new frozen object. */
+const ledgerProjection = (e: PaperRequestLedgerEntry): PaperRequestLedgerEntry =>
+  Object.freeze(
+    Object.fromEntries(LEDGER_FIELDS.map((k) => [k, e[k]])),
+  ) as unknown as PaperRequestLedgerEntry;
 
 /**
  * One collector per (session, binding). Wire `onExchangeComplete` into the session at construction,
@@ -1191,7 +1302,9 @@ export class CpmmWitnessedHistoryCollector {
       options,
       CPMM_HISTORY_LIMITS.enumerationDeadlineMs,
       async (op) => {
-        const anchor = options?.anchor;
+        // One copy of the supplied claim, used for every check below and recorded as consumed.
+        const anchor = copyAnchorClaim(options?.anchor) as CpmmAnchorClaim;
+        op.setAnchor(anchor);
         if (anchor?.source === "BOOTSTRAP_PAGE") {
           const b = this.#bootstrapResult?.bootstrap;
           const settled =
@@ -1254,6 +1367,10 @@ export class CpmmWitnessedHistoryCollector {
       usable: false,
       startedAtMs: null,
       decidedAtMs: null,
+      inputs: null,
+      requests: [],
+      ledger: null,
+      sessionOpenAtDecision: null,
       nonCertifications: CPMM_HISTORY_NON_CERTIFICATIONS,
     });
   }
@@ -1275,6 +1392,8 @@ export class CpmmWitnessedHistoryCollector {
     const ownSlots: OwnedSlot[] = [];
     let bootstrap: CpmmBootstrapAnalysis | null = null;
     let evidence: CpmmWitnessedHistoryEvidence | null = null;
+    let anchorConsumed = false;
+    let consumedAnchor: CpmmAnchorClaim | null = null;
 
     // Guarded clock: safe integers that never regress.
     let lastMs: number | null = null;
@@ -1309,12 +1428,14 @@ export class CpmmWitnessedHistoryCollector {
     const callerAborted = (): boolean => signal?.aborted === true;
     const startedAtMs = readClock();
     const ledgerStart = session.getLedgerLength();
+    // Read once: the value checked is the value used and recorded.
+    const suppliedDeadlineMs = options?.deadlineMs;
     const deadlineMs =
       startedAtMs === null
         ? null
-        : options?.deadlineMs === undefined
+        : suppliedDeadlineMs === undefined
           ? startedAtMs + limitMs
-          : options.deadlineMs;
+          : suppliedDeadlineMs;
     if (
       startedAtMs !== null &&
       (typeof deadlineMs !== "number" ||
@@ -1325,6 +1446,8 @@ export class CpmmWitnessedHistoryCollector {
     ) {
       fail("OPTIONS_INVALID");
     }
+    // Established only when the start clock read and the options were valid.
+    const effectiveDeadlineMs = failures.length === 0 ? (deadlineMs as number) : null;
 
     // Interruption is tracked by cause: operator cancellation and deadline expiry are failures;
     // the intentional cleanup abort below is not, so ordinary cleanup preserves success.
@@ -1378,12 +1501,18 @@ export class CpmmWitnessedHistoryCollector {
         kind === "PAGE" || kind === "BOOTSTRAP_PAGE"
           ? CPMM_HISTORY_LIMITS.pageMaxResponseBytes
           : CPMM_HISTORY_LIMITS.cutoffMaxResponseBytes;
+      const remaining = Math.max(1, deadlineMs! - now);
+      const timeoutMs = Math.min(CPMM_HISTORY_LIMITS.requestTimeoutMs, remaining);
       const slot: OwnedSlot = {
         kind,
         url: this.#rpcUrl,
         requestBody: build(id),
         jsonRpcId: id,
         maxResponseBytes,
+        createdAtMs: now,
+        timeoutMs,
+        stickyRefusal: null,
+        declined: null,
         dispatched: null,
         dispatchDuplicated: false,
         record: null,
@@ -1393,9 +1522,8 @@ export class CpmmWitnessedHistoryCollector {
       this.#slots.push(slot);
       ownSlots.push(slot);
       // Sticky: once set, the session declines this queued request whenever it reaches it.
-      let sticky: string | null = null;
       const ownedRefusal = (): string | null => {
-        if (sticky) return sticky;
+        if (slot.stickyRefusal) return slot.stickyRefusal;
         if (operatorCancelled || callerAborted()) return OWNED_REFUSAL.cancelled;
         if (deadlineExpired) return OWNED_REFUSAL.deadline;
         return null;
@@ -1403,11 +1531,10 @@ export class CpmmWitnessedHistoryCollector {
       const queue = new Promise<{ refused: string }>((resolve) => {
         stopQueueWait = () => {
           if (slot.dispatched) return; // In flight: the abort settles it (bounded below).
-          sticky = operatorCancelled ? OWNED_REFUSAL.cancelled : OWNED_REFUSAL.deadline;
-          resolve({ refused: sticky });
+          slot.stickyRefusal = operatorCancelled ? OWNED_REFUSAL.cancelled : OWNED_REFUSAL.deadline;
+          resolve({ refused: slot.stickyRefusal });
         };
       });
-      const remaining = Math.max(1, deadlineMs! - now);
       const dispatch: PaperRequestDispatch = {
         lane: CPMM_HISTORY_LANE,
         owner: CPMM_HISTORY_OWNER,
@@ -1418,7 +1545,7 @@ export class CpmmWitnessedHistoryCollector {
         headers: { "content-type": "application/json" },
         body: slot.requestBody,
         jsonRpcId: id,
-        timeoutMs: Math.min(CPMM_HISTORY_LIMITS.requestTimeoutMs, remaining),
+        timeoutMs,
         maxResponseBytes,
         refusal: ownedRefusal,
         waitSignals: [own.signal],
@@ -1433,9 +1560,38 @@ export class CpmmWitnessedHistoryCollector {
           this.#dispatchedCount++;
         },
       };
-      const complete = session.dispatch(dispatch).then(
-        (exchange) => ({ exchange }),
-        () => ({ refused: "DISPATCH_EXCEPTION" }),
+      // A settlement with no dispatch record, observed before the decision, is a decline; once
+      // the operation has decided, nothing here changes its metadata.
+      const observeDecline = (code: () => string): void => {
+        if (slot.closed || slot.dispatched !== null || slot.declined !== null) return;
+        try {
+          slot.declined = code();
+        } catch {
+          slot.declined = "DISPATCH_EXCEPTION";
+        }
+      };
+      let pending: Promise<PaperRequestExchange>;
+      try {
+        pending = session.dispatch(dispatch);
+      } catch (err) {
+        observeDecline(() => "DISPATCH_EXCEPTION");
+        throw err;
+      }
+      const complete = pending.then(
+        (exchange) => {
+          observeDecline(() =>
+            isRecord(exchange) && exchange.dispatched === false
+              ? typeof exchange.error === "string"
+                ? exchange.error
+                : "UNKNOWN"
+              : "DISPATCH_NOT_RECORDED",
+          );
+          return { exchange };
+        },
+        () => {
+          observeDecline(() => "DISPATCH_EXCEPTION");
+          return { refused: "DISPATCH_EXCEPTION" };
+        },
       );
       let settled: { exchange: PaperRequestExchange } | { refused: string } | "UNSETTLED";
       try {
@@ -1517,6 +1673,10 @@ export class CpmmWitnessedHistoryCollector {
           fail,
           setBootstrap: (b) => (bootstrap = b),
           setEvidence: (e) => (evidence = e),
+          setAnchor: (a) => {
+            anchorConsumed = true;
+            consumedAnchor = a;
+          },
         });
       }
     } catch {
@@ -1543,28 +1703,56 @@ export class CpmmWitnessedHistoryCollector {
     // Final decision boundary, synchronous from here on.
     // 1. Ledger and evidence reads: each owned seq exactly once in dispatch records, claimed
     //    exchanges and the final session ledger. Unrelated entries are permitted. Every claimed
-    //    exchange is retained for audit; every dispatch without one is listed explicitly.
-    const ledger = session.getLedgerSince(ledgerStart);
+    //    exchange is retained for audit; every dispatch without one is listed explicitly. The
+    //    ledger is read once into a frozen projection; the cross-check and the result both use
+    //    that snapshot, and its end bound is derived from it, never from a second session read.
+    const ledger = Object.freeze(session.getLedgerSince(ledgerStart).map(ledgerProjection));
     const retained: CpmmHistoryExchange[] = [];
     const unclaimed: CpmmUnclaimedDispatch[] = [];
+    const requests: CpmmHistoryRequestRecord[] = [];
+    const requestRecord = (
+      s: OwnedSlot,
+      disposition: CpmmHistoryRequestDisposition,
+      detail: string | null,
+    ): CpmmHistoryRequestRecord => ({
+      kind: s.kind,
+      jsonRpcId: s.jsonRpcId,
+      createdAtMs: s.createdAtMs,
+      timeoutMs: s.timeoutMs,
+      maxResponseBytes: s.maxResponseBytes,
+      dispatchedSeq: s.dispatched?.seq ?? null,
+      disposition,
+      detail,
+      stickyRefusal: s.stickyRefusal,
+    });
     for (const s of ownSlots) {
       if (s.dispatchDuplicated) fail("DISPATCH_RECORD_DUPLICATED");
-      if (s.dispatched === null) continue;
+      if (s.dispatched === null) {
+        requests.push(
+          s.declined === null
+            ? requestRecord(s, "PENDING", null)
+            : requestRecord(s, "DECLINED", s.declined),
+        );
+        continue;
+      }
       const matches = ledger.filter((e) => e.seq === s.dispatched!.seq);
       if (s.record !== null) {
         retained.push(s.record);
+        requests.push(requestRecord(s, "CLAIMED", null));
       } else {
+        const reason =
+          s.issue ??
+          (matches.length > 0 && matches.every((e) => e.completedAtMs !== null)
+            ? "EVIDENCE_NOT_CLAIMED"
+            : "NOT_SETTLED");
         unclaimed.push({
           kind: s.kind,
           seq: s.dispatched.seq,
           jsonRpcId: s.jsonRpcId,
           dispatchedAtMs: s.dispatched.dispatchedAtMs,
-          reason:
-            s.issue ??
-            (matches.length > 0 && matches.every((e) => e.completedAtMs !== null)
-              ? "EVIDENCE_NOT_CLAIMED"
-              : "NOT_SETTLED"),
+          reason,
         });
+        requests.push(requestRecord(s, "UNCLAIMED", reason));
       }
       if (matches.length === 0) fail("LEDGER_ENTRY_MISSING");
       else if (matches.length > 1) fail("LEDGER_ENTRY_DUPLICATED");
@@ -1586,10 +1774,14 @@ export class CpmmWitnessedHistoryCollector {
     // 5. The actual session state, sampled after the clock read (which may itself run another
     //    owner's code): a stopped or otherwise non-open session prevents success. The collector
     //    only reads the state; it never stops the shared session.
-    if (ran && !sessionOpen()) fail("SESSION_STOPPED");
+    //    The one sampled value is also returned; no second state read is made.
+    const sessionOpenAtDecision = ran ? sessionOpen() : null;
+    if (sessionOpenAtDecision === false) fail("SESSION_STOPPED");
     // 6. The immutable result, with no further await or callback-capable operation.
     const finalEvidence = evidence as CpmmWitnessedHistoryEvidence | null;
     const finalBootstrap = bootstrap as CpmmBootstrapAnalysis | null;
+    const finalAnchor = consumedAnchor as CpmmAnchorClaim | null;
+    const anchorValid = finalAnchor !== null && anchorClaimValid(finalAnchor);
     const outcome =
       failures[0] ??
       (operation === "BOOTSTRAP"
@@ -1606,6 +1798,28 @@ export class CpmmWitnessedHistoryCollector {
       usable: failures.length === 0 && finalEvidence?.usable === true,
       startedAtMs,
       decidedAtMs,
+      inputs: {
+        binding: this.#bindingValid ? this.#binding : null,
+        acquisitionContextSlot:
+          operation === "ENUMERATION" && isSafeNonNegative(this.#acquisitionContextSlot)
+            ? this.#acquisitionContextSlot
+            : null,
+        anchor: anchorValid ? finalAnchor : null,
+        anchorStatus:
+          operation === "BOOTSTRAP"
+            ? "NOT_APPLICABLE"
+            : !anchorConsumed
+              ? "NOT_CONSUMED"
+              : anchorValid
+                ? "VALID"
+                : "INVALID",
+        deadlineMs: effectiveDeadlineMs,
+        deadlineSupplied: suppliedDeadlineMs !== undefined,
+        signalSupplied: signal !== undefined,
+      },
+      requests,
+      ledger: { startLength: ledgerStart, endLength: ledgerStart + ledger.length, entries: ledger },
+      sessionOpenAtDecision,
       nonCertifications: CPMM_HISTORY_NON_CERTIFICATIONS,
     });
     this.#inProgress = false;
@@ -1622,4 +1836,6 @@ interface OperationContext {
   readonly fail: (code: string) => void;
   readonly setBootstrap: (b: CpmmBootstrapAnalysis) => void;
   readonly setEvidence: (e: CpmmWitnessedHistoryEvidence) => void;
+  /** The enumeration's single copy of the supplied anchor claim, recorded as consumed. */
+  readonly setAnchor: (a: CpmmAnchorClaim | null) => void;
 }

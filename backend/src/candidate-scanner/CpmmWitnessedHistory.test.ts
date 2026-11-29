@@ -20,13 +20,16 @@ import {
   cpmmBootstrapPageBody,
   cpmmCutoffBlockTimeBody,
   cpmmCutoffSlotBody,
+  cpmmHistoryExchangeIntegrity,
   cpmmHistoryPageBody,
+  cpmmHistoryResponseCap,
   evaluateCpmmHistoryWindow,
   toCpmmAccountingCutoff,
   toSourceCutoffEvidence,
   validateCpmmHistoryBinding,
   type CpmmAnchorClaim,
   type CpmmHistoryExchange,
+  type CpmmHistoryOperationResult,
   type CpmmWitnessedHistoryEvidence,
 } from "./CpmmWitnessedHistory.js";
 import {
@@ -2108,5 +2111,528 @@ describe("CpmmWitnessedHistory review regressions (session state at the decision
     expect(r.unclaimedDispatches.map((u) => [u.seq, u.reason])).toEqual([
       [2, "EVIDENCE_NOT_CLAIMED"],
     ]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Slice 2 stage 0: collector metadata (inputs, request records, ledger snapshot, decision state)
+// ---------------------------------------------------------------------------------------------
+
+describe("CpmmWitnessedHistory stage 0 metadata", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ now: 1_000_000, toFake: ["Date", "setTimeout", "clearTimeout"] });
+  });
+  afterEach(() => {
+    for (const s of harnessSessions.splice(0)) s.stop("TEST_CLEANUP");
+    vi.useRealTimers();
+  });
+
+  const LEDGER_KEYS = [
+    "seq",
+    "lane",
+    "owner",
+    "purpose",
+    "requestedIdentity",
+    "jsonRpcId",
+    "dispatchedAtMs",
+    "completedAtMs",
+    "httpStatus",
+    "bodyComplete",
+    "error",
+  ];
+  const BINDING = {
+    poolAddress: SYNTHETIC_BINDING.poolAddress,
+    candidateMint: SYNTHETIC_BINDING.candidateMint,
+  };
+  const CAP = {
+    BOOTSTRAP_PAGE: CPMM_HISTORY_LIMITS.pageMaxResponseBytes,
+    PAGE: CPMM_HISTORY_LIMITS.pageMaxResponseBytes,
+    CUTOFF_SLOT: CPMM_HISTORY_LIMITS.cutoffMaxResponseBytes,
+    CUTOFF_BLOCK_TIME: CPMM_HISTORY_LIMITS.cutoffMaxResponseBytes,
+  } as const;
+  const hang = (_body: string, signal: AbortSignal) =>
+    new Promise<Response>((_, reject) =>
+      signal.addEventListener("abort", () => reject(new Error("aborted"))),
+    );
+  /** Counts the collector-relevant session reads. */
+  class CountingSession extends PaperRequestSession {
+    readonly reads = { isOpen: 0, getLedgerSince: 0, getLedgerLength: 0 };
+    override isOpen(): boolean {
+      this.reads.isOpen++;
+      return super.isOpen();
+    }
+    override getLedgerSince(start: number): readonly PaperRequestLedgerEntry[] {
+      this.reads.getLedgerSince++;
+      return super.getLedgerSince(start);
+    }
+    override getLedgerLength(): number {
+      this.reads.getLedgerLength++;
+      return super.getLedgerLength();
+    }
+  }
+  const deepFrozen = (v: unknown): boolean => {
+    if (v === null || typeof v !== "object" || Buffer.isBuffer(v)) return true;
+    return Object.isFrozen(v) && Object.values(v).every(deepFrozen);
+  };
+  const expectMetadataFrozen = (r: CpmmHistoryOperationResult) => {
+    expect(deepFrozen(r.inputs)).toBe(true);
+    expect(deepFrozen(r.requests)).toBe(true);
+    expect(deepFrozen(r.ledger)).toBe(true);
+  };
+
+  it("S01: success: inputs, request records, ledger snapshot and the sampled session state", async () => {
+    const h = harness({ SessionClass: CountingSession });
+    const session = h.session as CountingSession;
+    const b = await h.settle(h.collector.bootstrap());
+    expect(b.outcome).toBe("BOOTSTRAP_ANCHOR");
+    expect(b.inputs).toEqual({
+      binding: BINDING,
+      acquisitionContextSlot: null,
+      anchor: null,
+      anchorStatus: "NOT_APPLICABLE",
+      deadlineMs: b.startedAtMs! + CPMM_HISTORY_LIMITS.bootstrapDeadlineMs,
+      deadlineSupplied: false,
+      signalSupplied: false,
+    });
+    const bEntry = b.exchanges[0]!.entry;
+    expect(b.requests).toEqual([
+      {
+        kind: "BOOTSTRAP_PAGE",
+        jsonRpcId: 1,
+        createdAtMs: b.startedAtMs,
+        timeoutMs: CPMM_HISTORY_LIMITS.requestTimeoutMs,
+        maxResponseBytes: CAP.BOOTSTRAP_PAGE,
+        dispatchedSeq: bEntry.seq,
+        disposition: "CLAIMED",
+        detail: null,
+        stickyRefusal: null,
+      },
+    ]);
+    expect(b.ledger).toEqual({ startLength: 0, endLength: 1, entries: [bEntry] });
+    expect(b.sessionOpenAtDecision).toBe(true);
+    expectMetadataFrozen(b);
+
+    // Unrelated work between the operations sits outside the enumeration's window.
+    await h.settle(h.foreign("OTHER_OWNER_BETWEEN"));
+    const anchor = { ...b.bootstrap!.anchor! };
+    const options = {
+      anchor,
+      signal: new AbortController().signal,
+      deadlineMs: Date.now() + CPMM_HISTORY_LIMITS.enumerationDeadlineMs,
+    };
+    const before = { ...session.reads };
+    const e = await h.settle(h.collector.enumerate(options));
+    const after = { ...session.reads };
+    expect(e).toMatchObject({ outcome: "ANCHOR_WITNESSED", usable: true, failures: [] });
+    // Exactly one ledger-length read, one ledger read and one state read per operation.
+    expect([
+      after.getLedgerLength - before.getLedgerLength,
+      after.getLedgerSince - before.getLedgerSince,
+      after.isOpen - before.isOpen,
+    ]).toEqual([1, 1, 1]);
+    expect(e.inputs).toEqual({
+      binding: BINDING,
+      acquisitionContextSlot: ACQ_SLOT,
+      anchor: BOOTSTRAP_ANCHOR_OF(1),
+      anchorStatus: "VALID",
+      deadlineMs: options.deadlineMs,
+      deadlineSupplied: true,
+      signalSupplied: true,
+    });
+    // The collector's own copy is consumed and returned; caller-owned objects are never frozen.
+    expect(e.inputs!.anchor).not.toBe(anchor);
+    expect(e.evidence!.anchor.claim).toBe(e.inputs!.anchor);
+    expect(Object.isFrozen(anchor)).toBe(false);
+    expect(Object.isFrozen(options)).toBe(false);
+    expect(e.requests.map((q) => [q.kind, q.jsonRpcId, q.dispatchedSeq, q.disposition])).toEqual([
+      ["CUTOFF_SLOT", 2, 3, "CLAIMED"],
+      ["CUTOFF_BLOCK_TIME", 3, 4, "CLAIMED"],
+      ["PAGE", 4, 5, "CLAIMED"],
+    ]);
+    e.requests.forEach((q, i) => {
+      const x = e.exchanges[i]!;
+      expect(q.maxResponseBytes).toBe(CAP[q.kind]);
+      expect(q.maxResponseBytes).toBe(x.maxResponseBytes);
+      expect(q.timeoutMs).toBe(
+        Math.min(CPMM_HISTORY_LIMITS.requestTimeoutMs, options.deadlineMs - q.createdAtMs),
+      );
+      expect(q.createdAtMs).toBeLessThanOrEqual(x.entry.dispatchedAtMs);
+      if (i > 0)
+        expect(q.createdAtMs).toBeGreaterThanOrEqual(e.exchanges[i - 1]!.entry.completedAtMs!);
+      expect([q.detail, q.stickyRefusal]).toEqual([null, null]);
+    });
+    expect(e.ledger!.startLength).toBe(2);
+    expect(e.ledger!.endLength).toBe(5);
+    expect(e.ledger!.entries).toEqual(e.exchanges.map((x) => x.entry));
+    for (const entry of e.ledger!.entries) expect(Object.keys(entry)).toEqual(LEDGER_KEYS);
+    expect(e.sessionOpenAtDecision).toBe(true);
+    expectMetadataFrozen(e);
+
+    // Later unrelated work changes neither snapshot.
+    const snapshot = JSON.stringify([b, e]);
+    await h.settle(h.foreign("OTHER_OWNER_AFTER"));
+    expect(h.session.getLedgerLength()).toBe(6);
+    expect(JSON.stringify([b, e])).toBe(snapshot);
+  });
+
+  it("S02: unrelated entries inside the window are kept with exactly the ledger fields; no URL is recorded", async () => {
+    const h = harness();
+    const run = h.collector.enumerate({ anchor: ANCHOR });
+    const foreign = h.foreign("OTHER_OWNER_DURING");
+    const r = await h.settle(run);
+    await foreign;
+    expect(r).toMatchObject({ outcome: "ANCHOR_WITNESSED", usable: true });
+    expect(r.ledger!.entries.map((x) => [x.seq, x.purpose])).toEqual([
+      [1, CPMM_HISTORY_PURPOSES.CUTOFF_SLOT],
+      [2, "OTHER_OWNER_DURING"],
+      [3, CPMM_HISTORY_PURPOSES.CUTOFF_BLOCK_TIME],
+      [4, CPMM_HISTORY_PURPOSES.PAGE],
+    ]);
+    expect(r.ledger).toMatchObject({ startLength: 0, endLength: 4 });
+    expect(r.ledger!.entries).toEqual(h.session.getLedgerSince(0));
+    for (const entry of r.ledger!.entries) expect(Object.keys(entry)).toEqual(LEDGER_KEYS);
+    expect(r.requests.map((q) => q.dispatchedSeq)).toEqual([1, 3, 4]);
+    const json = JSON.stringify(r);
+    expect(json).not.toContain(SYNTHETIC_RPC_URL);
+    expect(json).not.toContain(FOREIGN_URL);
+  });
+
+  it("S03: preflight failures record nothing they did not establish", async () => {
+    // Invalid options: no effective deadline, the anchor never consumed, nothing sent or sampled.
+    const opts = harness();
+    const o = await opts.settle(
+      opts.collector.enumerate({ anchor: ANCHOR, deadlineMs: Date.now() + 30_001 }),
+    );
+    expect(o.failures).toEqual(["OPTIONS_INVALID"]);
+    expect(o.inputs).toEqual({
+      binding: BINDING,
+      acquisitionContextSlot: ACQ_SLOT,
+      anchor: null,
+      anchorStatus: "NOT_CONSUMED",
+      deadlineMs: null,
+      deadlineSupplied: true,
+      signalSupplied: false,
+    });
+    expect(o.requests).toEqual([]);
+    expect(o.ledger).toEqual({ startLength: 0, endLength: 0, entries: [] });
+    expect(o.sessionOpenAtDecision).toBeNull();
+    expectMetadataFrozen(o);
+
+    // A start clock failure: no deadline is established.
+    class FirstReadThrows extends PaperRequestSession {
+      #reads = 0;
+      override now(): number {
+        if (++this.#reads === 1) throw new Error("clock");
+        return super.now();
+      }
+    }
+    const clock = harness({ SessionClass: FirstReadThrows });
+    const c = await clock.settle(clock.collector.bootstrap());
+    expect(c.failures[0]).toBe("CLOCK_FAILURE");
+    expect(c.inputs).toMatchObject({ deadlineMs: null, deadlineSupplied: false });
+    expect([c.requests, c.sessionOpenAtDecision]).toEqual([[], null]);
+
+    // A refused binding: no binding is reported as established.
+    const bad = harness({ pool: syntheticPoolContext({ ok: false }) });
+    const br = await bad.settle(bad.collector.enumerate({ anchor: ANCHOR }));
+    expect(br.outcome).toBe("POOL_BINDING_REFUSED");
+    expect(br.inputs).toMatchObject({
+      binding: null,
+      anchor: null,
+      anchorStatus: "NOT_CONSUMED",
+      deadlineMs: br.startedAtMs! + CPMM_HISTORY_LIMITS.enumerationDeadlineMs,
+    });
+    expect([br.requests, br.sessionOpenAtDecision]).toEqual([[], null]);
+
+    // Cancelled before the start: the signal was supplied, nothing consumed.
+    const pre = harness();
+    const ac = new AbortController();
+    ac.abort();
+    const pr = await pre.settle(pre.collector.enumerate({ anchor: ANCHOR, signal: ac.signal }));
+    expect(pr.outcome).toBe("OPERATOR_CANCELLED");
+    expect(pr.inputs).toMatchObject({ signalSupplied: true, anchorStatus: "NOT_CONSUMED" });
+    expect(pr.sessionOpenAtDecision).toBeNull();
+  });
+
+  it("S04: invalid anchor claims are consumed as copies, reported INVALID and never frozen", async () => {
+    const cases: [string, unknown][] = [
+      ["negative slot", { ...ANCHOR, slot: -1 }],
+      ["unknown source", { ...ANCHOR, source: "SOMEWHERE" }],
+      ["object-valued time", { ...ANCHOR, blockTimeSec: { nested: true } }],
+      ["not a record", "anchor"],
+    ];
+    for (const [label, claim] of cases) {
+      const h = harness();
+      const r = await h.settle(h.collector.enumerate({ anchor: claim as CpmmAnchorClaim }));
+      expect(r.outcome, label).toBe("ANCHOR_INVALID");
+      expect(r.inputs, label).toMatchObject({ anchor: null, anchorStatus: "INVALID" });
+      expect(r.requests, label).toEqual([]);
+      expect(r.sessionOpenAtDecision, label).toBe(true);
+      if (typeof claim === "object" && claim !== null) {
+        expect(Object.isFrozen(claim), label).toBe(false);
+        expect(
+          Object.values(claim).some(
+            (v) => typeof v === "object" && v !== null && Object.isFrozen(v),
+          ),
+          label,
+        ).toBe(false);
+        expect(r.evidence!.anchor.claim, label).not.toBe(claim);
+        // No caller-owned object is retained: changing the caller's objects changes nothing.
+        const snapshot = JSON.stringify(r);
+        for (const v of Object.values(claim)) {
+          if (typeof v === "object" && v !== null)
+            (v as Record<string, unknown>).nested = "changed";
+        }
+        (claim as Record<string, unknown>).slot = 12_345;
+        expect(JSON.stringify(r), label).toBe(snapshot);
+      } else {
+        expect(r.evidence!.anchor.claim, label).toBeNull();
+      }
+      expect(h.ownedCalls, label).toEqual([]);
+    }
+  });
+
+  it("S05: a caller changing its anchor object after the start changes nothing the operation consumed", async () => {
+    const h = harness();
+    const anchor = { ...ANCHOR };
+    const run = h.collector.enumerate({ anchor });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(h.ownedCalls).toHaveLength(1);
+    anchor.slot = ANCHOR_SLOT + 1;
+    anchor.signature = SIG(1);
+    const r = await h.settle(run);
+    expect(r).toMatchObject({ outcome: "ANCHOR_WITNESSED", usable: true });
+    expect(r.inputs!.anchor).toEqual(ANCHOR);
+    expect(r.evidence!.anchor.claim).toEqual(ANCHOR);
+    expect(Object.isFrozen(anchor)).toBe(false);
+  });
+
+  it("S06: interrupted operations: session stop, a decline the session reported, deadline and unsettled dispatch", async () => {
+    // Another owner stops the session after the first exchange: the next request is declined by
+    // the session itself (observed), and the decision samples a non-open session.
+    const ref: { session: PaperRequestSession | null } = { session: null };
+    const stopped = harness({
+      observe: (e, forward) => {
+        forward(e);
+        if (e.entry.purpose === CPMM_HISTORY_PURPOSES.CUTOFF_SLOT) ref.session!.stop("OTHER");
+      },
+    });
+    ref.session = stopped.session;
+    const s = await stopped.settle(stopped.collector.enumerate({ anchor: ANCHOR }));
+    expect(s.failures[0]).toBe("SESSION_STOPPED");
+    expect(s.requests.map((q) => [q.kind, q.dispatchedSeq, q.disposition, q.detail])).toEqual([
+      ["CUTOFF_SLOT", 1, "CLAIMED", null],
+      ["CUTOFF_BLOCK_TIME", null, "DECLINED", "REQUEST_SESSION_STOPPED"],
+    ]);
+    expect(s.requests[1]!.stickyRefusal).toBeNull();
+    expect(s.sessionOpenAtDecision).toBe(false);
+    expect(s.ledger!.entries.map((x) => x.seq)).toEqual([1]);
+
+    // A deadline in flight: the request's timeout is bounded by the supplied deadline.
+    const d = harness({ respond: hang });
+    const start = Date.now();
+    const dr = await d.settle(d.collector.bootstrap({ deadlineMs: start + 4_000 }), 20_000);
+    expect(dr.outcome).toBe("DEADLINE_EXPIRED");
+    expect(dr.inputs).toMatchObject({ deadlineMs: start + 4_000, deadlineSupplied: true });
+    expect(dr.requests).toEqual([
+      expect.objectContaining({
+        createdAtMs: start,
+        timeoutMs: 4_000,
+        dispatchedSeq: 1,
+        disposition: "CLAIMED",
+      }),
+    ]);
+    expect(dr.ledger!.entries.map((x) => [x.seq, x.completedAtMs !== null])).toEqual([[1, true]]);
+
+    // A dispatch that never settles: UNCLAIMED NOT_SETTLED, and its late settlement changes nothing.
+    let release!: (x: unknown) => void;
+    class HangingSession extends PaperRequestSession {
+      override dispatch(req: PaperRequestDispatch) {
+        return new Promise<never>((resolve) => {
+          release = (x) => resolve(x as never);
+          req.onDispatched?.({
+            seq: 1,
+            lane: "SOLANA_RPC",
+            owner: "FLOW",
+            purpose: req.purpose,
+            requestedIdentity: req.requestedIdentity,
+            jsonRpcId: req.jsonRpcId ?? null,
+            dispatchedAtMs: Date.now(),
+            completedAtMs: null,
+            httpStatus: null,
+            bodyComplete: false,
+            error: null,
+          });
+        });
+      }
+    }
+    const u = harness({ SessionClass: HangingSession });
+    const ur = await u.settle(u.collector.bootstrap(), 20_000);
+    expect(ur.failures[0]).toBe("CLEANUP_UNSETTLED");
+    expect(ur.requests.map((q) => [q.dispatchedSeq, q.disposition, q.detail])).toEqual([
+      [1, "UNCLAIMED", "NOT_SETTLED"],
+    ]);
+    expect(ur.requests[0]!.detail).toBe(ur.unclaimedDispatches[0]!.reason);
+    const snapshot = JSON.stringify(ur);
+    release({ dispatched: false, ok: false, bodyComplete: false, error: "LATE" });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(JSON.stringify(ur)).toBe(snapshot);
+    expectMetadataFrozen(ur);
+  });
+
+  it("S07: a queued request with a sticky refusal is PENDING, not DECLINED, and the later decline changes nothing", async () => {
+    for (const how of ["cancel", "deadline"] as const) {
+      let finishForeign!: () => void;
+      const h = harness({
+        foreign: () =>
+          new Promise<Response>((resolve) => (finishForeign = () => resolve(new Response("{}")))),
+      });
+      const foreign = h.foreign("OTHER_OWNER_SLOW");
+      await vi.advanceTimersByTimeAsync(10);
+      const start = Date.now();
+      const ac = new AbortController();
+      const run = h.collector.enumerate({
+        anchor: ANCHOR,
+        signal: ac.signal,
+        deadlineMs: start + 5_000,
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      if (how === "cancel") ac.abort();
+      const r = await h.settle(run, 6_000);
+      expect(r.failures[0], how).toBe(how === "cancel" ? "OPERATOR_CANCELLED" : "DEADLINE_EXPIRED");
+      expect(r.requests, how).toEqual([
+        {
+          kind: "CUTOFF_SLOT",
+          jsonRpcId: 1,
+          createdAtMs: start,
+          timeoutMs: 5_000,
+          maxResponseBytes: CAP.CUTOFF_SLOT,
+          dispatchedSeq: null,
+          disposition: "PENDING",
+          detail: null,
+          stickyRefusal:
+            how === "cancel" ? "CPMM_HISTORY_OPERATOR_CANCELLED" : "CPMM_HISTORY_DEADLINE_EXPIRED",
+        },
+      ]);
+      expect(r.unclaimedDispatches, how).toEqual([]);
+      // The unrelated in-flight request predates the window; no owned entry was ever added.
+      expect(r.ledger, how).toMatchObject({ startLength: 1, endLength: 1, entries: [] });
+      const snapshot = JSON.stringify(r);
+      finishForeign();
+      expect((await foreign).ok, how).toBe(true);
+      await vi.advanceTimersByTimeAsync(30_000);
+      // The session declined the queued request only after the decision; the result is unchanged.
+      expect(Object.keys(h.session.getStatus().refusalsByReason), how).toContain(
+        r.requests[0]!.stickyRefusal,
+      );
+      expect(h.ownedCalls, how).toEqual([]);
+      expect(JSON.stringify(r), how).toBe(snapshot);
+      expectMetadataFrozen(r);
+    }
+
+    // The window includes unrelated work started before the operation but completing after it.
+    let finish!: () => void;
+    const w = harness({
+      foreign: () =>
+        new Promise<Response>((resolve) => (finish = () => resolve(new Response("{}")))),
+    });
+    const wRun = w.collector.enumerate({ anchor: ANCHOR, deadlineMs: Date.now() + 5_000 });
+    const wForeign = w.foreign("OTHER_OWNER_SLOW");
+    const wr = await w.settle(wRun, 6_000);
+    expect(wr.ledger!.entries.map((x) => [x.purpose, x.completedAtMs === null])).toContainEqual([
+      "OTHER_OWNER_SLOW",
+      true,
+    ]);
+    const wSnap = JSON.stringify(wr);
+    finish();
+    await wForeign;
+    expect(w.session.getLedgerSince(0).every((x) => x.completedAtMs !== null)).toBe(true);
+    expect(JSON.stringify(wr)).toBe(wSnap);
+  });
+
+  it("S08: a decline observed during the pacing wait is DECLINED with the session's code", async () => {
+    const h = harness();
+    const ac = new AbortController();
+    const run = h.collector.enumerate({ anchor: ANCHOR, signal: ac.signal });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(h.ownedCalls).toHaveLength(1);
+    ac.abort(); // the second request is waiting for lane pacing
+    const r = await h.settle(run);
+    expect(r.failures[0]).toBe("OPERATOR_CANCELLED");
+    expect(
+      r.requests.map((q) => [q.kind, q.dispatchedSeq, q.disposition, q.detail, q.stickyRefusal]),
+    ).toEqual([
+      ["CUTOFF_SLOT", 1, "CLAIMED", null, null],
+      [
+        "CUTOFF_BLOCK_TIME",
+        null,
+        "DECLINED",
+        "CPMM_HISTORY_OPERATOR_CANCELLED",
+        "CPMM_HISTORY_OPERATOR_CANCELLED",
+      ],
+    ]);
+    expect(h.ownedCalls).toHaveLength(1);
+  });
+
+  it("S09: usage refusals consumed nothing and record no metadata", async () => {
+    const h = harness();
+    const run = h.collector.enumerate({ anchor: ANCHOR });
+    const refusals = [h.collector.bootstrap(), h.collector.enumerate({ anchor: ANCHOR })];
+    const done = await h.settle(run);
+    refusals.push(h.collector.enumerate({ anchor: ANCHOR }), h.collector.bootstrap());
+    const results = await Promise.all(refusals);
+    expect(results.map((x) => x.outcome)).toEqual([
+      "OPERATION_IN_PROGRESS",
+      "OPERATION_IN_PROGRESS",
+      "ALREADY_STARTED",
+      "BOOTSTRAP_AFTER_ENUMERATION",
+    ]);
+    for (const x of results) {
+      expect(x).toMatchObject({
+        inputs: null,
+        requests: [],
+        ledger: null,
+        sessionOpenAtDecision: null,
+      });
+      expectMetadataFrozen(x);
+    }
+    // The refusals consumed no JSON-RPC id.
+    expect(done.requests.map((q) => q.jsonRpcId)).toEqual([1, 2, 3]);
+  });
+
+  it("S10: the integrity and response-cap helpers are exported unchanged", () => {
+    expect(cpmmHistoryResponseCap("BOOTSTRAP_PAGE")).toBe(CPMM_HISTORY_LIMITS.pageMaxResponseBytes);
+    expect(cpmmHistoryResponseCap("PAGE")).toBe(CPMM_HISTORY_LIMITS.pageMaxResponseBytes);
+    expect(cpmmHistoryResponseCap("CUTOFF_SLOT")).toBe(CPMM_HISTORY_LIMITS.cutoffMaxResponseBytes);
+    expect(cpmmHistoryResponseCap("CUTOFF_BLOCK_TIME")).toBe(
+      CPMM_HISTORY_LIMITS.cutoffMaxResponseBytes,
+    );
+    const [s, t] = cutoffPair() as [CpmmHistoryExchange, CpmmHistoryExchange];
+    const p = pageExchange(12, 3, S_C, MIXED_PAGE);
+    expect(cpmmHistoryExchangeIntegrity(s, null)).toBeNull();
+    expect(cpmmHistoryExchangeIntegrity(t, s)).toBeNull();
+    expect(cpmmHistoryExchangeIntegrity(p, t)).toBeNull();
+    expect(cpmmHistoryExchangeIntegrity(withExchange(s, { maxResponseBytes: 1 }), null)).toBe(
+      "ACCOUNTING_INVALID",
+    );
+    expect(
+      cpmmHistoryExchangeIntegrity(
+        withExchange(t, { entry: { ...t.entry, completedAtMs: t.entry.dispatchedAtMs - 1 } }),
+        s,
+      ),
+    ).toBe("CHRONOLOGY_INVALID");
+    const close = withExchange(s, {
+      entry: {
+        ...s.entry,
+        dispatchedAtMs: t.entry.dispatchedAtMs - 1,
+        completedAtMs: t.entry.dispatchedAtMs - 1,
+      },
+    });
+    expect(cpmmHistoryExchangeIntegrity(t, close)).toBe("PACING_INVALID");
+    // The same rule the analyzer applies: the analyzer refuses exactly what the helper refuses.
+    expect(finalOf([withExchange(s, { maxResponseBytes: 1 }), t])).toMatchObject({
+      outcome: "CUTOFF_FAILED",
+      detail: "CUTOFF_SLOT:ACCOUNTING_INVALID",
+    });
   });
 });
