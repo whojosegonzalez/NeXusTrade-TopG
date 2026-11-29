@@ -1,6 +1,6 @@
 # CPMM Witnessed History Evidence: Step 7 Slice 2 Contract (Sealing, Verification and Observation Linkage)
 
-**Status**: Contract for independent review. Review accepted its architectural direction: one bundle per operation, minimal non-payload ledger fields for unrelated requests, and schema 4 with a separate `history-links.json`. **Stage 0 is implemented locally and pending independent review** (§9); stages A and B are not implemented. It builds on the accepted slice 1 (`CpmmWitnessedHistory.ts`, accepted offline at `e96966d2429fc5f19bf2f9a9c19d3ccb7d6c9807`; [slice 1 contract](cpmm-witnessed-history-step7-contract.md) §12–§13). It authorizes no further implementation, request, operator command, credential load or live run. All qualification flags remain `false`, and CPMM stays excluded from admission.
+**Status**: Contract for independent review. Review accepted its architectural direction: one bundle per operation, minimal non-payload ledger fields for unrelated requests, and schema 4 with a separate `history-links.json`. **Stage 0 is accepted** after independent review at `cfa8683faf37c3da8657f458a5ee914652afdc61` (§9; the reviewer independently passed the 52 guarded history tests and the real pin check); stages A and B are not implemented. It builds on the accepted slice 1 (`CpmmWitnessedHistory.ts`, accepted offline at `e96966d2429fc5f19bf2f9a9c19d3ccb7d6c9807`; [slice 1 contract](cpmm-witnessed-history-step7-contract.md) §12–§13). It authorizes no further implementation, request, operator command, credential load or live run. All qualification flags remain `false`, and CPMM stays excluded from admission.
 
 ## 0. Scope and stages
 
@@ -8,7 +8,7 @@ Slice 2 makes the history operations durable and independently checkable. It has
 
 | Stage                          | What it does                                                                                                                                                                   | Files                                                                                                                                                                                           |
 | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **0. Collector metadata** (§9) | Minimal additive fields on the slice 1 result, plus two exports. Requests, limits, outcomes, failure precedence and retention unchanged. Implemented locally, pending review.  | `CpmmWitnessedHistory.ts` and its test (allowed additions by path; no pin change).                                                                                                              |
+| **0. Collector metadata** (§9) | Minimal additive fields on the slice 1 result, plus two exports. Requests, limits, outcomes, failure precedence and retention unchanged. Accepted at `cfa8683`.                | `CpmmWitnessedHistory.ts` and its test (allowed additions by path; no pin change).                                                                                                              |
 | **A. History bundle**          | A separate sealer and verifier for one history operation's evidence (bootstrap or enumeration). Unwired: nothing calls it from a run.                                          | New `backend/src/scripts/cpmm-history-evidence.ts` and `.test.ts`; exact runner-pin additions for both in a separate commit; the test added by name to `scripts/vitest.cpmm-scripts.config.ts`. |
 | **B. Observation linkage**     | A new observation evidence schema (4) that links history bundles by manifest digest, and its verification. Schemas 1–3 and every historical bundle keep their exact behaviour. | `backend/src/scripts/cpmm-pool-observation-evidence.ts` and its test (allowed additions by path; no pin change).                                                                                |
 
@@ -110,7 +110,7 @@ Re-analysis uses the accepted slice 1 analyzers on reconstructed `CpmmHistoryExc
 
 All qualification flags remain literal `false` in every combination.
 
-## 9. Stage 0: collector metadata (implemented locally, pending review)
+## 9. Stage 0: collector metadata (accepted)
 
 Stage 0 adds four result fields and two exports to `CpmmWitnessedHistory.ts`. It changes no request, body, limit, outcome, failure, failure order, retention rule or qualification flag; the 42 slice 1 tests pass unchanged. Every new value is a frozen object built by the collector; no caller-owned object is frozen, retained or re-read.
 
@@ -211,8 +211,4 @@ Validation as established: regressions shown failing before each fix, targeted m
 
 Resolved by review: one bundle per operation (§1); unrelated ledger entries kept as minimal non-payload fields (§2); schema 4 with a separate `history-links.json` (§7).
 
-Open for the stage 0 review:
-
-1. The stage 0 field shapes as implemented (§9), in particular `requests[].disposition` with `detail` and `stickyRefusal`, and `inputs.anchorStatus`.
-2. The unrelated-entry projection `{ seq, lane, owner, purpose, dispatchedAtMs, completedAtMs }` (§2).
-3. The `bootstrapAnchor`, `NO_RECORDED_ANALYSIS` and `NO_OVERLAP` result names and rules (§10).
+Resolved by the stage 0 review (accepted at `cfa8683faf37c3da8657f458a5ee914652afdc61`): the stage 0 field shapes as implemented (§9), including `requests[].disposition` with `detail` and `stickyRefusal` and `inputs.anchorStatus`; the unrelated-entry projection (§2); and the `bootstrapAnchor`, `NO_RECORDED_ANALYSIS` and `NO_OVERLAP` result names and rules (§10).
