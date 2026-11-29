@@ -3,10 +3,10 @@ import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
 /**
- * Explicit offline selection for isolated verification: the CPMM evidence, acquisition, activity
- * check, observation, retrospective and credential-sanitizer script suites. No glob widens the
- * selection, no environment file is loaded (envDir: false), and the offline guard refuses
- * external requests and real credential-file reads (loopback only).
+ * Explicit offline selection for isolated verification: the CPMM evidence, acquisition, history
+ * evidence, activity check, observation, retrospective and credential-sanitizer script suites. No
+ * glob widens the selection, no environment file is loaded (envDir: false), and the offline guard
+ * refuses external requests and real credential-file reads (loopback only).
  */
 export default defineConfig({
   root: fileURLToPath(new URL("../backend/", import.meta.url)),
@@ -16,6 +16,7 @@ export default defineConfig({
   test: {
     include: [
       "src/scripts/cpmm-pool-acquisition-evidence.test.ts",
+      "src/scripts/cpmm-history-evidence.test.ts",
       "src/scripts/cpmm-pool-activity-check.test.ts",
       "src/scripts/cpmm-pool-observation-evidence.test.ts",
       "src/scripts/cpmm-pool-observation-run.test.ts",

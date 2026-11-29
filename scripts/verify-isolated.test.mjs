@@ -45,6 +45,7 @@ test("the CPMM script suites are an explicit, guarded offline selection with env
   assert.equal(config.envDir, false);
   assert.deepEqual(config.test.include, [
     "src/scripts/cpmm-pool-acquisition-evidence.test.ts",
+    "src/scripts/cpmm-history-evidence.test.ts",
     "src/scripts/cpmm-pool-activity-check.test.ts",
     "src/scripts/cpmm-pool-observation-evidence.test.ts",
     "src/scripts/cpmm-pool-observation-run.test.ts",
