@@ -58,6 +58,7 @@ import {
   WSOL_MINT,
 } from "../candidate-scanner/RaydiumCpmmSwapDecoder.js";
 import {
+  errorResponse,
   pageResponse,
   scalarResponse,
   syntheticSignature,
@@ -326,6 +327,7 @@ interface HarnessConfig {
   pool?: unknown;
   binding?: { poolAddress: string; candidateMint: string };
   acquisitionContextSlot?: number;
+  clock?: () => number;
 }
 const sessions: PaperRequestSession[] = [];
 
@@ -355,7 +357,7 @@ function harness(config: HarnessConfig = {}) {
   const session = new SessionClass({
     executionContext: "PAPER_SIMULATION",
     fetchFn,
-    clock: Date.now,
+    clock: config.clock ?? Date.now,
     timers: { setTimeout, clearTimeout },
     limits: {
       lifetimeMs: SESSION_LIMITS.lifetimeMs,
@@ -1604,6 +1606,18 @@ describe("stage A: CPMM history bundle sealer and offline verifier", () => {
       "exchanges/000003.json": (d) =>
         void (d.requestBody = originalPayload(cpmmHistoryPageBody(POOL_ADDRESS, 3, S_C - 1))),
     });
+    // Claims only a full replay can check (record classes) are still compared past the
+    // digest-proven request.
+    const qa = copyOf(qDir);
+    rewrite(qa, {
+      [F.operation]: (d) => {
+        (d.evidence as { records: { class: string }[] }).records[0]!.class = "BETWEEN";
+      },
+    });
+    expect(track(verifyEnumeration(qa)).reanalysis.findings).toEqual([
+      expect.stringMatching(/^LIMITED_BY_REDACTION:EXCHANGE_2_REQUEST_(REDACTED|WITHHELD)$/),
+      "MISMATCH:ANALYSIS_FIELD:records",
+    ]);
     const qpv = track(verifyEnumeration(qp));
     expect(qpv.integrity.ok).toBe(true);
     expect(qpv.reanalysis.status).toBe("MISMATCH");
@@ -1806,6 +1820,528 @@ describe("stage A: CPMM history bundle sealer and offline verifier", () => {
     const topLevel = source.split("\n").filter((l) => /^(const|let|var) /.test(l));
     expect(topLevel.join("\n")).not.toMatch(/Sync\(/);
     expect(CPMM_HISTORY_LIMITS.instanceMaxRequests).toBe(6);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Review regressions on d4857a8 (reproduced before their fixes)
+// ---------------------------------------------------------------------------------------------
+
+describe("stage A review regressions (d4857a8)", () => {
+  /** A WITHHELD payload as the accepted sanitizer writes one: original size and digest only. */
+  const withheld = (p: Record<string, unknown>) => ({
+    ...p,
+    storedEncoding: null,
+    stored: null,
+    storedBytes: null,
+    storedSha256: null,
+    payloadRedacted: false,
+    redactions: 0,
+    partialFragmentRedacted: false,
+    withheldReason: "CREDENTIAL_MATERIAL_DETECTED",
+  });
+
+  it("R1: a request after the analyzer's final step contradicts the recorded progression", async () => {
+    const { enumerationDir, bootstrapDir } = await bootstrapAndEnumerate();
+    const op = readDoc(enumerationDir, F.operation);
+    const deadline = get(readDoc(enumerationDir, F.plan), "inputs", "deadlineMs") as number;
+    const decided = op.decidedAtMs as number;
+    for (const [disposition, detail] of [
+      ["PENDING", null],
+      ["DECLINED", "REQUEST_SESSION_STOPPED"],
+    ] as const) {
+      const c = copyOf(enumerationDir);
+      rewrite(c, {
+        [F.requests]: (d) => {
+          const requests = d.requests as Record<string, unknown>[];
+          requests.push({
+            kind: "PAGE",
+            jsonRpcId: (requests.at(-1)!.jsonRpcId as number) + 1,
+            createdAtMs: decided,
+            timeoutMs: Math.min(
+              CPMM_HISTORY_LIMITS.requestTimeoutMs,
+              Math.max(1, deadline - decided),
+            ),
+            maxResponseBytes: CPMM_HISTORY_LIMITS.pageMaxResponseBytes,
+            dispatchedSeq: null,
+            disposition,
+            detail,
+            stickyRefusal: null,
+          });
+        },
+      });
+      const v = track(verifyEnumeration(c, { bootstrapDir }));
+      expect(v.integrity, disposition).toEqual({ ok: true, problems: [] });
+      expect(v.reanalysis.status, disposition).toBe("MISMATCH");
+      expect(v.reanalysis.findings, disposition).toEqual(
+        expect.arrayContaining(["MISMATCH:REQUEST_4:NOT_REQUESTED"]),
+      );
+      expect(v.usability.usable, disposition).toBe(false);
+    }
+  });
+
+  it("R1 controls: genuine pending and declined requests in interrupted runs stay consistent", async () => {
+    // Declined while waiting for pacing (cancellation) and declined by a stopped session.
+    const c = harness();
+    const ac = new AbortController();
+    const run = c.collector.enumerate({ anchor: LEDGER_ANCHOR, signal: ac.signal });
+    await vi.advanceTimersByTimeAsync(100);
+    ac.abort();
+    const cr = await c.settle(run);
+    const ref: { session: PaperRequestSession | null } = { session: null };
+    const s = harness({
+      observe: (e, forward) => {
+        forward(e);
+        if (e.entry.purpose === CPMM_HISTORY_PURPOSES.CUTOFF_BLOCK_TIME) ref.session!.stop("OTHER");
+      },
+    });
+    ref.session = s.session;
+    const sr = await s.settle(s.collector.enumerate({ anchor: LEDGER_ANCHOR }));
+    // Pending behind unrelated work.
+    let finish!: () => void;
+    const q = harness({
+      foreign: () => new Promise<Response>((r) => (finish = () => r(new Response("{}")))),
+    });
+    const foreign = q.foreign();
+    await vi.advanceTimersByTimeAsync(10);
+    const qr = await q.settle(
+      q.collector.enumerate({ anchor: LEDGER_ANCHOR, deadlineMs: Date.now() + 5_000 }),
+      6_000,
+    );
+    finish();
+    await foreign;
+    for (const [name, r, dispositions] of [
+      ["cancelled", cr, ["CLAIMED", "DECLINED"]],
+      ["stopped", sr, ["CLAIMED", "CLAIMED", "DECLINED"]],
+      ["pending", qr, ["PENDING"]],
+    ] as const) {
+      expect(
+        r.requests.map((x) => x.disposition),
+        name,
+      ).toEqual(dispositions);
+      const v = track(
+        verifyEnumeration(seal(sealInput("ENUMERATION", r, { bundleId: `r1-${name}` }))),
+      );
+      expect(v.reanalysis, name).toMatchObject({
+        status: "NO_RECORDED_ANALYSIS",
+        findings: ["NO_RECORDED_ANALYSIS:NO_RECORDED_ANALYSIS"],
+      });
+    }
+  });
+
+  it("R2: the recorded deadline and times must follow the collector's timing rules", async () => {
+    const { enumerationDir, bootstrapDir } = await bootstrapAndEnumerate();
+    const op = readDoc(enumerationDir, F.operation);
+    const started = op.startedAtMs as number;
+    const cases: [string, Parameters<typeof rewrite>[1], string][] = [
+      [
+        "deadline beyond the operation limit",
+        {
+          [F.plan]: (d) =>
+            void ((d.inputs as { deadlineMs: number }).deadlineMs =
+              started + CPMM_HISTORY_LIMITS.enumerationDeadlineMs + 1),
+        },
+        "MISMATCH:TIMING_DEADLINE_OUT_OF_BOUNDS",
+      ],
+      [
+        "no start time",
+        { [F.operation]: (d) => void (d.startedAtMs = null) },
+        "MISMATCH:TIMING_START_MISSING",
+      ],
+      [
+        "no decision time",
+        { [F.operation]: (d) => void (d.decidedAtMs = null) },
+        "MISMATCH:TIMING_DECISION_MISSING",
+      ],
+    ];
+    for (const [name, edits, code] of cases) {
+      const c = copyOf(enumerationDir);
+      rewrite(c, edits);
+      const v = track(verifyEnumeration(c, { bootstrapDir }));
+      expect(v.integrity, name).toEqual({ ok: true, problems: [] });
+      expect(v.reanalysis.status, name).toBe("MISMATCH");
+      expect(v.reanalysis.findings, name).toContain(code);
+      expect(v.usability.usable, name).toBe(false);
+      if (name !== "deadline beyond the operation limit") {
+        expect(v.usability.reasons, name).toContain("TIMING_UNAVAILABLE");
+      }
+    }
+  });
+
+  it("R2 controls: clock failure and invalid options keep their evidence; exact deadline boundaries stay usable", async () => {
+    // A start clock failure: no start, no deadline, nothing sent; nothing is fabricated.
+    let failNext = false;
+    const clockFail = harness({
+      clock: () => {
+        if (failNext) {
+          failNext = false;
+          throw new Error("CLOCK");
+        }
+        return Date.now();
+      },
+    });
+    failNext = true;
+    const cf = await clockFail.settle(clockFail.collector.bootstrap());
+    expect(cf).toMatchObject({ failures: ["CLOCK_FAILURE"], startedAtMs: null, requests: [] });
+    expect(cf.inputs!.deadlineMs).toBeNull();
+    const cfDir = seal(sealInput("BOOTSTRAP", cf, { bundleId: "clock-failure" }));
+    const cfv = track(verifyCpmmHistoryEvidence(cfDir, { acquisitionDir: ACQ_DIR }));
+    expect(cfv.reanalysis).toMatchObject({
+      status: "NO_RECORDED_ANALYSIS",
+      findings: ["NO_RECORDED_ANALYSIS:NO_RECORDED_ANALYSIS"],
+    });
+    expect(readDoc(cfDir, F.operation).startedAtMs).toBeNull();
+
+    // Invalid options: a start time, but no effective deadline.
+    const opt = harness();
+    const or = await opt.settle(
+      opt.collector.enumerate({
+        anchor: LEDGER_ANCHOR,
+        deadlineMs: Date.now() + CPMM_HISTORY_LIMITS.enumerationDeadlineMs + 1,
+      }),
+    );
+    expect(or).toMatchObject({ failures: ["OPTIONS_INVALID"], requests: [] });
+    expect(or.startedAtMs).not.toBeNull();
+    expect(or.inputs!.deadlineMs).toBeNull();
+    const ov = track(
+      verifyEnumeration(seal(sealInput("ENUMERATION", or, { bundleId: "options" }))),
+    );
+    expect(ov.reanalysis.findings).toEqual(["NO_RECORDED_ANALYSIS:NO_RECORDED_ANALYSIS"]);
+
+    // Supplied deadlines exactly at each operation's limit are valid and usable.
+    const exact = harness();
+    const eb = await exact.settle(
+      exact.collector.bootstrap({
+        deadlineMs: Date.now() + CPMM_HISTORY_LIMITS.bootstrapDeadlineMs,
+      }),
+    );
+    const ebDir = seal(sealInput("BOOTSTRAP", eb, { bundleId: "exact-bootstrap" }));
+    expect(
+      track(verifyCpmmHistoryEvidence(ebDir, { acquisitionDir: ACQ_DIR })).bootstrapAnchor.status,
+    ).toBe("ESTABLISHED");
+    const ee = await exact.settle(
+      exact.collector.enumerate({
+        anchor: eb.bootstrap!.anchor!,
+        deadlineMs: Date.now() + CPMM_HISTORY_LIMITS.enumerationDeadlineMs,
+      }),
+    );
+    expect(ee.inputs).toMatchObject({ deadlineSupplied: true });
+    const eeDir = seal(
+      sealInput("ENUMERATION", ee, {
+        bundleId: "exact-enumeration",
+        bootstrap: { dir: ebDir, result: eb },
+      }),
+    );
+    expect(track(verifyEnumeration(eeDir, { bootstrapDir: ebDir }))).toMatchObject({
+      reanalysis: { status: "REPRODUCED", findings: [] },
+      usability: { usable: true, reasons: [] },
+    });
+  });
+
+  it("R3: a withheld response does not hide a contradiction in later original evidence", async () => {
+    const { enumerationDir, bootstrapDir } = await bootstrapAndEnumerate();
+    const slotFile = "exchanges/000002.json";
+    const timeFile = "exchanges/000003.json";
+    const base = copyOf(enumerationDir);
+    rewrite(base, {
+      [slotFile]: (d) => void (d.body = withheld(d.body as Record<string, unknown>)),
+      [F.report]: (d) => {
+        const payloads = d.payloads as { stored: number; withheld: number };
+        payloads.stored -= 1;
+        payloads.withheld += 1;
+      },
+    });
+    // Control: redaction alone is only a limitation.
+    const control = track(verifyEnumeration(base, { bootstrapDir }));
+    expect(control.integrity).toEqual({ ok: true, problems: [] });
+    expect(control.reanalysis).toMatchObject({
+      status: "LIMITED_BY_REDACTION",
+      findings: ["LIMITED_BY_REDACTION:EXCHANGE_2_BODY_WITHHELD"],
+    });
+    // The following ORIGINAL response with a contradicting JSON-RPC id.
+    const c = copyOf(base);
+    const text = scalarResponse(999_999, T_C);
+    rewrite(c, {
+      [timeFile]: (d) => {
+        d.body = originalPayload(text);
+        d.observedBodyBytes = Buffer.byteLength(text);
+      },
+    });
+    const v = track(verifyEnumeration(c, { bootstrapDir }));
+    expect(v.integrity).toEqual({ ok: true, problems: [] });
+    expect(v.reanalysis.status).toBe("MISMATCH");
+    expect(v.reanalysis.findings).toContain("LIMITED_BY_REDACTION:EXCHANGE_2_BODY_WITHHELD");
+    expect(v.reanalysis.findings.some((x) => x.startsWith("MISMATCH:EXCHANGE_3:"))).toBe(true);
+    expect(v.usability.usable).toBe(false);
+  });
+
+  it("R1b: request kinds and order follow the progression in interrupted runs too", async () => {
+    // Pending behind unrelated work: the one record must be the analyzer's first step.
+    let finish!: () => void;
+    const q = harness({
+      foreign: () => new Promise<Response>((r) => (finish = () => r(new Response("{}")))),
+    });
+    const foreign = q.foreign();
+    await vi.advanceTimersByTimeAsync(10);
+    const qr = await q.settle(
+      q.collector.enumerate({ anchor: LEDGER_ANCHOR, deadlineMs: Date.now() + 5_000 }),
+      6_000,
+    );
+    finish();
+    await foreign;
+    const qDir = seal(sealInput("ENUMERATION", qr, { bundleId: "r1b-pending" }));
+    const kind = copyOf(qDir);
+    rewrite(kind, {
+      [F.requests]: (d) => {
+        const r = (d.requests as Record<string, unknown>[])[0]!;
+        r.kind = "PAGE";
+        r.maxResponseBytes = CPMM_HISTORY_LIMITS.pageMaxResponseBytes;
+      },
+    });
+    expect(track(verifyEnumeration(kind)).reanalysis.findings).toContain(
+      "MISMATCH:REQUEST_1:KIND_NOT_REQUESTED",
+    );
+    // Cancelled while waiting: nothing may follow the declined request.
+    const c = harness();
+    const ac = new AbortController();
+    const run = c.collector.enumerate({ anchor: LEDGER_ANCHOR, signal: ac.signal });
+    await vi.advanceTimersByTimeAsync(100);
+    ac.abort();
+    const cr = await c.settle(run);
+    const cDir = seal(sealInput("ENUMERATION", cr, { bundleId: "r1b-cancelled" }));
+    const after = copyOf(cDir);
+    const deadline = cr.inputs!.deadlineMs!;
+    rewrite(after, {
+      [F.requests]: (d) => {
+        const requests = d.requests as Record<string, unknown>[];
+        requests.push({
+          ...requests[1],
+          kind: "PAGE",
+          jsonRpcId: (requests[1]!.jsonRpcId as number) + 1,
+          createdAtMs: cr.decidedAtMs,
+          timeoutMs: Math.min(
+            CPMM_HISTORY_LIMITS.requestTimeoutMs,
+            Math.max(1, deadline - cr.decidedAtMs!),
+          ),
+          maxResponseBytes: CPMM_HISTORY_LIMITS.pageMaxResponseBytes,
+          disposition: "PENDING",
+          detail: null,
+          stickyRefusal: null,
+        });
+      },
+    });
+    expect(track(verifyEnumeration(after)).reanalysis.findings).toContain(
+      "MISMATCH:REQUEST_3:AFTER_UNRETURNED_REQUEST",
+    );
+    // The collector's session-state sample exists whenever a request was made.
+    const unsampled = copyOf(cDir);
+    rewrite(unsampled, { [F.operation]: (d) => void (d.sessionOpenAtDecision = null) });
+    expect(track(verifyEnumeration(unsampled)).reanalysis.findings).toContain(
+      "MISMATCH:TIMING_SESSION_STATE_UNSAMPLED",
+    );
+  });
+
+  it("R2b: each timing rule on its own, against exact-boundary and preflight-failure evidence", async () => {
+    // A preflight failure (refused binding): established start and default deadline, nothing sent.
+    const refused = harness({ pool: { ...POOL, candidateMint: FIXTURE_CPMM_TOKEN_0_VAULT } });
+    const rp = await refused.settle(refused.collector.bootstrap());
+    const rpDir = seal(sealInput("BOOTSTRAP", rp, { bundleId: "r2b-refused" }));
+    const findingsOf = (dir: string, edits: Parameters<typeof rewrite>[1], enumeration = false) => {
+      const c = copyOf(dir);
+      rewrite(c, edits);
+      const v = enumeration
+        ? track(verifyEnumeration(c))
+        : track(verifyCpmmHistoryEvidence(c, { acquisitionDir: ACQ_DIR }));
+      expect(v.integrity.ok).toBe(true);
+      return v.reanalysis.findings;
+    };
+    expect(findingsOf(rpDir, {})).toEqual(["NO_RECORDED_ANALYSIS:NO_RECORDED_ANALYSIS"]);
+    // Missing times also keep a bootstrap anchor from being established.
+    const b = harness();
+    const br = await b.settle(b.collector.bootstrap());
+    const bc = copyOf(seal(sealInput("BOOTSTRAP", br, { bundleId: "r2b-bootstrap" })));
+    rewrite(bc, { [F.operation]: (d) => void (d.decidedAtMs = null) });
+    expect(
+      track(verifyCpmmHistoryEvidence(bc, { acquisitionDir: ACQ_DIR })).bootstrapAnchor,
+    ).toMatchObject({
+      status: "NOT_ESTABLISHED",
+      reasons: expect.arrayContaining(["TIMING_UNAVAILABLE"]),
+    });
+    expect(
+      findingsOf(rpDir, {
+        [F.plan]: (d) => void ((d.inputs as { deadlineMs: null }).deadlineMs = null),
+      }),
+    ).toContain("MISMATCH:TIMING_DEADLINE_MISSING");
+    expect(
+      findingsOf(rpDir, { [F.operation]: (d) => void (d.decidedAtMs = rp.startedAtMs! - 1) }),
+    ).toContain("MISMATCH:TIMING_DECISION_BEFORE_START");
+    expect(
+      findingsOf(rpDir, {
+        [F.plan]: (d) => void ((d.inputs as { deadlineMs: number }).deadlineMs -= 1),
+      }),
+    ).toEqual(["MISMATCH:TIMING_DEFAULT_DEADLINE", "NO_RECORDED_ANALYSIS:NO_RECORDED_ANALYSIS"]);
+    expect(
+      findingsOf(rpDir, {
+        [F.plan]: (d) => void ((d.inputs as { deadlineMs: number }).deadlineMs = rp.startedAtMs!),
+      }),
+    ).toContain("MISMATCH:TIMING_DEADLINE_OUT_OF_BOUNDS");
+    // A supplied deadline: one past the limit is out of bounds; the limit itself is valid.
+    const exact = harness();
+    const er = await exact.settle(
+      exact.collector.enumerate({
+        anchor: LEDGER_ANCHOR,
+        deadlineMs: Date.now() + CPMM_HISTORY_LIMITS.enumerationDeadlineMs,
+      }),
+    );
+    const erDir = seal(sealInput("ENUMERATION", er, { bundleId: "r2b-exact" }));
+    expect(track(verifyEnumeration(erDir)).usability.usable).toBe(true);
+    expect(
+      findingsOf(
+        erDir,
+        { [F.plan]: (d) => void ((d.inputs as { deadlineMs: number }).deadlineMs += 1) },
+        true,
+      ),
+    ).toEqual(["MISMATCH:TIMING_DEADLINE_OUT_OF_BOUNDS"]);
+  });
+
+  it("R3b: every independently checkable part of original evidence is checked past a withheld response", async () => {
+    const { enumerationDir, bootstrapDir } = await bootstrapAndEnumerate();
+    const withhold = (dir: string, file: string) =>
+      rewrite(dir, {
+        [file]: (d) => void (d.body = withheld(d.body as Record<string, unknown>)),
+        [F.report]: (d) => {
+          const payloads = d.payloads as { stored: number; withheld: number };
+          payloads.stored -= 1;
+          payloads.withheld += 1;
+        },
+      });
+    const findingsAfter = (withheldFile: string, edits: Parameters<typeof rewrite>[1]) => {
+      const c = copyOf(enumerationDir);
+      withhold(c, withheldFile);
+      rewrite(c, edits);
+      const v = track(verifyEnumeration(c, { bootstrapDir }));
+      expect(v.integrity.ok).toBe(true);
+      expect(v.reanalysis.status).toBe("MISMATCH");
+      expect(v.usability.usable).toBe(false);
+      return v.reanalysis.findings;
+    };
+    const response = (text: string) => (d: Record<string, unknown>) => {
+      d.body = originalPayload(text);
+      d.observedBodyBytes = Buffer.byteLength(text);
+    };
+    const slotFile = "exchanges/000002.json";
+    const timeFile = "exchanges/000003.json";
+    const pageFile = "exchanges/000004.json";
+    expect(findingsAfter(slotFile, { [timeFile]: response(scalarResponse(999_999, T_C)) })).toEqual(
+      expect.arrayContaining([
+        "MISMATCH:EXCHANGE_3:RESPONSE_ENDS_ANALYSIS:MALFORMED:RESPONSE_ID_MISMATCH",
+        "MISMATCH:EXCHANGE_3:RECORDED_CUTOFF_TIME",
+      ]),
+    );
+    expect(findingsAfter(slotFile, { [timeFile]: response(scalarResponse(3, T_C + 1)) })).toContain(
+      "MISMATCH:EXCHANGE_3:RECORDED_CUTOFF_TIME",
+    );
+    expect(findingsAfter(timeFile, { [slotFile]: response(scalarResponse(2, S_C + 1)) })).toContain(
+      "MISMATCH:EXCHANGE_2:RECORDED_CUTOFF_SLOT",
+    );
+    expect(
+      findingsAfter(slotFile, {
+        [pageFile]: (d) =>
+          void (d.requestBody = originalPayload(cpmmHistoryPageBody(POOL_ADDRESS, 4, S_C - 1))),
+      }),
+    ).toContain("MISMATCH:EXCHANGE_4:REQUEST_NOT_REQUESTED");
+    const altered = MIXED_PAGE.map((r, i) => (i === 2 ? { ...r, blockTime: r.blockTime! - 1 } : r));
+    expect(findingsAfter(slotFile, { [pageFile]: response(pageResponse(4, altered)) })).toContain(
+      "MISMATCH:EXCHANGE_4:RECORDED_PAGE_RECORDS",
+    );
+    expect(findingsAfter(slotFile, { [pageFile]: response(errorResponse(4, -32005)) })).toContain(
+      "MISMATCH:EXCHANGE_4:RECORDED_OUTCOME_CONTRADICTED",
+    );
+
+    // With no recorded analysis: a response the analyzer would have stopped at, followed by a
+    // later request, is a contradiction even when the replay is blocked before it.
+    const ref: { session: PaperRequestSession | null } = { session: null };
+    const s = harness({
+      observe: (e, forward) => {
+        forward(e);
+        if (e.entry.purpose === CPMM_HISTORY_PURPOSES.CUTOFF_BLOCK_TIME) ref.session!.stop("OTHER");
+      },
+    });
+    ref.session = s.session;
+    const sr = await s.settle(s.collector.enumerate({ anchor: LEDGER_ANCHOR }));
+    expect(sr.requests.map((r) => r.disposition)).toEqual(["CLAIMED", "CLAIMED", "DECLINED"]);
+    const sDir = seal(sealInput("ENUMERATION", sr, { bundleId: "r3b-stopped" }));
+    const c = copyOf(sDir);
+    withhold(c, "exchanges/000001.json");
+    rewrite(c, { "exchanges/000002.json": response(scalarResponse(999_999, T_C)) });
+    const v = track(verifyEnumeration(c));
+    expect(v.reanalysis.status).toBe("MISMATCH");
+    expect(v.reanalysis.findings).toEqual([
+      "NO_RECORDED_ANALYSIS:NO_RECORDED_ANALYSIS",
+      "LIMITED_BY_REDACTION:EXCHANGE_1_BODY_WITHHELD",
+      "MISMATCH:EXCHANGE_2:RESPONSE_ENDS_ANALYSIS:MALFORMED:RESPONSE_ID_MISMATCH",
+    ]);
+  });
+
+  it("R3 controls: recorded RPC-error and malformed-response outcomes reproduce", async () => {
+    const run = async (override: NonNullable<Script["override"]>, bundleId: string) => {
+      const h = harness({ script: { ...DEFAULT_SCRIPT, override } });
+      const r = await h.settle(h.collector.enumerate({ anchor: LEDGER_ANCHOR }));
+      return { r, v: track(verifyEnumeration(seal(sealInput("ENUMERATION", r, { bundleId })))) };
+    };
+    const rpc = await run(
+      (method, id) => (method === "getSignaturesForAddress" ? errorResponse(id, -32005) : null),
+      "rpc-error",
+    );
+    expect(rpc.r.evidence).toMatchObject({ outcome: "RPC_ERROR", detail: "RPC_ERROR:-32005" });
+    const notReached = await run(
+      (method, id) => (method === "getSignaturesForAddress" ? errorResponse(id, -32016) : null),
+      "not-reached",
+    );
+    expect(notReached.r.evidence!.outcome).toBe("CONTEXT_SLOT_NOT_REACHED");
+    const malformed = await run(
+      (method) => (method === "getSignaturesForAddress" ? "not json" : null),
+      "malformed",
+    );
+    expect(malformed.r.evidence!.outcome).toBe("MALFORMED_PAGE");
+    const cutoffRpc = await run(
+      (method, id) => (method === "getSlot" ? errorResponse(id, -32005) : null),
+      "cutoff-rpc",
+    );
+    expect(cutoffRpc.r.evidence).toMatchObject({
+      outcome: "CUTOFF_FAILED",
+      cutoffOutcome: "CUTOFF_UNAVAILABLE",
+    });
+    const wrongId = await run(
+      (method) => (method === "getBlockTime" ? scalarResponse(999_999, T_C) : null),
+      "cutoff-id",
+    );
+    expect(wrongId.r.evidence).toMatchObject({
+      outcome: "CUTOFF_FAILED",
+      cutoffOutcome: "INVALID_SOURCE_CUTOFF",
+      detail: "RESPONSE_ID_MISMATCH",
+    });
+    // Duplicates across pages: the final page's recorded records are a prefix of what it parsed.
+    const firstPage = Array.from({ length: CPMM_HISTORY_LIMITS.pageLimit }, (_, i) =>
+      rec(2000 + i, ACQ_SLOT + 990 - i, T_C - 10 - i),
+    );
+    const dupHarness = harness({
+      script: { ...DEFAULT_SCRIPT, pages: [firstPage, [firstPage.at(-1)!, anchorRec()]] },
+    });
+    const dr = await dupHarness.settle(dupHarness.collector.enumerate({ anchor: LEDGER_ANCHOR }));
+    expect(dr.evidence!.outcome).toBe("DUPLICATE_ACROSS_PAGES");
+    const duplicate = {
+      r: dr,
+      v: track(verifyEnumeration(seal(sealInput("ENUMERATION", dr, { bundleId: "duplicate" })))),
+    };
+    for (const x of [rpc, notReached, malformed, cutoffRpc, wrongId, duplicate]) {
+      expect(x.v.reanalysis).toEqual({
+        status: "REPRODUCED",
+        findings: [],
+        replayedStep: `FINAL ${x.r.evidence!.outcome}`,
+      });
+      expect(x.v.usability.usable).toBe(false);
+    }
   });
 });
 

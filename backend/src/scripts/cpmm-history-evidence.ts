@@ -33,6 +33,7 @@ import {
   CPMM_HISTORY_LANE,
   CPMM_HISTORY_LIMITS,
   CPMM_HISTORY_NON_CERTIFICATIONS,
+  CPMM_MIN_CONTEXT_SLOT_NOT_REACHED,
   CPMM_HISTORY_OWNER,
   CPMM_HISTORY_PURPOSES,
   analyzeCpmmBootstrap,
@@ -53,6 +54,7 @@ import {
   type CpmmWitnessedHistoryEvidence,
 } from "../candidate-scanner/CpmmWitnessedHistory.js";
 import type { PaperRequestLedgerEntry } from "../candidate-scanner/PaperRequestSession.js";
+import { analyzePoolActivityResponse } from "./cpmm-pool-activity-check.js";
 import { verifyCpmmPoolAcquisitionForBinding } from "./cpmm-pool-acquisition-evidence.js";
 import {
   EVIDENCE_SANITIZER_LIMITS,
@@ -2357,6 +2359,42 @@ function reanalyze(docs: Docs): Reanalysis {
     }
   }
 
+  // 4b. The collector's timing rules: a time is null only after a clock failure, the effective
+  //     deadline only after a clock failure or invalid options (and then nothing was sent), and an
+  //     established deadline lies after the start and within the operation's limit.
+  const limitMs =
+    operation === "BOOTSTRAP"
+      ? CPMM_HISTORY_LIMITS.bootstrapDeadlineMs
+      : CPMM_HISTORY_LIMITS.enumerationDeadlineMs;
+  const unsampled = op.sessionOpenAtDecision === null;
+  if (startedAtMs === null) {
+    if (
+      failures[0] !== "CLOCK_FAILURE" ||
+      deadlineMs !== null ||
+      requests.length > 0 ||
+      !unsampled
+    ) {
+      f.add("MISMATCH", "TIMING_START_MISSING");
+    }
+  } else if (deadlineMs === null) {
+    if (!failures.includes("OPTIONS_INVALID") || requests.length > 0 || !unsampled) {
+      f.add("MISMATCH", "TIMING_DEADLINE_MISSING");
+    }
+  } else {
+    if (deadlineMs <= startedAtMs || deadlineMs > startedAtMs + limitMs) {
+      f.add("MISMATCH", "TIMING_DEADLINE_OUT_OF_BOUNDS");
+    }
+    if (inputs.deadlineSupplied === false && deadlineMs !== startedAtMs + limitMs) {
+      f.add("MISMATCH", "TIMING_DEFAULT_DEADLINE");
+    }
+  }
+  if (decidedAtMs === null) {
+    if (!failures.includes("CLOCK_FAILURE")) f.add("MISMATCH", "TIMING_DECISION_MISSING");
+  } else if (startedAtMs !== null && decidedAtMs < startedAtMs) {
+    f.add("MISMATCH", "TIMING_DECISION_BEFORE_START");
+  }
+  if (requests.length > 0 && unsampled) f.add("MISMATCH", "TIMING_SESSION_STATE_UNSAMPLED");
+
   // 5. The analysis itself, over reconstructed original bytes only.
   let replayedStep: string | null = null;
   let bootstrap: ReturnType<typeof analyzeCpmmBootstrap> | null = null;
@@ -2365,6 +2403,7 @@ function reanalyze(docs: Docs): Reanalysis {
   if (binding === null) {
     if (recordedAnalysis !== null) f.add("MISMATCH", "ANALYSIS_WITHOUT_BINDING");
     if (retained.length > 0) f.add("MISMATCH", "EXCHANGES_WITHOUT_BINDING");
+    if (requests.length > 0) f.add("MISMATCH", "REQUESTS_WITHOUT_BINDING");
   } else if (operation === "BOOTSTRAP") {
     if (retained.length > CPMM_HISTORY_LIMITS.bootstrapMaxRequests) {
       f.add("MISMATCH", "BOOTSTRAP_EXCHANGE_COUNT");
@@ -2395,9 +2434,13 @@ function reanalyze(docs: Docs): Reanalysis {
       }
     }
   } else {
-    const r = replayEnumeration(f, inputs, op.evidence, retained, failures, binding);
+    const r = replayEnumeration(f, inputs, op.evidence, retained, requests, binding);
     replayedStep = r.replayedStep;
     evidence = r.evidence;
+  }
+  // 6. Independent checks, which a non-original payload elsewhere never blocks.
+  if (binding !== null) {
+    independentChecks(f, operation, binding, requests, retained, recordedAnalysis);
   }
   const status = f.status;
   return {
@@ -2426,12 +2469,12 @@ function replayEnumeration(
   inputs: Record<string, unknown>,
   recorded: unknown,
   retained: RetainedExchange[],
-  failures: string[],
+  requests: Record<string, unknown>[],
   binding: { poolAddress: string; candidateMint: string },
 ): { replayedStep: string | null; evidence: CpmmWitnessedHistoryEvidence | null } {
   if (inputs.anchorStatus === "NOT_CONSUMED") {
     if (recorded !== null) f.add("MISMATCH", "ANALYSIS_WITHOUT_CONSUMED_ANCHOR");
-    if (retained.length > 0) f.add("MISMATCH", "EXCHANGES_WITHOUT_CONSUMED_ANCHOR");
+    if (requests.length > 0) f.add("MISMATCH", "REQUESTS_WITHOUT_CONSUMED_ANCHOR");
     return { replayedStep: null, evidence: null };
   }
   // The claim the analyzer consumed: the recorded valid copy, or (INVALID) the evidence's own copy
@@ -2445,60 +2488,72 @@ function replayEnumeration(
   const analyze = (xs: CpmmHistoryExchange[]) =>
     analyzeCpmmEnumeration({ binding, anchor, acquisitionContextSlot: slot, exchanges: xs });
 
-  // The exchanges the recorded analysis consumed: a prefix of the retained ones.
-  let consumed = retained;
+  // The collector records an analysis only at the analyzer's final step, after every returned
+  // exchange was consumed: the recorded seqs are exactly the retained ones, in order.
   if (recorded !== null) {
     const seqs = get(recorded, "exchangeSeqs") as number[];
-    if (seqs.some((s, i) => retained[i]?.seq !== s)) {
-      if (seqs.some((s) => !retained.some((x) => x.seq === s))) {
-        f.add("MISSING_EVIDENCE", "ANALYSIS_EXCHANGE_NOT_RETAINED");
-      } else f.add("MISMATCH", "ANALYSIS_EXCHANGES_NOT_A_PREFIX");
-      return { replayedStep: null, evidence: null };
+    if (seqs.some((s) => !retained.some((x) => x.seq === s))) {
+      f.add("MISSING_EVIDENCE", "ANALYSIS_EXCHANGE_NOT_RETAINED");
     }
-    consumed = retained.slice(0, seqs.length);
-    for (const x of retained.slice(seqs.length)) {
-      if (failures.length === 0) f.add("MISMATCH", `EXCHANGE_${x.seq}:BEYOND_ANALYSIS`);
+    for (const x of retained) {
+      if (!seqs.includes(x.seq)) f.add("MISMATCH", `EXCHANGE_${x.seq}:BEYOND_ANALYSIS`);
     }
+    const inOrder = retained.filter((x) => seqs.includes(x.seq)).map((x) => x.seq);
+    if (inOrder.some((s, i) => s !== seqs[i])) f.add("MISMATCH", "ANALYSIS_EXCHANGE_ORDER");
   }
 
-  // Step by step: each retained exchange must be what the analyzer requested next.
+  // Every request record, in creation order, against the analyzer's progression: the collector
+  // creates a request only for the analyzer's next step, and only after the previous request
+  // returned its exchange. Records without an exchange (UNCLAIMED, DECLINED, PENDING) end it.
+  const bySeq = new Map(retained.map((x) => [x.seq, x] as const));
   const available: CpmmHistoryExchange[] = [];
-  let blocked = false;
-  for (const x of retained) {
+  let blocked = false; // the next step is unknown (redaction) or already contradicted
+  let ended = false; // a request returned no exchange: nothing may follow it
+  for (const [n, r] of requests.entries()) {
+    const at = `REQUEST_${n + 1}`;
+    if (ended) {
+      f.add("MISMATCH", `${at}:AFTER_UNRETURNED_REQUEST`);
+      continue;
+    }
+    if (r.disposition !== "CLAIMED") ended = true;
+    if (blocked) continue;
     const step = analyze(available);
     if (step.status === "FINAL") {
-      // The analysis ended: nothing after it was requested. Only an exchange the recorded
-      // analysis did not consume may follow (beyond-analysis rules above), never one it did.
-      if (consumed.includes(x) || recorded === null) {
-        f.add("MISMATCH", `EXCHANGE_${x.seq}:NOT_REQUESTED`);
-        blocked = true;
-      }
-      break;
+      f.add("MISMATCH", `${at}:NOT_REQUESTED`);
+      blocked = true;
+      continue;
+    }
+    if (r.kind !== step.next.kind) {
+      f.add("MISMATCH", `${at}:KIND_NOT_REQUESTED`);
+      blocked = true;
+      continue;
+    }
+    if (ended) continue;
+    const x = bySeq.get(r.dispatchedSeq as number);
+    if (x === undefined) {
+      blocked = true; // reported with the request records
+      continue;
     }
     const id = x.entry.jsonRpcId;
     const expected = isInt(id) ? expectedBody(step.next, binding.poolAddress, id) : null;
-    if (x.kind !== step.next.kind || expected === null || requestDiffers(x, expected)) {
+    if (expected === null || requestDiffers(x, expected)) {
       f.add("MISMATCH", `EXCHANGE_${x.seq}:REQUEST_NOT_REQUESTED`);
       blocked = true;
-      break;
+      continue;
     }
     if (x.exchange === null) {
       f.add("LIMITED_BY_REDACTION", x.unavailable!);
       // A digest-proven request with an original response still lets later steps be checked.
       const proven = provenExchange(x, expected);
-      if (proven === null) {
-        blocked = true;
-        break;
-      }
-      available.push(proven);
+      if (proven === null) blocked = true;
+      else available.push(proven);
       continue;
     }
     available.push(x.exchange);
   }
   if (blocked) return { replayedStep: null, evidence: null };
 
-  const prefix = available.slice(0, consumed.length);
-  const step = analyze(prefix);
+  const step = analyze(available);
   const replayedStep =
     step.status === "FINAL" ? `FINAL ${step.evidence.outcome}` : `NEXT ${step.next.kind}`;
   if (recorded === null) return { replayedStep, evidence: null };
@@ -2508,6 +2563,256 @@ function replayEnumeration(
   }
   compareAnalysis(f, copyJson(step.evidence), recorded, EVIDENCE_KEYS);
   return { replayedStep, evidence: step.evidence };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Verification: independent checks of each retained original response
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Ported unchanged from CpmmWitnessedHistory.ts (`parseScalarResponse`, private there): a strict
+ * JSON-RPC 2.0 envelope with a scalar result, exactly {jsonrpc,id,result} or an error.
+ */
+function parseScalarResponse(
+  body: Buffer,
+  id: number,
+):
+  | { readonly kind: "RESULT"; readonly value: unknown }
+  | { readonly kind: "RPC_ERROR"; readonly code: number }
+  | { readonly kind: "MALFORMED"; readonly reason: string } {
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(body);
+  } catch {
+    return { kind: "MALFORMED", reason: "INVALID_UTF8" };
+  }
+  let m: unknown;
+  try {
+    m = JSON.parse(text);
+  } catch {
+    return { kind: "MALFORMED", reason: "NOT_JSON" };
+  }
+  if (!isRec(m)) return { kind: "MALFORMED", reason: "NOT_AN_OBJECT" };
+  if (m.jsonrpc !== "2.0") return { kind: "MALFORMED", reason: "NOT_JSON_RPC_2_0" };
+  if (m.id !== id) return { kind: "MALFORMED", reason: "RESPONSE_ID_MISMATCH" };
+  const keys = Object.keys(m).sort().join(",");
+  if (keys === "error,id,jsonrpc") {
+    const e = m.error;
+    if (!isRec(e) || typeof e.code !== "number" || !Number.isSafeInteger(e.code)) {
+      return { kind: "MALFORMED", reason: "ERROR_INVALID" };
+    }
+    return { kind: "RPC_ERROR", code: e.code };
+  }
+  if (keys !== "id,jsonrpc,result") return { kind: "MALFORMED", reason: "RESPONSE_SHAPE_INVALID" };
+  return { kind: "RESULT", value: m.result };
+}
+
+/** What the analyzer's own per-exchange checks say about one original response, in its order. */
+interface ResponseView {
+  /** `OK`, or the fixed code the analyzer would stop with (`RPC_ERROR:<code>`, `MALFORMED:<reason>`). */
+  readonly cls: string;
+  readonly scalar?: unknown;
+  readonly records?: readonly Record<string, unknown>[];
+}
+
+/** Null when the response is not original (it cannot be checked by content). */
+function responseView(x: RetainedExchange): ResponseView | null {
+  if (x.body !== null && payloadState(x.body) !== "ORIGINAL") return null;
+  const body = x.body === null ? null : originalBytesOf(x.body);
+  const view: CpmmHistoryExchange = {
+    kind: x.kind,
+    entry: x.entry,
+    requestBody: "",
+    bodyState: x.bodyState,
+    body,
+    observedBodyBytes: x.observedBodyBytes,
+    maxResponseBytes: x.maxResponseBytes,
+  };
+  const integrity = cpmmHistoryExchangeIntegrity(view, null);
+  if (integrity) return { cls: integrity };
+  const e = x.entry;
+  if (x.bodyState === "PARTIAL_OVERFLOW") return { cls: "RESPONSE_LIMIT_EXCEEDED" };
+  if (e.httpStatus !== null && e.httpStatus !== 200) return { cls: "HTTP_ERROR" };
+  if (x.bodyState !== "COMPLETE" || body === null || e.error !== null || !e.bodyComplete) {
+    return { cls: "TRANSPORT_ERROR" };
+  }
+  const id = e.jsonRpcId;
+  if (!isInt(id)) return { cls: "REQUEST_ID_INVALID" };
+  if (x.kind === "PAGE" || x.kind === "BOOTSTRAP_PAGE") {
+    const a = analyzePoolActivityResponse(body, id);
+    if (a.kind === "RPC_ERROR") return { cls: `RPC_ERROR:${a.code}` };
+    if (a.kind === "MALFORMED") return { cls: `MALFORMED:${a.reason}` };
+    return {
+      cls: "OK",
+      records: a.page.records.map((r) => ({
+        signature: r.signature,
+        slot: r.slot,
+        blockTime: r.blockTime,
+        succeeded: r.succeeded,
+        err: copyJson(r.err),
+        position: r.position,
+      })),
+    };
+  }
+  const parsed = parseScalarResponse(body, id);
+  if (parsed.kind === "RPC_ERROR") return { cls: `RPC_ERROR:${parsed.code}` };
+  if (parsed.kind === "MALFORMED") return { cls: `MALFORMED:${parsed.reason}` };
+  return { cls: "OK", scalar: parsed.value };
+}
+
+/** Outcomes the analyzer reaches only after parsing the final page successfully. */
+const PARSED_PAGE_OUTCOMES: ReadonlySet<unknown> = new Set([
+  "ANCHOR_WITNESSED",
+  "ANCHOR_NOT_FOUND",
+  "MAX_PAGES_EXHAUSTED",
+  "BOUNDARY_VIOLATION",
+  "DUPLICATE_ACROSS_PAGES",
+  "ANCHOR_IDENTITY_MISMATCH",
+  "ANCHOR_TIME_UNKNOWN",
+]);
+const TRANSPORT_OUTCOMES: ReadonlySet<unknown> = new Set([
+  "HTTP_ERROR",
+  "RESPONSE_LIMIT_EXCEEDED",
+  "TRANSPORT_ERROR",
+]);
+const SCALAR_MALFORMED_REASONS: ReadonlySet<unknown> = new Set([
+  "INVALID_UTF8",
+  "NOT_JSON",
+  "NOT_AN_OBJECT",
+  "NOT_JSON_RPC_2_0",
+  "RESPONSE_ID_MISMATCH",
+  "ERROR_INVALID",
+  "RESPONSE_SHAPE_INVALID",
+]);
+
+/** The response class a recorded failure outcome implies for the exchange it ended on, or null. */
+function impliedClass(
+  kind: CpmmHistoryRequestKind,
+  outcome: unknown,
+  detail: unknown,
+): string | null {
+  const page = kind === "PAGE";
+  if (page && PARSED_PAGE_OUTCOMES.has(outcome)) return "OK";
+  if (page && outcome === "CONTEXT_SLOT_NOT_REACHED") {
+    return `RPC_ERROR:${CPMM_MIN_CONTEXT_SLOT_NOT_REACHED}`;
+  }
+  if (page && outcome === "RPC_ERROR") return typeof detail === "string" ? detail : null;
+  if (page && outcome === "MALFORMED_PAGE") return `MALFORMED:${String(detail)}`;
+  if (page && TRANSPORT_OUTCOMES.has(outcome)) return outcome as string;
+  if (!page && outcome === "CUTOFF_FAILED") {
+    if (typeof detail === "string" && detail.startsWith("RPC_ERROR:")) return detail;
+    if (TRANSPORT_OUTCOMES.has(detail)) return detail as string;
+    if (SCALAR_MALFORMED_REASONS.has(detail)) return `MALFORMED:${String(detail)}`;
+  }
+  return null;
+}
+
+/**
+ * Enumeration checks that need no sequential replay, so a non-original payload earlier never
+ * hides them: a response followed by a later request must be one the analyzer continues past, and
+ * every original response must agree with what the recorded analysis claims about it (cutoff
+ * values, page request cursors and records, the final outcome). Codes match the replay's, so a
+ * contradiction found both ways is listed once. (A bootstrap's replay always reaches its single
+ * exchange, and a cutoff-slot request depends on nothing earlier, so the replay covers both.)
+ */
+function independentChecks(
+  f: Findings,
+  operation: "BOOTSTRAP" | "ENUMERATION",
+  binding: { poolAddress: string; candidateMint: string },
+  requests: Record<string, unknown>[],
+  retained: RetainedExchange[],
+  recorded: unknown,
+): void {
+  const bySeq = new Map(retained.map((x) => [x.seq, x] as const));
+  const views = new Map<number, ResponseView | null>();
+  const viewOf = (x: RetainedExchange) => {
+    if (!views.has(x.seq)) views.set(x.seq, responseView(x));
+    return views.get(x.seq)!;
+  };
+  for (const [n, r] of requests.entries()) {
+    if (r.disposition !== "CLAIMED") continue;
+    const x = bySeq.get(r.dispatchedSeq as number);
+    if (x === undefined) continue;
+    const v = viewOf(x);
+    if (v !== null && n < requests.length - 1 && v.cls !== "OK") {
+      f.add("MISMATCH", `EXCHANGE_${x.seq}:RESPONSE_ENDS_ANALYSIS:${v.cls}`);
+    }
+  }
+  if (recorded === null || !isRec(recorded)) return;
+
+  if (operation === "BOOTSTRAP") return; // the bootstrap replay always reaches its one exchange
+
+  const seqs = Array.isArray(recorded.exchangeSeqs) ? (recorded.exchangeSeqs as number[]) : [];
+  const consumed = seqs.map((s) => bySeq.get(s)).filter((x): x is RetainedExchange => !!x);
+  // The exchange the recorded analysis ended on, against the outcome it records.
+  const last = consumed.at(-1);
+  if (last !== undefined && seqs.length === consumed.length) {
+    const v = viewOf(last);
+    const implied = impliedClass(last.kind, recorded.outcome, recorded.detail);
+    if (v !== null && implied !== null && v.cls !== implied) {
+      f.add("MISMATCH", `EXCHANGE_${last.seq}:RECORDED_OUTCOME_CONTRADICTED`);
+    }
+  }
+  // A bound cutoff: both exchanges against the recorded values.
+  const cutoff = recorded.cutoff;
+  if (!isRec(cutoff) || !isInt(cutoff.slot)) return;
+  const slotX = bySeq.get(cutoff.getSlotSeq as number);
+  const slotView = slotX === undefined ? null : viewOf(slotX);
+  if (slotX !== undefined && slotView !== null) {
+    if (slotView.cls !== "OK" || slotView.scalar !== cutoff.slot) {
+      f.add("MISMATCH", `EXCHANGE_${slotX.seq}:RECORDED_CUTOFF_SLOT`);
+    }
+  }
+  const timeX = bySeq.get(cutoff.getBlockTimeSeq as number);
+  if (timeX !== undefined) {
+    const id = timeX.entry.jsonRpcId;
+    if (!isInt(id) || requestDiffers(timeX, cpmmCutoffBlockTimeBody(cutoff.slot, id))) {
+      f.add("MISMATCH", `EXCHANGE_${timeX.seq}:REQUEST_NOT_REQUESTED`);
+    }
+    const timeView = viewOf(timeX);
+    if (
+      timeView !== null &&
+      (timeView.cls !== "OK" ||
+        timeView.scalar !== cutoff.blockTimeSec ||
+        get(cutoff, "blockTimePayload", "id") !== id ||
+        cutoff.retrievedAtMs !== timeX.entry.completedAtMs)
+    ) {
+      f.add("MISMATCH", `EXCHANGE_${timeX.seq}:RECORDED_CUTOFF_TIME`);
+    }
+  }
+  // Pages: each request body from the recorded cursor, each original page against its records.
+  const recordedRecords = Array.isArray(recorded.records)
+    ? (recorded.records as Record<string, unknown>[])
+    : [];
+  const pageRecords = (k: number) =>
+    recordedRecords
+      .filter((r) => r.page === k)
+      .map((r) => ({
+        signature: r.signature,
+        slot: r.slot,
+        blockTime: r.blockTime,
+        succeeded: r.succeeded,
+        err: r.err,
+        position: r.position,
+      }));
+  const pages = consumed.filter((x) => x.kind === "PAGE");
+  for (const [i, x] of pages.entries()) {
+    const k = i + 1;
+    const before = k === 1 ? undefined : (pageRecords(k - 1).at(-1)?.signature as string);
+    const id = x.entry.jsonRpcId;
+    if (
+      !isInt(id) ||
+      requestDiffers(x, cpmmHistoryPageBody(binding.poolAddress, id, cutoff.slot, before))
+    ) {
+      f.add("MISMATCH", `EXCHANGE_${x.seq}:REQUEST_NOT_REQUESTED`);
+    }
+    const v = viewOf(x);
+    if (v === null || v.cls !== "OK" || v.records === undefined) continue;
+    const claimed = pageRecords(k);
+    const final = i === pages.length - 1;
+    const parsed = final ? v.records.slice(0, claimed.length) : v.records;
+    if (!same(parsed, claimed)) f.add("MISMATCH", `EXCHANGE_${x.seq}:RECORDED_PAGE_RECORDS`);
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2862,6 +3167,11 @@ function inspect(
       reasons.push(`BOOTSTRAP_${bootstrapDependency.status}`);
     }
     if (reanalysis.status !== "REPRODUCED") reasons.push(`REANALYSIS_${reanalysis.status}`);
+    const timingUnavailable =
+      op.startedAtMs === null ||
+      op.decidedAtMs === null ||
+      get(plan, "inputs", "deadlineMs") === null;
+    if (timingUnavailable) reasons.push("TIMING_UNAVAILABLE");
     if (failures.length > 0) reasons.push("RECORDED_FAILURES");
     if (op.sessionOpenAtDecision !== true) reasons.push("SESSION_NOT_OPEN_AT_DECISION");
     if (operation === "ENUMERATION" && reanalysis.evidence?.usable !== true) {
@@ -2879,6 +3189,7 @@ function inspect(
     if (reanalysis.bootstrap !== null && reanalysis.bootstrap.outcome !== "BOOTSTRAP_ANCHOR") {
       anchorReasons.push(`BOOTSTRAP_OUTCOME_${reanalysis.bootstrap.outcome}`);
     }
+    if (timingUnavailable) anchorReasons.push("TIMING_UNAVAILABLE");
     if (failures.length > 0) anchorReasons.push("RECORDED_FAILURES");
     if (op.sessionOpenAtDecision !== true) anchorReasons.push("SESSION_NOT_OPEN_AT_DECISION");
     const establishedClaim =
