@@ -163,6 +163,10 @@ export const ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER = Object.freeze([
   "backend/src/candidate-scanner/CpmmWitnessedHistory.ts",
   "backend/src/candidate-scanner/CpmmWitnessedHistory.test.ts",
   "backend/src/candidate-scanner/fixtures/SyntheticCpmmHistoryFixture.ts",
+  // The offline CPMM history bundle sealer and verifier and their synthetic tests (Step 7 slice 2
+  // stage A; docs/research-planning/cpmm-history-evidence-step7-slice2-contract.md).
+  "backend/src/scripts/cpmm-history-evidence.ts",
+  "backend/src/scripts/cpmm-history-evidence.test.ts",
 ]);
 
 export interface ReviewedTreeEntry {
