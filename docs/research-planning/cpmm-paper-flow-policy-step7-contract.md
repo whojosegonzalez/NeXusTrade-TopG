@@ -1,6 +1,6 @@
 # CPMM Paper-Only Active-Window Flow Policy: Step 7 Implementation Contract
 
-**Status**: Contract for independent review. Documentation only: nothing here is implemented, and it authorizes no implementation, request, operator command, operator packet, credential load or live run. Every qualification, admission and completeness flag stays literal `false`, and CPMM stays excluded from admission (`DexScreenerSingleCandidateMarketParser.ts` still rejects `"CPMM"`).
+**Status**: Independent review accepted the contract's direction and decided P1–P5 (§12), adding an unforgeable-provenance requirement for the helper's result (§4). The implementation follows this revised contract on `codex/step7-cpmm-paper-flow-policy`, locally and pending independent review (§14). It authorizes no request, operator command, operator packet, credential load or live run. Every qualification, admission and completeness flag stays literal `false`, and CPMM stays excluded from admission (`DexScreenerSingleCandidateMarketParser.ts` still rejects `"CPMM"`).
 
 It builds on accepted work only:
 
@@ -92,14 +92,23 @@ The options are read through own data properties only; proxies are refused befor
 
 ## 4. Corroborated decoded events (P1)
 
-**Proposed helper** (an additive, read-only export of `cpmm-pool-observation-evidence.ts`, the same pattern as stage B's accepted `readCpmmHistoryEvidenceForLinkage`):
+**Helper (P1, accepted)**: an additive, read-only export of `cpmm-pool-observation-evidence.ts`, the same pattern as stage B's accepted `readCpmmHistoryEvidenceForLinkage`.
 
 `readCpmmObservationTransactionEvents(dir, options)` returns `{ verification, transactionEvents }` from **one** inspection.
 
 - `verification` is exactly what `verifyCpmmObservationEvidence(dir, options)` returns.
-- `transactionEvents` is frozen copies, only when integrity holds and transaction analysis is `AVAILABLE`. It holds one entry `{ seq, signature, kind, replay, events }` per exchange whose comparison is `MATCHED` and whose decoded kind is `RESOLVED_SWAPS` with `replay: "DECODER_REPLAYABLE"`. The `events` are the analyzer's `TradeEvent`s from that same analysis, never read a second time.
+- `transactionEvents` is present only when integrity holds and transaction analysis is `AVAILABLE` (otherwise `null`). It holds one entry `{ seq, signature, events }` per exchange whose comparison is `MATCHED` and whose decoded kind is `RESOLVED_SWAPS` with `replay: "DECODER_REPLAYABLE"`.
+- The `events` come from the **same** analyzer invocation the verifier makes during **the same** inspection: no second file read and no second decoding pass. Limited internal plumbing carries them out of the inspection; the verifier's public results and schemas 1–4 stay exactly as they are.
+- Each event is **snapshotted field by field**: `eventId`, `signature`, `outerInstructionIndex`, `swapIndex`, `poolId`, `tokenMint`, `side`, `slot`, `blockTimeSec`, `eventTimestampMs`, `receiptTimestampMs`, `timestampProvenance`. The `bigint` amounts are converted directly to exact base-10 integer strings (`tokenAmount` in candidate-token base units, `solAmount` in WSOL lamports), never through JSON or floating point (P2). A missing or non-integer amount is `null`, and the policy refuses it (`EVENT_INVALID:tokenAmount` or `EVENT_INVALID:solAmount`).
 
-Nothing else in the module changes. Schemas 1–4, the verification result and every existing behaviour stay identical, and a test proves `verification` deep-equals `verifyCpmmObservationEvidence` on every fixture.
+**Unforgeable provenance (review requirement).** Digest equality, readonly types and `Object.freeze` cannot show that a result came from the helper. The helper therefore registers each complete, deep-frozen result in a **module-private `WeakSet`**. A narrow, pure export, `isCpmmObservationTransactionEventsResult(value)`, answers whether a value is such a registered result: a membership check, no reads and no traps, never throws. A copy of a genuine result (spread, JSON round-trip, `structuredClone`, re-frozen or rebuilt field by field) is a different object and is never registered, so it can never regain provenance.
+
+Before granting eligibility the policy requires all four:
+
+- the loaded evidence is genuine slice 3 loader output (that module's own brand, checked through the reconciliation it recomputes: `INPUT_PROVENANCE_UNVERIFIED` otherwise);
+- the event result is genuine helper output (`EVENTS_PROVENANCE_UNVERIFIED` otherwise);
+- the two observation manifest digests are equal (`EVENTS_DIGEST_MISMATCH`);
+- every counted transaction's signature and exchange `seq` match (`EVENTS_BINDING_MISMATCH`).
 
 **Binding to the reconciliation**: the policy uses the helper's result only after both checks pass:
 
@@ -108,7 +117,7 @@ Nothing else in the module changes. Schemas 1–4, the verification result and e
 
 A signature with no such entry is `EVENTS_UNAVAILABLE`.
 
-**Alternative (A)**, if P1 is declined: the new module re-derives the events itself. It would read the sealed exchange file, the collector notification, the run plan and the pool context (all digest-bound, as the slice 3 loader does), reproduce the pool through the accepted pure `adaptRaydiumCpmmPoolState`, and call `analyzeCpmmTransactionResponse` with the explicit secrets and the plan's `maxSupportedTransactionVersion`. It would then require its `kind` and `code` to equal the verifier's `MATCHED` result for that `seq`. That changes no accepted module, but it duplicates the verifier's binding logic (exact-bytes extraction, notification lookup, pool reproduction), which could drift from the accepted verifier.
+**Alternative (A)**, not chosen (P1 accepted): the new module would re-derive the events itself. It would read the sealed exchange file, the collector notification, the run plan and the pool context (all digest-bound, as the slice 3 loader does), reproduce the pool through the accepted pure `adaptRaydiumCpmmPoolState`, and call `analyzeCpmmTransactionResponse` with the explicit secrets and the plan's `maxSupportedTransactionVersion`. It would then require its `kind` and `code` to equal the verifier's `MATCHED` result for that `seq`. That changes no accepted module, but it duplicates the verifier's binding logic (exact-bytes extraction, notification lookup, pool reproduction), which could drift from the accepted verifier.
 
 ## 5. Event identity, deduplication and orientation
 
@@ -136,7 +145,7 @@ For each matched signature `s`, every event must satisfy all of these checks (ea
 - a swap whose input mint is WSOL is a **BUY** (SOL in, candidate token out);
 - any other target swap is a **SELL**.
 
-The policy requires the pool's two mints to be exactly the candidate mint and WSOL. Any other pair is `ORIENTATION_UNSUPPORTED`, never guessed. The accepted pool adapter already refuses a non-WSOL pair at acquisition (`NON_WSOL_PAIR`), so this check is defensive. `tokenAmount` and `solAmount` are carried as decimal strings for audit only and never used in counts.
+The policy requires the pool's two mints to be exactly the candidate mint and WSOL. Any other pair is `ORIENTATION_UNSUPPORTED`, never guessed. The accepted pool adapter already refuses a non-WSOL pair at acquisition (`NON_WSOL_PAIR`), so this check is defensive. `tokenAmount` (candidate-token base units) and `solAmount` (WSOL lamports) are carried as exact base-10 integer strings for audit only, never scaled, rounded or used in counts (P2).
 
 ## 6. Ingestion accounting (consistency, never a source of counts)
 
@@ -167,7 +176,7 @@ Any disagreement is `INGESTION_ACCOUNTING_MISMATCH`.
   - `INVALID_INPUT`, `INPUT_PROVENANCE_UNVERIFIED`, `POLICY_NOT_OPTED_IN`, `EXECUTION_CONTEXT_NOT_PAPER`;
   - `RECONCILIATION_NOT_ACTIVE`, `QUIET_WINDOW_POLICY_PENDING`, `WINDOW_NOT_FULLY_MATCHED`;
   - `FACT_NOT_RESOLVED_SWAPS`, `POLICY_PENDING_NO_TARGET_SWAP`, `POLICY_PENDING_FAILED_TRANSACTION`;
-  - `EVENTS_UNAVAILABLE`, `EVENTS_DIGEST_MISMATCH`, `EVENTS_BINDING_MISMATCH`, `EVENT_INVALID:<field>`, `EVENT_DUPLICATED`, `ORIENTATION_UNSUPPORTED`;
+  - `EVENTS_UNAVAILABLE`, `EVENTS_PROVENANCE_UNVERIFIED`, `EVENTS_DIGEST_MISMATCH`, `EVENTS_BINDING_MISMATCH`, `EVENT_INVALID:<field>`, `EVENT_DUPLICATED`, `ORIENTATION_UNSUPPORTED`;
   - `INGESTION_ACCOUNTING_MISMATCH`.
 - `reconciliation`: the recomputed slice 3 `status`, `blocking`, `window`, `timing` and `comparison.matched`, copied.
 - `counts`: `{ buys, sells, flowRatio, unit: "SWAP_EVENTS" }`, or `null` unless eligible.
@@ -194,14 +203,14 @@ The AMM markers (`paperQuietStreamQualified`, `paperActiveWindowQualified`, `isP
 
 ## 10. Files, pin and CI
 
-| File                                                                           | Change                                                                                                                                                                                                            |
-| ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `backend/src/scripts/cpmm-paper-flow-policy.ts`                                | New: the pure policy evaluator                                                                                                                                                                                    |
-| `backend/src/scripts/cpmm-paper-flow-policy.test.ts`                           | New: the §13 matrix                                                                                                                                                                                               |
-| `backend/src/scripts/cpmm-pool-observation-evidence.ts` and its test           | P1 only: the additive read-only helper and its equality and exposure tests. These files have been allowed by exact path as additions since the reviewed runner (stages 0 and B relied on that), so no pin change. |
-| `scripts/vitest.cpmm-scripts.config.ts` and `scripts/verify-isolated.test.mjs` | The new test by name in the guarded CPMM selection and the isolated-selection assertion                                                                                                                           |
-| `backend/src/scripts/paper-pilot-handoff.ts` and `.test.ts`                    | Separate commit: the two exact new paths in `ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER`, with near-miss refusals; `REVIEWED_RUNNER_COMMIT` and every reviewed blob entry unchanged                                  |
-| This contract, assessment §8.38.35, runbook §22                                | Status only                                                                                                                                                                                                       |
+| File                                                                           | Change                                                                                                                                                                                                                                                                                                                                                                                |
+| ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `backend/src/scripts/cpmm-paper-flow-policy.ts`                                | New: the pure policy evaluator                                                                                                                                                                                                                                                                                                                                                        |
+| `backend/src/scripts/cpmm-paper-flow-policy.test.ts`                           | New: the §13 matrix                                                                                                                                                                                                                                                                                                                                                                   |
+| `backend/src/scripts/cpmm-pool-observation-evidence.ts`                        | P1 only: the additive read-only helper, its provenance check and the internal plumbing that carries the analyzer's events out of the one inspection. The file has been allowed by exact path as an addition since the reviewed runner (stages 0 and B relied on that), so no pin change. Its accepted test file is unchanged: the helper's tests are in the new test file (F12, F15). |
+| `scripts/vitest.cpmm-scripts.config.ts` and `scripts/verify-isolated.test.mjs` | The new test by name in the guarded CPMM selection and the isolated-selection assertion                                                                                                                                                                                                                                                                                               |
+| `backend/src/scripts/paper-pilot-handoff.ts` and `.test.ts`                    | Separate commit: the two exact new paths in `ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER`, with near-miss refusals; `REVIEWED_RUNNER_COMMIT` and every reviewed blob entry unchanged                                                                                                                                                                                                      |
+| This contract, assessment §8.38.35, runbook §22                                | Status only                                                                                                                                                                                                                                                                                                                                                                           |
 
 - **Pin**: the real pin check (`--pin-only --pinned-commit <sha>`) must give `PIN_OK` at the tip. The implementation commit alone is expected to refuse until the pin commit, as in slice 3.
 - **CI**: isolated verification on `ubuntu-latest` and `windows-latest` runs the guarded CPMM selection, so the new test runs on both. The tests reuse slice 3's composed-run harness pattern, with per-test cleanup, and no timeout changes.
@@ -216,32 +225,35 @@ The AMM markers (`paperQuietStreamQualified`, `paperActiveWindowQualified`, `isP
 
 ## 12. Decisions for review
 
-1. **P1 Decoded-event exposure.** Proposed: the additive read-only helper in the observation-evidence module (§4), mirroring stage B's accepted helper. It is the only change to an accepted component. Alternative: the duplicate re-derivation (A).
-2. **P2 Event amounts.** Proposed: carry `tokenAmount` and `solAmount` as decimal strings for audit, unused in counts. Alternative: omit them.
-3. **P3 Duplicate event keys.** Proposed: refuse (`EVENT_DUPLICATED`). The AMM evaluator silently skipped duplicate canonical keys; sealed CPMM evidence should never contain one, so a duplicate is treated as a contradiction.
-4. **P4 Receipt binding.** Proposed: each event's `receiptTimestampMs` must equal its ledger record's `hostReceivedAtMs`, with no tolerance.
-5. **P5 Opt-in name.** Proposed: `cpmmPaperFlowPolicy`, deliberately different from the AMM `paperActiveWindowPolicy`, so that no existing caller can opt CPMM in by accident.
+Decided by review:
+
+1. **P1 Decoded-event exposure: accepted.** The additive read-only helper in the observation-evidence module (§4), with unforgeable in-process provenance; no duplicate decoding or binding logic.
+2. **P2 Event amounts: accepted.** Exact base-10 integer strings in the audit output: candidate-token base units and WSOL lamports, with no floating-point conversion or scaling.
+3. **P3 Duplicate event keys: accepted.** Refused (`EVENT_DUPLICATED`).
+4. **P4 Receipt binding: accepted.** Exact match with the ledger record's `hostReceivedAtMs`.
+5. **P5 Opt-in name: accepted.** The separate `cpmmPaperFlowPolicy`.
 
 ## 13. Synthetic test matrix (offline guard, no `data/` input)
 
 Genuine composed bundles (the slice 3 harness pattern) for every passing case and the genuine refusals; pure cases on mutated copies of a genuine loaded result, which always also refuse `INPUT_PROVENANCE_UNVERIFIED`.
 
-| Id  | Case                                                                                                                                                                                                               |
-| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| F01 | Genuine single BUY swap: eligible, `buys 1, sells 0, flowRatio 1`; frozen result; inputs unchanged                                                                                                                 |
-| F02 | Genuine BUY and SELL in separate transactions: `1/1`, ratio `1`; and 2 BUY / 1 SELL: ratio `2`                                                                                                                     |
-| F03 | Genuine transaction with two target swaps (distinct keys): both counted; a routed (CPI) target swap counted; a non-target-pool swap in the same transaction not counted                                            |
-| F04 | Genuine repeated notification: one exchange, events counted once                                                                                                                                                   |
-| F05 | Opt-in: absent, `enabled` not literal `true`, `PRODUCTION`, an unknown context, the AMM option names only, a proxy or getter options object, and mutation after the call                                           |
-| F06 | Reconciliation not active: each slice 3 status (quiet, blocked with codes copied verbatim, invalid input), and a supplied reconciliation result ignored in favour of the recomputed one                            |
-| F07 | Genuine quiet window, a genuine no-target transaction and a genuine failed transaction: each refuses with its pending-policy code                                                                                  |
-| F08 | Event identity and orientation: each `EVENT_INVALID:<field>` alone; a duplicated key within a signature and across the window; `ORIENTATION_UNSUPPORTED`                                                           |
-| F09 | Binding: a helper result from another observation (`EVENTS_DIGEST_MISMATCH`), events from another seq or signature, a second `RESOLVED_SWAPS` exchange, and a missing entry                                        |
-| F10 | Ingestion: status not `COMPLETE`, accepted below total, each nonzero rejected, unattempted or indeterminate count, and a total different from the event count; consistent totals without events never yield counts |
-| F11 | Freshness and completion inherited: the slice 3 stale, future-dated and late-completion cases refuse here with `RECONCILIATION_NOT_ACTIVE`                                                                         |
-| F12 | The helper (P1): `verification` deep-equals the verifier on every fixture, schemas 1–4 unchanged, one inspection, nothing returned on integrity failure or unavailable analysis                                    |
-| F13 | Purity and inertness: no clock, network, timer, tracker or file access during evaluation; no AMM import; importing is inert                                                                                        |
-| F14 | Every non-certification and marker is literal `false` in every outcome except `paperOnlyFlowEligible` when eligible; assumptions and uncertainties verbatim                                                        |
+| Id  | Case                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| F01 | Genuine single BUY swap: eligible, `buys 1, sells 0, flowRatio 1`; frozen result; inputs unchanged                                                                                                                                                                                                                                                                                                                                                                                                    |
+| F02 | Genuine BUY and SELL in separate transactions: `1/1`, ratio `1`; and 2 BUY / 1 SELL: ratio `2`                                                                                                                                                                                                                                                                                                                                                                                                        |
+| F03 | Genuine transaction with two target swaps (distinct keys): both counted; a routed (CPI) target swap counted; a non-target-pool swap in the same transaction not counted                                                                                                                                                                                                                                                                                                                               |
+| F04 | Genuine repeated notification: one exchange, events counted once                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| F05 | Opt-in: absent, `enabled` not literal `true`, `PRODUCTION`, an unknown context, the AMM option names only, a proxy or getter options object, and mutation after the call                                                                                                                                                                                                                                                                                                                              |
+| F06 | Reconciliation not active: each slice 3 status (quiet, blocked with codes copied verbatim, invalid input), and a supplied reconciliation result ignored in favour of the recomputed one                                                                                                                                                                                                                                                                                                               |
+| F07 | Genuine quiet window, a genuine no-target transaction and a genuine failed transaction: each refuses with its pending-policy code                                                                                                                                                                                                                                                                                                                                                                     |
+| F08 | Event identity and orientation: each `EVENT_INVALID:<field>` alone; a duplicated key within a signature and across the window; `ORIENTATION_UNSUPPORTED`                                                                                                                                                                                                                                                                                                                                              |
+| F09 | Binding: a helper result from another observation (`EVENTS_DIGEST_MISMATCH`), events from another seq or signature, a second `RESOLVED_SWAPS` exchange, and a missing entry                                                                                                                                                                                                                                                                                                                           |
+| F10 | Ingestion: status not `COMPLETE`, accepted below total, each nonzero rejected, unattempted or indeterminate count, and a total different from the event count; consistent totals without events never yield counts                                                                                                                                                                                                                                                                                    |
+| F11 | Freshness and completion inherited: the slice 3 stale, future-dated and late-completion cases refuse here with `RECONCILIATION_NOT_ACTIVE`                                                                                                                                                                                                                                                                                                                                                            |
+| F12 | The helper (P1): `verification` deep-equals the verifier on every fixture, schemas 1–4 unchanged, one inspection, nothing returned on integrity failure or unavailable analysis                                                                                                                                                                                                                                                                                                                       |
+| F13 | Purity and inertness: no clock, network, timer, tracker or file access during evaluation; no AMM import; importing is inert                                                                                                                                                                                                                                                                                                                                                                           |
+| F15 | Provenance: a copy of a genuine helper result keeping its verification and digest, with one BUY changed to SELL, an event removed, an event added, or an instruction index changed, refuses `EVENTS_PROVENANCE_UNVERIFIED` even when every other field is consistent; spread, JSON, `structuredClone`, re-frozen and field-by-field rebuilt copies of an unmodified genuine result also refuse; `isCpmmObservationTransactionEventsResult` is true only for the helper's own objects and never throws |
+| F14 | Every non-certification and marker is literal `false` in every outcome except `paperOnlyFlowEligible` when eligible; assumptions and uncertainties verbatim                                                                                                                                                                                                                                                                                                                                           |
 
 Validation follows established practice:
 
@@ -251,3 +263,7 @@ Validation follows established practice:
 - the guarded CPMM suites and full isolated verification;
 - the real pin check;
 - no timeout change.
+
+## 14. Implementation status
+
+The implementation of this revised contract is committed locally on `codex/step7-cpmm-paper-flow-policy` for independent review. It is not pushed or merged.
