@@ -367,6 +367,42 @@ The contract for deriving paper-only buy and sell counts from fully reconciled, 
 
 The draft contract for composing one bounded, active-only CPMM observation with history, reconciliation and the paper-flow policy is in [`cpmm-active-window-composition-step7-contract.md`](cpmm-active-window-composition-step7-contract.md) (assessment §8.38.36). Revision 2's offline implementation is accepted after independent review through `56120d3`, which is offline acceptance only and not live authorization: the bounded optional run hooks, the composition, the decision snapshot, the result sealer and verifier, and the separate proposed profile (contract §13). The result-evidence fixes for the review of `2414c8f` (claim binding, sealer confinement, credential-free source checks) are recorded in contract §13.1. The proposed profile is for offline use only. Nothing is wired to a CLI, run live or authorized by it, there is no operator command for it, and neither profile in §4 is changed by it.
 
-## 24. Step 7 CPMM Active-Window Composition CLI Contract (For Review)
+## 24. Step 7 CPMM Active-Window Composition CLI (Offline; For Review)
 
-The draft contract for a thin composition CLI (help, dry run, read-only verify and a proposed offline-tested `--live`) is in [`cpmm-active-window-cli-step7-contract.md`](cpmm-active-window-cli-step7-contract.md) (assessment §8.38.37). It is documentation only and pending independent review: there is no command for it yet, nothing is authorized by it, and the observation CLI in §1–§8 is unchanged.
+The thin composition CLI is implemented offline for independent review ([`cpmm-active-window-cli-step7-contract.md`](cpmm-active-window-cli-step7-contract.md), assessment §8.38.37). It reuses the accepted composition and verifier, and the observation CLI in §1–§8 is unchanged. Only the commands below may be used. This runbook gives no live command: `--live` exists only so that the acquiring path can be tested offline with injected dependencies, and it is not operator approval.
+
+**Help** (nothing loaded or written):
+
+```bash
+node backend/node_modules/tsx/dist/cli.mjs backend/src/scripts/cpmm-active-window.ts --help
+```
+
+**Dry run** (no configuration, credential, `fetch` or `ws`; nothing written). It prints the complete plan and its SHA-256 digest:
+
+```bash
+node backend/node_modules/tsx/dist/cli.mjs backend/src/scripts/cpmm-active-window.ts --pool <POOL> --mint <MINT> --run-id <RUN_ID>
+```
+
+**Verify a sealed result** (read-only; nothing written). Give one directory for each role the result marks present.
+
+- Without `--analysis-credentials` it loads no configuration, still checks sources, links, roles and claims, and exits 2 when only the transaction analysis is unavailable.
+- With `--analysis-credentials` it reads `SOLANA_RPC_URL` (https) from the configuration for the analysis only. It never prints it, and makes no request.
+
+```bash
+node backend/node_modules/tsx/dist/cli.mjs backend/src/scripts/cpmm-active-window.ts --verify data/research/cpmm-active-window-results/<RUN_ID> --acquisition-dir data/research/cpmm-acquisitions/<RUN_ID> --bootstrap-dir data/research/cpmm-history/<RUN_ID>-bootstrap --enumeration-dir data/research/cpmm-history/<RUN_ID>-enumeration --observation-dir data/research/cpmm-observations/<RUN_ID>
+```
+
+**Exit codes**:
+
+| Code | Meaning                                                                         |
+| ---- | ------------------------------------------------------------------------------- |
+| 0    | A verified decided result, eligible or policy-refused, or an informational mode |
+| 1    | Invalid                                                                         |
+| 2    | Limited                                                                         |
+| 3    | A partial run or an operational failure                                         |
+| 4    | Not verified                                                                    |
+| 5    | Not sealed                                                                      |
+| 6    | Cancelled                                                                       |
+| 7    | A listener could not be removed, otherwise 0 or 2                               |
+
+Eligibility is never encoded in the exit code: read the report's "verified after capture, as of D" section. No answer is available at decision time.

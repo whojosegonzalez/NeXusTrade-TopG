@@ -18,6 +18,7 @@ export default defineConfig({
     include: [
       "src/scripts/cpmm-active-window-composition.test.ts",
       "src/scripts/cpmm-active-window-result-evidence.test.ts",
+      "src/scripts/cpmm-active-window.test.ts",
       "src/scripts/cpmm-pool-acquisition-evidence.test.ts",
       "src/scripts/cpmm-history-evidence.test.ts",
       "src/scripts/cpmm-paper-flow-policy.test.ts",

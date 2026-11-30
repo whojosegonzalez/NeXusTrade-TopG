@@ -1,0 +1,1301 @@
+/**
+ * Step 7: offline tests of the thin CPMM active-window composition CLI (contract
+ * docs/research-planning/cpmm-active-window-cli-step7-contract.md, CL01–CL18).
+ *
+ * Live runs use only synthetic injected dependencies: a scripted in-memory fetch, a fake `ws`-like
+ * client, a virtual clock, injected timers, a fake signal source and an injected configuration.
+ * The accepted composition and verifier do all the work. Offline guard only: no socket, provider
+ * request, real configuration, credential file, real clock or `data/`.
+ *
+ * Provenance: the fake client, pool, swap, transaction and frame fixtures and the virtual-clock
+ * driver are ported from the accepted `cpmm-active-window-composition.test.ts` (accepted through
+ * 56120d3); that file is unchanged.
+ */
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { PublicKey } from "@solana/web3.js";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { encodeBase58 } from "../providers/solana-rpc/SolanaRpcMintAccountParser.js";
+import {
+  FIXTURE_CPMM_POOL_ADDRESS,
+  FIXTURE_CPMM_TOKEN_0_VAULT,
+  FIXTURE_CPMM_TOKEN_1_VAULT,
+  createAuthoritativeCpmmSplVaultBuffer,
+  createAuthoritativeRaydiumCpmmBuffer,
+} from "../research/pilot/fixtures/AuthoritativeCpmmFixtures.js";
+import type {
+  CpmmWsClientConstructor,
+  CpmmWsClientEvent,
+  CpmmWsClientLike,
+  CpmmWsClientOptions,
+} from "../candidate-scanner/CpmmPoolWebSocketTransport.js";
+import type { PaperRequestSessionTimers } from "../candidate-scanner/PaperRequestSession.js";
+import {
+  CANONICAL_CPMM_AUTH_BUMP,
+  adaptRaydiumCpmmPoolState,
+} from "../candidate-scanner/RaydiumCpmmPoolStateAdapter.js";
+import {
+  CPMM_SWAP_BASE_INPUT_DISCRIMINATOR,
+  CPMM_SWAP_EVENT_DISCRIMINATOR,
+  RAYDIUM_CPMM_AUTHORITY,
+  RAYDIUM_CPMM_PROGRAM_ID,
+  SPL_TOKEN_PROGRAM_ID,
+  WSOL_MINT,
+} from "../candidate-scanner/RaydiumCpmmSwapDecoder.js";
+import {
+  pageResponse,
+  scalarResponse,
+  syntheticSignature,
+  type SyntheticHistoryRecord,
+} from "../candidate-scanner/fixtures/SyntheticCpmmHistoryFixture.js";
+import {
+  CPMM_OBSERVATION_COMPONENT_VERSIONS,
+  CPMM_OBSERVATION_DEPENDENCY_ERRORS,
+  CPMM_OBSERVATION_PROFILE_LIMITS,
+  CPMM_EXTENDED_OBSERVATION_PROFILE_LIMITS,
+} from "./cpmm-pool-observation.js";
+import { PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1 } from "./cpmm-active-window-composition.js";
+import { CPMM_ACTIVE_WINDOW_RESULT_FILES } from "./cpmm-active-window-result-evidence.js";
+import {
+  CPMM_ACTIVE_WINDOW_ANALYSIS_ERRORS,
+  CPMM_ACTIVE_WINDOW_CLI_EXIT_CODES,
+  CPMM_ACTIVE_WINDOW_CLI_USAGE,
+  CPMM_ACTIVE_WINDOW_COMPOSITION_COMPONENT_SOURCES,
+  CPMM_ACTIVE_WINDOW_COMPOSITION_COMPONENT_VERSIONS,
+  CPMM_ACTIVE_WINDOW_DECISION_TIME_LINE,
+  CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_SOURCES,
+  CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_VERSIONS,
+  cpmmActiveWindowCliExitCode,
+  printableCpmmActiveWindowError,
+  runCpmmActiveWindowCli,
+  type CpmmActiveWindowCliDeps,
+  type CpmmActiveWindowCliResult,
+} from "./cpmm-active-window.js";
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures (ported)
+// ---------------------------------------------------------------------------------------------
+
+/** Built at runtime: a synthetic credential value, never a real one. */
+const SECRET = ["synthetic", "cli", "window", "credential", "0123456789"].join("-");
+const HOST = "rpc.example.test";
+const RPC_URL = `https://${HOST}/?api-key=${SECRET}`;
+const STREAM_URL = `wss://${HOST}/ws?api-key=${SECRET}`;
+const ENV = Object.freeze({ SOLANA_RPC_URL: RPC_URL, SOLANA_WS_URL: STREAM_URL });
+const X = CPMM_ACTIVE_WINDOW_CLI_EXIT_CODES;
+const SUB_REQ = 1;
+const UNSUB_REQ = 2;
+const SUB = 4242;
+const OBSERVATION_MS = PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1.owner.observationMs;
+const CLI_PATH = fileURLToPath(new URL("./cpmm-active-window.ts", import.meta.url));
+const BACKEND_DIR = path.resolve(path.dirname(CLI_PATH), "..", "..");
+
+const flush = async (rounds = 8) => {
+  for (let i = 0; i < rounds; i++) await new Promise((r) => setImmediate(r));
+};
+const TMP = mkdtempSync(path.join(tmpdir(), "cpmm-active-window-cli-test-"));
+afterAll(() => {
+  rmSync(TMP, { recursive: true, force: true });
+});
+let dirCounter = 0;
+const freshRoot = () => {
+  const d = path.join(TMP, `root-${++dirCounter}`);
+  mkdirSync(d);
+  return d;
+};
+
+type Cb = (err?: unknown) => void;
+class FakeClient implements CpmmWsClientLike {
+  public readonly listeners = new Map<string, ((...a: unknown[]) => void)[]>();
+  #rs = 0;
+  #binaryType = "nodebuffer";
+  constructor(
+    public readonly address: string,
+    public readonly options: CpmmWsClientOptions,
+  ) {}
+  get readyState(): number {
+    return this.#rs;
+  }
+  get binaryType(): string {
+    return this.#binaryType;
+  }
+  set binaryType(v: string) {
+    this.#binaryType = v;
+  }
+  on(event: CpmmWsClientEvent, listener: (...a: unknown[]) => void): this {
+    const ls = this.listeners.get(event) ?? [];
+    ls.push(listener);
+    this.listeners.set(event, ls);
+    return this;
+  }
+  emit(event: string, ...args: unknown[]): void {
+    const ls = this.listeners.get(event) ?? [];
+    if (event === "error" && ls.length === 0) throw args[0];
+    for (const l of [...ls]) l(...args);
+  }
+  send(_data: string, cb: Cb): void {
+    queueMicrotask(() => cb());
+  }
+  ping(data: Uint8Array, _mask: boolean, cb: Cb): void {
+    queueMicrotask(() => cb());
+    const echo = Buffer.from(data);
+    queueMicrotask(() => this.emit("pong", echo));
+  }
+  pong(_data: Uint8Array, _mask: boolean, cb: Cb): void {
+    queueMicrotask(() => cb());
+  }
+  close(): void {
+    this.#rs = 3;
+    this.emit("close", 1000, Buffer.from("bye"));
+  }
+  terminate(): void {
+    this.#rs = 2;
+  }
+  open(): void {
+    this.#rs = 1;
+    this.emit("open");
+  }
+  message(data: unknown): void {
+    this.emit("message", data, false);
+  }
+  drop(): void {
+    this.#rs = 3;
+    this.emit("close", 1006, Buffer.from(""));
+  }
+}
+
+const u64 = (v: bigint) => {
+  const b = Buffer.alloc(8);
+  b.writeBigUInt64LE(v);
+  return b;
+};
+const key = (n: number) => {
+  const b = new Uint8Array(32);
+  b[0] = 0xa0;
+  b[1] = n;
+  b[31] = 7;
+  return new PublicKey(b).toBase58();
+};
+const signatureOf = (n: number) => {
+  const b = new Uint8Array(64);
+  b[0] = 0x5a;
+  b[1] = n;
+  b[63] = 3;
+  return encodeBase58(b);
+};
+const PAYER = key(1);
+const USER_WSOL = key(4);
+const USER_TOKEN = key(5);
+const AMM_CONFIG = key(6);
+const OBSERVATION = key(7);
+const CANDIDATE = "4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi";
+const ACCOUNT_SLOT = 300_000_000;
+const vault = (mint: string, raw: bigint) =>
+  createAuthoritativeCpmmSplVaultBuffer({
+    mintBase58: mint,
+    ownerBase58: RAYDIUM_CPMM_AUTHORITY,
+    rawAmount: raw,
+    state: 1,
+  });
+const ACCOUNTS = [
+  {
+    address: FIXTURE_CPMM_POOL_ADDRESS,
+    owner: RAYDIUM_CPMM_PROGRAM_ID,
+    data: createAuthoritativeRaydiumCpmmBuffer({
+      authBump: CANONICAL_CPMM_AUTH_BUMP,
+      token0MintBase58: CANDIDATE,
+      token1MintBase58: WSOL_MINT,
+      mint0Decimals: 6,
+      mint1Decimals: 9,
+      status: 0,
+      creatorFeeOn: 0,
+      enableCreatorFee: false,
+    }),
+  },
+  {
+    address: FIXTURE_CPMM_TOKEN_0_VAULT,
+    owner: SPL_TOKEN_PROGRAM_ID,
+    data: vault(CANDIDATE, 10_000_000_000n),
+  },
+  {
+    address: FIXTURE_CPMM_TOKEN_1_VAULT,
+    owner: SPL_TOKEN_PROGRAM_ID,
+    data: vault(WSOL_MINT, 50_000_000_000n),
+  },
+];
+const TARGET = { poolAddress: FIXTURE_CPMM_POOL_ADDRESS, candidateMint: CANDIDATE };
+const POOL = (() => {
+  const raw = (i: number) => ({
+    address: ACCOUNTS[i]!.address,
+    data: ACCOUNTS[i]!.data,
+    ownerProgramId: ACCOUNTS[i]!.owner,
+    slot: ACCOUNT_SLOT,
+  });
+  const r = adaptRaydiumCpmmPoolState({
+    target: TARGET,
+    poolAccount: raw(0),
+    vault0Account: raw(1),
+    vault1Account: raw(2),
+  });
+  if (!r.ok) throw new Error(`fixture refused: ${r.refusalCode}`);
+  return r;
+})();
+
+interface Ix {
+  program: string;
+  accounts: string[];
+  data: Uint8Array;
+  children?: Ix[];
+  logData?: string[];
+}
+function swapBuy(inAmount = 1_000_000_000n, outAmount = 2_500_000n): Ix {
+  const event = Buffer.concat([
+    Buffer.from(CPMM_SWAP_EVENT_DISCRIMINATOR),
+    Buffer.from(new PublicKey(POOL.poolAddress).toBytes()),
+    u64(123n),
+    u64(456n),
+    u64(inAmount),
+    u64(outAmount),
+    u64(0n),
+    u64(0n),
+    Buffer.from([1]),
+    Buffer.from(new PublicKey(WSOL_MINT).toBytes()),
+    Buffer.from(new PublicKey(POOL.candidateMint).toBytes()),
+    u64(7n),
+    u64(0n),
+    Buffer.from([0]),
+  ]);
+  const tc = (amount: bigint, decimals: number) =>
+    Buffer.concat([Buffer.from([12]), u64(amount), Buffer.from([decimals])]);
+  return {
+    program: RAYDIUM_CPMM_PROGRAM_ID,
+    accounts: [
+      PAYER,
+      RAYDIUM_CPMM_AUTHORITY,
+      AMM_CONFIG,
+      POOL.poolAddress,
+      USER_WSOL,
+      USER_TOKEN,
+      POOL.quoteVaultAddress,
+      POOL.baseVaultAddress,
+      SPL_TOKEN_PROGRAM_ID,
+      SPL_TOKEN_PROGRAM_ID,
+      WSOL_MINT,
+      POOL.candidateMint,
+      OBSERVATION,
+    ],
+    data: Buffer.concat([
+      Buffer.from(CPMM_SWAP_BASE_INPUT_DISCRIMINATOR),
+      u64(inAmount),
+      u64(outAmount - 1n),
+    ]),
+    logData: [event.toString("base64")],
+    children: [
+      {
+        program: SPL_TOKEN_PROGRAM_ID,
+        accounts: [USER_WSOL, WSOL_MINT, POOL.quoteVaultAddress, PAYER],
+        data: tc(inAmount, 9),
+      },
+      {
+        program: SPL_TOKEN_PROGRAM_ID,
+        accounts: [POOL.baseVaultAddress, POOL.candidateMint, USER_TOKEN, RAYDIUM_CPMM_AUTHORITY],
+        data: tc(outAmount, POOL.baseDecimals),
+      },
+    ],
+  };
+}
+function txResult(sig: string, slot: number, blockTime: number): unknown {
+  const top = [swapBuy()];
+  const keys: string[] = [PAYER];
+  const add = (k: string) => {
+    if (!keys.includes(k)) keys.push(k);
+  };
+  const collect = (ix: Ix) => {
+    add(ix.program);
+    ix.accounts.forEach(add);
+    ix.children?.forEach(collect);
+  };
+  top.forEach(collect);
+  const compile = (ix: Ix, stackHeight: number | null) => ({
+    programIdIndex: keys.indexOf(ix.program),
+    accounts: ix.accounts.map((a) => keys.indexOf(a)),
+    data: encodeBase58(ix.data),
+    stackHeight,
+  });
+  const logs: string[] = [];
+  const log = (ix: Ix, depth: number) => {
+    logs.push(`Program ${ix.program} invoke [${depth}]`);
+    for (const d of ix.logData ?? []) logs.push(`Program data: ${d}`);
+    for (const c of ix.children ?? []) log(c, depth + 1);
+    logs.push(`Program ${ix.program} consumed 1000 of 200000 compute units`);
+    logs.push(`Program ${ix.program} success`);
+  };
+  top.forEach((t) => log(t, 1));
+  return {
+    slot,
+    blockTime,
+    version: 1,
+    transaction: {
+      signatures: [sig],
+      message: {
+        header: {
+          numRequiredSignatures: 1,
+          numReadonlySignedAccounts: 0,
+          numReadonlyUnsignedAccounts: 0,
+        },
+        accountKeys: keys,
+        recentBlockhash: key(99),
+        instructions: top.map((t) => compile(t, null)),
+        transactionConfig: {
+          priorityFee: 5_000,
+          computeUnitLimit: 200_000,
+          loadedAccountsDataSizeLimit: null,
+          heapSize: null,
+        },
+      },
+    },
+    meta: {
+      err: null,
+      fee: 5000,
+      innerInstructions: top
+        .map((t, index) => ({
+          index,
+          instructions: (t.children ?? []).map((c) => compile(c, 2)),
+        }))
+        .filter((g) => g.instructions.length > 0),
+      loadedAddresses: { writable: [], readonly: [] },
+      logMessages: logs,
+    },
+  };
+}
+const enc = (v: unknown) => Buffer.from(JSON.stringify(v));
+const ackFrame = () => enc({ jsonrpc: "2.0", id: SUB_REQ, result: SUB });
+const unsubAck = () => enc({ jsonrpc: "2.0", id: UNSUB_REQ, result: true });
+const notif = (sig: string, slot: number) =>
+  enc({
+    jsonrpc: "2.0",
+    method: "logsNotification",
+    params: {
+      subscription: SUB,
+      result: {
+        context: { slot },
+        value: { signature: sig, err: null, logs: ["Program log: swap"] },
+      },
+    },
+  });
+interface RpcRequest {
+  readonly id: number;
+  readonly method: string;
+  readonly params: unknown[];
+}
+function accountsResponse(req: RpcRequest): Response {
+  const keys = req.params[0] as string[];
+  return Response.json({
+    jsonrpc: "2.0",
+    id: req.id,
+    result: {
+      context: { slot: ACCOUNT_SLOT, apiVersion: "2.0.0" },
+      value: keys.map((address) => {
+        const a = ACCOUNTS.find((entry) => entry.address === address)!;
+        return {
+          data: [a.data.toString("base64"), "base64"],
+          owner: a.owner,
+          lamports: 1,
+          executable: false,
+          rentEpoch: 0,
+          space: a.data.length,
+        };
+      }),
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Synthetic dependencies and the virtual-clock driver
+// ---------------------------------------------------------------------------------------------
+
+const T0 = 1_794_829_400_000;
+const SLOT = 312_000_000;
+const S_C = SLOT + 100;
+const STEP = 250;
+const E_REL = 65_000;
+const A: SyntheticHistoryRecord = {
+  signature: syntheticSignature(77),
+  slot: SLOT - 50,
+  blockTime: Math.floor(T0 / 1000) - 10,
+};
+const OLDER: SyntheticHistoryRecord = {
+  signature: syntheticSignature(78),
+  slot: SLOT - 80,
+  blockTime: Math.floor(T0 / 1000) - 40,
+};
+
+class FakeSignals {
+  public readonly listeners = new Map<string, Set<() => void>>();
+  constructor(private readonly fail: { install?: string; remove?: string } = {}) {}
+  on(event: string, listener: () => void): unknown {
+    const set = this.listeners.get(event) ?? new Set();
+    set.add(listener);
+    this.listeners.set(event, set);
+    if (event === this.fail.install) throw new Error(`install ${SECRET}`);
+    return this;
+  }
+  removeListener(event: string, listener: () => void): unknown {
+    if (event === this.fail.remove) throw new Error(`remove ${SECRET}`);
+    this.listeners.get(event)?.delete(listener);
+    return this;
+  }
+  emit(event: string): void {
+    for (const l of [...(this.listeners.get(event) ?? [])]) l();
+  }
+  count(): number {
+    return [...this.listeners.values()].reduce((n, s) => n + s.size, 0);
+  }
+}
+
+interface Arrival {
+  n: number;
+  at: number;
+  late?: boolean;
+}
+interface Scenario {
+  arrivals?: Arrival[];
+  bootstrapPage?: SyntheticHistoryRecord[];
+  /** The enumeration page lacks the bootstrap anchor (ANCHOR_NOT_FOUND). */
+  noAnchor?: boolean;
+  events?: { at: number; fn: (h: Harness) => void }[];
+  signals?: FakeSignals;
+  root?: string;
+  runId?: string;
+}
+type Harness = ReturnType<typeof harness>;
+function harness(s: Scenario) {
+  const state = { now: T0 };
+  let nextTimer = 0;
+  const queue = new Map<number, { at: number; fn: () => void }>();
+  const calls: (RpcRequest & { at: number })[] = [];
+  const instances: FakeClient[] = [];
+  const lines: string[] = [];
+  const used = { loadEnvironment: 0, fetch: 0, ws: 0 };
+  const h = {
+    state,
+    calls,
+    instances,
+    lines,
+    used,
+    root: s.root ?? freshRoot(),
+    signals: s.signals ?? new FakeSignals(),
+    clientAt: null as number | null,
+    ackAt: null as number | null,
+    cutoff: null as number | null,
+    get client(): FakeClient {
+      return instances[0]!;
+    },
+    /** Virtual timers still queued (the driver waits in real time while there are none). */
+    pendingTimers: () => queue.size,
+    timers: undefined as unknown as PaperRequestSessionTimers,
+    to: async (_t: number) => {
+      void _t;
+    },
+  };
+  h.timers = {
+    setTimeout: (fn, ms) => {
+      const id = ++nextTimer;
+      queue.set(id, { at: state.now + Math.max(0, ms), fn });
+      return id;
+    },
+    clearTimeout: (handle) => {
+      queue.delete(handle as number);
+    },
+  };
+  h.to = async (t: number) => {
+    for (;;) {
+      await flush();
+      let best: [number, { at: number; fn: () => void }] | null = null;
+      for (const entry of queue) {
+        if (entry[1].at <= t && (!best || entry[1].at < best[1].at)) best = entry;
+      }
+      if (!best) break;
+      queue.delete(best[0]);
+      if (best[1].at > state.now) state.now = best[1].at;
+      best[1].fn();
+    }
+    if (t > state.now) state.now = t;
+    await flush();
+  };
+  const arrivals = s.arrivals ?? [];
+  const slotOf = (a: Arrival) => (a.late ? S_C + 50 + a.n : SLOT + a.n);
+  const btOf = (a: Arrival) => Math.floor((h.ackAt! + a.at) / 1000) - 1;
+  const bySig = new Map(arrivals.map((a) => [signatureOf(a.n), a]));
+  const fetchFn = (async (_url: unknown, init?: RequestInit) => {
+    used.fetch++;
+    const req = JSON.parse(String(init?.body)) as RpcRequest;
+    calls.push({ ...req, at: state.now });
+    const reply = (text: string) => new Response(text, { status: 200 });
+    if (req.method === "getMultipleAccounts") return accountsResponse(req);
+    if (req.method === "getSignaturesForAddress") {
+      const config = req.params[1] as Record<string, unknown>;
+      if (!("minContextSlot" in config))
+        return reply(pageResponse(req.id, s.bootstrapPage ?? [A, OLDER]));
+      if (s.noAnchor === true) return reply(pageResponse(req.id, [OLDER]));
+      const page = [
+        ...arrivals
+          .filter((a) => !a.late && btOf(a) <= h.cutoff!)
+          .map((a) => ({ signature: signatureOf(a.n), slot: slotOf(a), blockTime: btOf(a) })),
+        A,
+        OLDER,
+      ].sort((x, y) => y.slot - x.slot);
+      return reply(pageResponse(req.id, page));
+    }
+    if (req.method === "getSlot") return reply(scalarResponse(req.id, S_C));
+    if (req.method === "getBlockTime") {
+      h.cutoff = Math.floor(state.now / 1000) - 2;
+      return reply(scalarResponse(req.id, h.cutoff));
+    }
+    if (req.method === "getTransaction") {
+      const sig = req.params[0] as string;
+      const a = bySig.get(sig)!;
+      return reply(
+        JSON.stringify({ jsonrpc: "2.0", id: req.id, result: txResult(sig, slotOf(a), btOf(a)) }),
+      );
+    }
+    throw new Error("UNSCRIPTED_REQUEST");
+  }) as unknown as typeof fetch;
+  const ctor = class extends FakeClient {
+    constructor(address: string, options: CpmmWsClientOptions) {
+      super(address, options);
+      instances.push(this);
+      h.clientAt = state.now;
+    }
+  } as unknown as CpmmWsClientConstructor;
+  const deps = (over: Partial<CpmmActiveWindowCliDeps> = {}): CpmmActiveWindowCliDeps => ({
+    env: ENV,
+    loadEnvironment: () => {
+      used.loadEnvironment++;
+    },
+    fetchFn,
+    loadWebSocketConstructor: async () => {
+      used.ws++;
+      return ctor;
+    },
+    clock: () => state.now,
+    timers: h.timers,
+    signals: h.signals,
+    projectRoot: h.root,
+    log: (line) => {
+      lines.push(line);
+      allLines.push(line);
+    },
+    ...over,
+  });
+  return Object.assign(h, { deps, arrivals, slotOf });
+}
+
+/** Drives the client side and the clock until `pending` settles. */
+async function drive<T>(h: Harness, s: Scenario, pending: Promise<T>): Promise<T> {
+  let settled = false;
+  void pending.then(
+    () => (settled = true),
+    () => (settled = true),
+  );
+  type Ev = { at: number; fn: () => void };
+  let timeline: Ev[] | null = null;
+  let t = h.state.now;
+  let idle = 0;
+  while (!settled && t < T0 + 2_000_000) {
+    // Before the composition schedules anything (lazy imports take real time), wait in real time
+    // instead of advancing the virtual clock past every deadline.
+    if (h.pendingTimers() === 0 && h.instances.length === 0 && idle < 2_000) {
+      idle++;
+      await new Promise((r) => setTimeout(r, 5));
+      continue;
+    }
+    t += STEP;
+    await h.to(t);
+    if (h.instances.length > 0 && timeline === null) {
+      const c = h.client;
+      c.open();
+      await h.to(h.state.now + STEP);
+      c.message(ackFrame());
+      h.ackAt = h.state.now;
+      await flush();
+      timeline = h.arrivals.map((a) => ({
+        at: h.ackAt! + a.at,
+        fn: () => c.message(notif(signatureOf(a.n), h.slotOf(a))),
+      }));
+      for (const e of s.events ?? []) timeline.push({ at: h.ackAt + e.at, fn: () => e.fn(h) });
+      timeline.push({ at: h.clientAt! + OBSERVATION_MS, fn: () => c.message(unsubAck()) });
+      timeline.sort((x, y) => x.at - y.at);
+      t = h.state.now;
+    }
+    while (timeline !== null && timeline.length > 0 && timeline[0]!.at <= h.state.now) {
+      timeline.shift()!.fn();
+      await flush();
+    }
+  }
+  return pending;
+}
+
+const allLines: string[] = [];
+const ARGS = (runId = "aw-1") => [
+  "--pool",
+  TARGET.poolAddress,
+  "--mint",
+  TARGET.candidateMint,
+  "--run-id",
+  runId,
+];
+async function live(s: Scenario = {}, over: Partial<CpmmActiveWindowCliDeps> = {}) {
+  const h = harness(s);
+  const r = await drive(h, s, runCpmmActiveWindowCli([...ARGS(s.runId), "--live"], h.deps(over)));
+  return { h, r };
+}
+const ACTIVE: Scenario = {
+  arrivals: [
+    { n: 1, at: 30_000 },
+    { n: 2, at: E_REL + 25_000, late: true },
+  ],
+};
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Doc = Record<string, any>;
+const reportOf = (r: CpmmActiveWindowCliResult) => r.report as Doc;
+/** The verify arguments for a live run's sealed bundles, relative to its project root. */
+const verifyArgs = (h: Harness, r: CpmmActiveWindowCliResult) => {
+  const args = ["--verify", `data/research/cpmm-active-window-results/aw-1`];
+  for (const s of reportOf(r).sources as Doc[]) {
+    if (s.status === "PRESENT") args.push(`--${String(s.role).toLowerCase()}-dir`, s.relativeDir);
+  }
+  void h;
+  return args;
+};
+/** Verify-mode dependencies that fail loudly if anything but the configuration is touched. */
+const verifyDeps = (h: Harness, over: Partial<CpmmActiveWindowCliDeps> = {}) => {
+  const lines: string[] = [];
+  const used = { loadEnvironment: 0, fetch: 0, ws: 0 };
+  const deps: CpmmActiveWindowCliDeps = {
+    env: ENV,
+    loadEnvironment: () => {
+      used.loadEnvironment++;
+    },
+    fetchFn: (() => {
+      used.fetch++;
+      throw new Error("fetch touched");
+    }) as unknown as typeof fetch,
+    loadWebSocketConstructor: () => {
+      used.ws++;
+      throw new Error("ws touched");
+    },
+    signals: new FakeSignals({ install: "SIGINT" }),
+    projectRoot: h.root,
+    log: (line) => {
+      lines.push(line);
+      allLines.push(line);
+    },
+    ...over,
+  };
+  return { deps, lines, used };
+};
+const sha = (b: string) => createHash("sha256").update(b).digest("hex");
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+describe("Step 7 CPMM active-window composition CLI (CL01–CL18)", () => {
+  let active: { h: Harness; r: CpmmActiveWindowCliResult };
+  beforeAll(async () => {
+    active = await live(ACTIVE);
+  });
+
+  it("CL01: help and dry run load and write nothing, and print the plan with budget, overhead and shutdown kept apart", async () => {
+    const h = harness({});
+    const throwing: CpmmActiveWindowCliDeps = {
+      loadEnvironment: () => {
+        throw new Error("configuration touched");
+      },
+      fetchFn: (() => {
+        throw new Error("fetch touched");
+      }) as unknown as typeof fetch,
+      loadWebSocketConstructor: () => {
+        throw new Error("ws touched");
+      },
+      signals: new FakeSignals({ install: "SIGINT" }),
+      projectRoot: h.root,
+      log: (l) => h.lines.push(l),
+    };
+    const help = await runCpmmActiveWindowCli(["--help"], throwing);
+    expect(help.exitCode).toBe(X.OK);
+    expect(h.lines[0]).toBe(CPMM_ACTIVE_WINDOW_CLI_USAGE);
+    const dry1 = await runCpmmActiveWindowCli(ARGS(), throwing);
+    const dry2 = await runCpmmActiveWindowCli(ARGS(), throwing);
+    expect(dry1.exitCode).toBe(X.OK);
+    expect(dry1.planDigestSha256).toBe(dry2.planDigestSha256);
+    const planLine = h.lines
+      .filter((l) => l.startsWith('{"kind":"CPMM_ACTIVE_WINDOW_CLI_PLAN"'))
+      .at(-1)!;
+    expect(sha(planLine)).toBe(dry1.planDigestSha256);
+    const plan = JSON.parse(planLine) as Doc;
+    expect(plan.mode).toBe("DRY_RUN");
+    expect(plan.profile.label).toBe("PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1");
+    expect(plan.profile.limits).toEqual(
+      JSON.parse(JSON.stringify(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1)),
+    );
+    expect(plan.outputs).toEqual({
+      acquisition: "data/research/cpmm-acquisitions/aw-1",
+      bootstrap: "data/research/cpmm-history/aw-1-bootstrap",
+      enumeration: "data/research/cpmm-history/aw-1-enumeration",
+      observation: "data/research/cpmm-observations/aw-1",
+      result: "data/research/cpmm-active-window-results/aw-1",
+      existingOutput: "REFUSED",
+    });
+    expect(plan.sessionBudget.lifetimeMs).toBe(365_000);
+    expect(plan.sessionBudget.lifetimeComposition.marginMs).toBe(5_000);
+    expect(plan.sessionBudget.attempts).toMatchObject({
+      ceiling: 30,
+      acquisition: 2,
+      bootstrap: 1,
+      enumerationMax: 5,
+      transactionsMax: 22,
+    });
+    expect(plan.localOverhead.hardWallClockBound).toBe(false);
+    expect(plan.shutdownFallback.graceMs).toBe(5_000);
+    expect(Object.keys(plan)).toEqual(
+      expect.arrayContaining(["sessionBudget", "localOverhead", "shutdownFallback"]),
+    );
+    expect(plan.eligibility).toEqual({
+      basis: "VERIFIED_AFTER_CAPTURE_AS_OF_D",
+      answerAtDecisionTime: "NOT_AVAILABLE",
+      exitCode: "NEVER_ENCODES_ELIGIBILITY",
+    });
+    for (const v of Object.values(plan.flags as Doc)) expect(v).toBe(false);
+    expect(readdirSync(h.root)).toEqual([]);
+    expect(h.lines.join("\n")).not.toMatch(/https:\/\/|wss:\/\//);
+  });
+
+  it("CL02: static: configuration only in the live and credentialed-verify loaders; fetch and ws only in live; no composition logic", () => {
+    const src = readFileSync(CLI_PATH, "utf8");
+    const code = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`])\/\/.*$/gm, "$1");
+    const imports = [...code.matchAll(/from\s+"([^"]+)"/g)].map((m) => m[1]);
+    expect(imports).toEqual([
+      "node:crypto",
+      "node:fs",
+      "node:path",
+      "node:util",
+      "../candidate-scanner/CpmmPoolWebSocketTransport.js",
+      "../candidate-scanner/PaperRequestSession.js",
+      "../paper/CanonicalPaths.js",
+      "./cpmm-history-evidence.js",
+      "./cpmm-pool-observation-evidence.js",
+      "./cpmm-pool-observation-run.js",
+      "./cpmm-pool-observation.js",
+      "./cpmm-active-window-composition.js",
+      "./cpmm-active-window-result-evidence.js",
+    ]);
+    const body = (start: string, end: string) => code.slice(code.indexOf(start), code.indexOf(end));
+    const only = (pattern: RegExp, fnStart: string, fnEnd: string) => {
+      const all = [...code.matchAll(new RegExp(pattern, "g"))].length;
+      const inside = [...body(fnStart, fnEnd).matchAll(new RegExp(pattern, "g"))].length;
+      expect(all, String(pattern)).toBeGreaterThan(0);
+      expect(inside, String(pattern)).toBe(all);
+    };
+    only(
+      /process\.env/,
+      "async function readConfiguration(",
+      "async function loadAnalysisCredential(",
+    );
+    only(
+      /paper-trading-daemon/,
+      "async function loadConfiguredEnvironment(",
+      "async function loadInstalledWebSocket(",
+    );
+    only(
+      /import\("ws"\)/,
+      "async function loadInstalledWebSocket(",
+      "async function readConfiguration(",
+    );
+    only(
+      /resolveSolanaEndpoints/,
+      "async function runLive(",
+      "export async function runCpmmActiveWindowCli(",
+    );
+    only(
+      /globalThis\.fetch/,
+      "async function runLive(",
+      "export async function runCpmmActiveWindowCli(",
+    );
+    only(
+      /runCpmmActiveWindowComposition\(/,
+      "async function runLive(",
+      "export async function runCpmmActiveWindowCli(",
+    );
+    const verify = body("async function runVerify(", "async function runLive(");
+    for (const banned of [
+      /fetch/,
+      /WebSocket/,
+      /resolveSolanaEndpoints/,
+      /runCpmmActiveWindowComposition/,
+      /readFileSync|readdirSync/,
+    ]) {
+      expect(verify, String(banned)).not.toMatch(banned);
+    }
+    for (const banned of [
+      /sealCpmm|evaluateCpmm|loadCpmmWindow|readCpmmObservationTransactionEvents/,
+      /computeCpmmActiveWindowVerification|checkCpmmActiveWindowRoleTable|checkCpmmActiveWindowDocuments/,
+      /readFileSync|readdirSync|writeFileSync|mkdirSync/,
+      /process\.exit\(/,
+      /node:(net|http|https|tls|dns|child_process|os|worker_threads)/,
+      /\brequire\(/,
+      /\bsecrets:\s*\[[^\]]/,
+    ]) {
+      expect(code, String(banned)).not.toMatch(banned);
+    }
+  });
+
+  it("CL03: malformed arguments are refused with fixed text that never echoes a value", async () => {
+    const h = harness({});
+    const deps: CpmmActiveWindowCliDeps = { projectRoot: h.root, log: (l) => h.lines.push(l) };
+    const INVALID = "[CLI_INVALID_ARG] unknown, malformed or positional argument";
+    const cases: [string[], string][] = [
+      [[SECRET], INVALID],
+      [[`--${SECRET}`], INVALID],
+      [["--profile", "extended", ...ARGS()], INVALID],
+      [["--help", "--live"], "[CLI_INVALID_ARG] --help cannot be combined with other options"],
+      [["--help", "--help"], "[CLI_INVALID_ARG] --help may be given only once"],
+      [
+        [`--pool=${TARGET.poolAddress}`, "--mint", CANDIDATE, "--run-id", "r"],
+        "[CLI_INVALID_ARG] use '--flag value', not '--flag=value'",
+      ],
+      [
+        ["--verify", "x", "--live"],
+        "[CLI_INVALID_ARG] --verify cannot be combined with --live, --pool, --mint or --run-id",
+      ],
+      [
+        ["--analysis-credentials"],
+        "[CLI_INVALID_ARG] source directories and --analysis-credentials need --verify <result-dir>",
+      ],
+      [
+        ["--acquisition-dir", "a"],
+        "[CLI_INVALID_ARG] source directories and --analysis-credentials need --verify <result-dir>",
+      ],
+      [
+        ["--pool", SECRET, "--mint", CANDIDATE, "--run-id", "r"],
+        "[CLI_INVALID_ARG] --pool must be a base58 account address",
+      ],
+      [
+        ["--pool", CANDIDATE, "--mint", CANDIDATE, "--run-id", "r"],
+        "[CLI_INVALID_ARG] --pool and --mint must differ",
+      ],
+      [
+        [...ARGS("x".repeat(53))],
+        "[CLI_INVALID_ARG] --run-id must be letters, digits, '_' or '-' (up to 52, not starting with '_' or '-')",
+      ],
+      [["--verify", ""], "[CLI_INVALID_ARG] --verify needs a value"],
+    ];
+    for (const [args, message] of cases) {
+      const err = await runCpmmActiveWindowCli(args, deps).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(printableCpmmActiveWindowError(err), args.join(" ")).toBe(message);
+      expect(String(printableCpmmActiveWindowError(err))).not.toContain(SECRET);
+    }
+    expect(h.lines).toEqual([]);
+  });
+
+  it("CL04: an existing output is refused before configuration, in the dry run and live", async () => {
+    const h = harness({});
+    mkdirSync(path.join(h.root, "data", "research", "cpmm-history", "aw-1-enumeration"), {
+      recursive: true,
+    });
+    for (const extra of [[], ["--live"]]) {
+      const err = await runCpmmActiveWindowCli([...ARGS(), ...extra], h.deps()).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(printableCpmmActiveWindowError(err)).toBe(
+        "[OUTPUT_EXISTS] enumeration data/research/cpmm-history/aw-1-enumeration already exists; refusing to overwrite",
+      );
+    }
+    expect(h.used).toEqual({ loadEnvironment: 0, fetch: 0, ws: 0 });
+  });
+
+  it("CL05: verify of a valid eligible result: exit 0, verifier fields only, sections and the decision-time line", async () => {
+    const { h, r } = active;
+    expect(r.exitCode).toBe(X.OK);
+    const v = verifyDeps(h);
+    const out = await runCpmmActiveWindowCli(
+      [...verifyArgs(h, r), "--analysis-credentials"],
+      v.deps,
+    );
+    expect(out.exitCode).toBe(X.OK);
+    const rep = reportOf(out);
+    expect(rep.verifier).toMatchObject({
+      status: "VERIFIED",
+      codes: [],
+      outcome: "DECIDED_PAPER_FLOW_ELIGIBLE",
+    });
+    expect(rep.runtime).toEqual({
+      runtimeLifecycle: "NOT_EXPOSED_BY_VERIFIER",
+      roleAbsenceReasons: "NOT_EXPOSED_BY_VERIFIER",
+      runExecutionStatus: "NOT_EXPOSED_BY_VERIFIER",
+    });
+    expect(rep.verifiedAfterCapture.counts).toEqual({
+      buys: 1,
+      sells: 0,
+      flowRatio: 1,
+      unit: "SWAP_EVENTS",
+    });
+    expect(rep.verifiedAfterCapture.paperFlowEligibleAsOfDecision).toBe(true);
+    expect(rep.answerAtDecisionTime).toBe("NOT_AVAILABLE");
+    expect(v.lines).toContain(`[VERIFY] ${CPMM_ACTIVE_WINDOW_DECISION_TIME_LINE}`);
+    expect(v.used).toEqual({ loadEnvironment: 1, fetch: 0, ws: 0 });
+  });
+
+  it("CL06/CL14: a policy-refused result exits 0 like an eligible one; the report, not the code, tells them apart", async () => {
+    const quiet = await live({ runId: "aw-1" });
+    expect(quiet.r.exitCode).toBe(X.OK);
+    const qr = reportOf(quiet.r);
+    expect(qr.outcome).toBe("DECIDED_REFUSED");
+    expect(qr.verifiedAfterCapture.paperOnlyFlowEligible).toBe(false);
+    expect(qr.verifiedAfterCapture.counts).toBeNull();
+    expect(qr.verifiedAfterCapture.refusals).toContain("QUIET_WINDOW_POLICY_PENDING");
+    expect(reportOf(active.r).verifiedAfterCapture.paperOnlyFlowEligible).toBe(true);
+    const v = verifyDeps(quiet.h);
+    const out = await runCpmmActiveWindowCli(
+      [...verifyArgs(quiet.h, quiet.r), "--analysis-credentials"],
+      v.deps,
+    );
+    expect(out.exitCode).toBe(X.OK);
+    expect(reportOf(out).verifiedAfterCapture.counts).toBeNull();
+    expect(reportOf(out).verifiedAfterCapture.refusals).toContain("QUIET_WINDOW_POLICY_PENDING");
+  });
+
+  it("CL07/CL10: a pre-decision outcome exits 3 live and in verify; a seal failure exits 5", async () => {
+    const partial = await live({ bootstrapPage: [] });
+    expect(reportOf(partial.r).outcome).toBe("BOOTSTRAP_NOT_ANCHORED");
+    expect(partial.r.exitCode).toBe(X.PARTIAL_OR_RUN_FAILED);
+    const v = verifyDeps(partial.h);
+    const out = await runCpmmActiveWindowCli(
+      [...verifyArgs(partial.h, partial.r), "--analysis-credentials"],
+      v.deps,
+    );
+    expect(reportOf(out).verifier).toMatchObject({
+      status: "VERIFIED",
+      outcome: "BOOTSTRAP_NOT_ANCHORED",
+    });
+    expect(out.exitCode).toBe(X.PARTIAL_OR_RUN_FAILED);
+    // A pre-decision outcome whose run itself succeeded still exits 3.
+    const unusable = await live({ arrivals: [{ n: 1, at: 30_000 }], noAnchor: true });
+    expect(reportOf(unusable.r).outcome).toBe("ENUMERATION_NOT_USABLE");
+    expect(reportOf(unusable.r).runtime.run.status).toBe("SUCCEEDED");
+    expect(unusable.r.exitCode).toBe(X.PARTIAL_OR_RUN_FAILED);
+    // A regular file where the history root should be: the history seals fail, nothing else.
+    const root = freshRoot();
+    mkdirSync(path.join(root, "data", "research"), { recursive: true });
+    writeFileSync(path.join(root, "data", "research", "cpmm-history"), "not a directory");
+    const sealFailed = await live({ ...ACTIVE, root });
+    expect(reportOf(sealFailed.r).outcome).toBe("EVIDENCE_NOT_SEALED");
+    expect(sealFailed.r.exitCode).toBe(X.SEAL_FAILED);
+  });
+
+  it("CL08: default verify loads nothing and is limited (2); missing or swapped sources are visible without credentials (4)", async () => {
+    const { h, r } = active;
+    const v = verifyDeps(h);
+    const args = verifyArgs(h, r);
+    const limited = await runCpmmActiveWindowCli(args, v.deps);
+    expect(limited.exitCode).toBe(X.EVIDENCE_LIMITED);
+    expect(reportOf(limited).verifier.codes).toEqual(["ANALYSIS_CREDENTIALS_NOT_SUPPLIED"]);
+    expect(reportOf(limited).verifiedAfterCapture).toBe("NOT_AVAILABLE");
+    const missing = args.map((a) =>
+      a.startsWith("data/research/cpmm-acquisitions/") ? "data/research/no-such" : a,
+    );
+    const m = await runCpmmActiveWindowCli(missing, v.deps);
+    expect(m.exitCode).toBe(X.EVIDENCE_NOT_VERIFIED);
+    expect(reportOf(m).verifier.codes).toContain("SOURCE_MISSING:ACQUISITION");
+    const without = args.filter(
+      (a, i) => !(a === "--bootstrap-dir" || args[i - 1] === "--bootstrap-dir"),
+    );
+    const w = await runCpmmActiveWindowCli(without, v.deps);
+    expect(w.exitCode).toBe(X.EVIDENCE_NOT_VERIFIED);
+    expect(reportOf(w).verifier.codes).toContain("SOURCE_MISSING:BOOTSTRAP");
+    expect(v.used).toEqual({ loadEnvironment: 0, fetch: 0, ws: 0 });
+  });
+
+  it("CL09: tampered result bundles exit 4 with the verifier's codes", async () => {
+    const { h, r } = active;
+    const dir = path.join(h.root, "data", "research", "cpmm-active-window-results", "aw-1");
+    const copy = `${dir}-tampered`;
+    cpSync(dir, copy, { recursive: true });
+    const m = JSON.parse(
+      readFileSync(path.join(copy, CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest), "utf8"),
+    ) as Doc;
+    m.counts = { buys: 999, sells: 888, flowRatio: 123, unit: "SWAP_EVENTS" };
+    writeFileSync(
+      path.join(copy, CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest),
+      `${JSON.stringify(m, null, 2)}\n`,
+    );
+    const args = verifyArgs(h, r);
+    args[1] = path.relative(h.root, copy);
+    const v = verifyDeps(h);
+    const out = await runCpmmActiveWindowCli([...args, "--analysis-credentials"], v.deps);
+    expect(out.exitCode).toBe(X.EVIDENCE_NOT_VERIFIED);
+    expect(reportOf(out).verifier.codes).toContain("CLAIM_MISMATCH:COUNTS");
+    expect(reportOf(out).verifiedAfterCapture.counts).toBeNull();
+    rmSync(copy, { recursive: true, force: true });
+  });
+
+  it("CL10/CL15: live: eligible 0; a socket failure after D is an operational failure (3) beside the clean policy refusal (0)", async () => {
+    expect(active.r.exitCode).toBe(X.OK);
+    expect(reportOf(active.r).runtime.run.status).toBe("SUCCEEDED");
+    const dropped = await live({
+      arrivals: [{ n: 1, at: 30_000 }],
+      events: [{ at: E_REL + 20_000, fn: (x) => x.client.drop() }],
+    });
+    const rep = reportOf(dropped.r);
+    expect(rep.runtime.decisionCaptured).toBe(true);
+    expect(rep.outcome).toBe("DECIDED_REFUSED");
+    expect(rep.verifiedAfterCapture.refusals).toContain("RUN_NOT_SUCCEEDED");
+    expect(rep.runtime.run.status).toBe("FAILED");
+    expect(rep.resultBundle.verification).toBe("VERIFIED");
+    expect(dropped.r.exitCode).toBe(X.PARTIAL_OR_RUN_FAILED);
+    expect(rep.runtime.attemptsByPurpose).toBe("NOT_EXPOSED_BY_COMPOSITION_RESULT");
+  });
+
+  it("CL11: cancellation before and after D exits 6; listeners are removed; a removal failure replaces only 0 or 2", async () => {
+    const before = new FakeSignals();
+    const b = await live({
+      ...ACTIVE,
+      signals: before,
+      events: [{ at: 40_000, fn: () => before.emit("SIGINT") }],
+    });
+    expect(reportOf(b.r).outcome).toBe("CANCELLED_BEFORE_DECISION");
+    expect(b.r.exitCode).toBe(X.CANCELLED);
+    expect(before.count()).toBe(0);
+    const after = new FakeSignals();
+    const a = await live({
+      ...ACTIVE,
+      signals: after,
+      events: [{ at: E_REL + 15_000, fn: () => after.emit("SIGTERM") }],
+    });
+    expect(reportOf(a.r).runtime.decisionCaptured).toBe(true);
+    expect(a.r.exitCode).toBe(X.CANCELLED);
+    expect(a.h.lines).toContain(
+      "[LIVE] SIGTERM received: cancelling; the composition still seals what it has",
+    );
+    // A removal failure turns a clean 0 into 7, and leaves an operational failure's 3 in place.
+    const failing = new FakeSignals({ remove: "SIGTERM" });
+    const clean = await live({ ...ACTIVE, signals: failing });
+    expect(clean.r.exitCode).toBe(X.CLEANUP_FAILED);
+    expect(reportOf(clean.r).entryPoint.signalCleanupFailures).toEqual([
+      "SIGNAL_REMOVE_FAILED:SIGTERM",
+    ]);
+    const failing2 = new FakeSignals({ remove: "SIGINT" });
+    const failed = await live({
+      arrivals: [{ n: 1, at: 30_000 }],
+      signals: failing2,
+      events: [{ at: E_REL + 20_000, fn: (x) => x.client.drop() }],
+    });
+    expect(failed.r.exitCode).toBe(X.PARTIAL_OR_RUN_FAILED);
+    expect(reportOf(failed.r).entryPoint.signalCleanupFailures).toEqual([
+      "SIGNAL_REMOVE_FAILED:SIGINT",
+    ]);
+    expect(failed.h.lines).toContain(
+      "[LIVE] Entry-point cleanup failures: SIGNAL_REMOVE_FAILED:SIGINT",
+    );
+    for (const [code, expected] of [
+      [0, 7],
+      [2, 7],
+      [3, 3],
+      [4, 4],
+      [5, 5],
+      [6, 6],
+    ] as const) {
+      expect(cpmmActiveWindowCliExitCode(code, ["SIGNAL_REMOVE_FAILED:SIGINT"])).toBe(expected);
+      expect(cpmmActiveWindowCliExitCode(code, [])).toBe(code);
+    }
+    // A failed install refuses before the composition and still removes what attached.
+    const install = new FakeSignals({ install: "SIGTERM" });
+    const h = harness({ signals: install });
+    const err = await runCpmmActiveWindowCli([...ARGS(), "--live"], h.deps()).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(printableCpmmActiveWindowError(err)).toBe(
+      CPMM_OBSERVATION_DEPENDENCY_ERRORS.signalInstall,
+    );
+    expect(install.count()).toBe(0);
+    expect(h.used.fetch).toBe(0);
+    expect(readdirSync(h.root)).toEqual([]);
+  });
+
+  it("CL12: component versions name a source and a commit; the observation CLI's constants are unchanged", () => {
+    for (const [versions, sources] of [
+      [CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_VERSIONS, CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_SOURCES],
+      [
+        CPMM_ACTIVE_WINDOW_COMPOSITION_COMPONENT_VERSIONS,
+        CPMM_ACTIVE_WINDOW_COMPOSITION_COMPONENT_SOURCES,
+      ],
+    ] as const) {
+      expect(Object.keys(sources).sort()).toEqual(Object.keys(versions).sort());
+      for (const v of Object.values(versions)) expect(v).toMatch(/^[0-9a-f]{7,40}$/);
+      for (const p of Object.values(sources)) {
+        expect(existsSync(path.join(BACKEND_DIR, "..", ...p.split("/"))), p).toBe(true);
+      }
+    }
+    expect(Object.keys(CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_VERSIONS)).toEqual([
+      "historyCollector",
+      "requestSession",
+      "acquisitionEvidence",
+      "sanitizer",
+      "historyEvidence",
+    ]);
+    expect(CPMM_OBSERVATION_COMPONENT_VERSIONS).toEqual({
+      owner: "446eec4",
+      wrapper: "87b50b3",
+      collector: "dfeee4c",
+      ledger: "dfeee4c",
+      adapter: "0d3e6de",
+      decoder: "0d3e6de",
+      session: "bebe191",
+      recorder: "5de691f",
+      sanitizer: "573738f",
+    });
+    expect(CPMM_OBSERVATION_PROFILE_LIMITS.owner.observationMs).toBe(60_000);
+    expect(CPMM_EXTENDED_OBSERVATION_PROFILE_LIMITS.session.lifetimeMs).toBe(350_000);
+  });
+
+  it("CL16: credentialed verify reads only SOLANA_RPC_URL, never fetch or ws, and refuses an unusable URL with fixed text", async () => {
+    const { h, r } = active;
+    const only = verifyDeps(h, { env: { SOLANA_RPC_URL: RPC_URL } });
+    const out = await runCpmmActiveWindowCli(
+      [...verifyArgs(h, r), "--analysis-credentials"],
+      only.deps,
+    );
+    expect(out.exitCode).toBe(X.OK);
+    expect(only.used).toEqual({ loadEnvironment: 1, fetch: 0, ws: 0 });
+    for (const [env, message] of [
+      [{}, CPMM_ACTIVE_WINDOW_ANALYSIS_ERRORS.missing],
+      [
+        { SOLANA_RPC_URL: `http://${HOST}/?k=${SECRET}` },
+        CPMM_ACTIVE_WINDOW_ANALYSIS_ERRORS.invalid,
+      ],
+      [{ SOLANA_RPC_URL: `${RPC_URL}#${SECRET}` }, CPMM_ACTIVE_WINDOW_ANALYSIS_ERRORS.invalid],
+      [{ SOLANA_RPC_URL: "not a url" }, CPMM_ACTIVE_WINDOW_ANALYSIS_ERRORS.invalid],
+    ] as const) {
+      const v = verifyDeps(h, { env });
+      const err = await runCpmmActiveWindowCli(
+        [...verifyArgs(h, r), "--analysis-credentials"],
+        v.deps,
+      ).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(printableCpmmActiveWindowError(err)).toBe(message);
+      expect(v.used.fetch + v.used.ws).toBe(0);
+      expect(v.lines).toEqual([]);
+    }
+  });
+
+  it("CL17: dependency failures and unexpected errors print only fixed text", async () => {
+    const h = harness({});
+    const configuration = await runCpmmActiveWindowCli(
+      [...ARGS(), "--live"],
+      h.deps({
+        loadEnvironment: () => {
+          throw new Error(`loader failed ${SECRET}`);
+        },
+      }),
+    ).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(printableCpmmActiveWindowError(configuration)).toBe(
+      CPMM_OBSERVATION_DEPENDENCY_ERRORS.configurationLoad,
+    );
+    const ws = await runCpmmActiveWindowCli(
+      [...ARGS(), "--live"],
+      h.deps({
+        loadWebSocketConstructor: () => Promise.reject(new Error(`ws ${SECRET}`)),
+      }),
+    ).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(printableCpmmActiveWindowError(ws)).toBe(
+      CPMM_OBSERVATION_DEPENDENCY_ERRORS.webSocketClientLoad,
+    );
+    const derived = await runCpmmActiveWindowCli(
+      [...ARGS(), "--live"],
+      h.deps({ env: { SOLANA_RPC_URL: RPC_URL } }),
+    ).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(printableCpmmActiveWindowError(derived)).toMatch(/^\[(MISSING|INVALID)_CONFIGURATION\]/);
+    expect(printableCpmmActiveWindowError(new Error(`[CLI_INVALID_ARG] ${SECRET}`))).toBe(
+      "[UNEXPECTED_ERROR]",
+    );
+    expect(printableCpmmActiveWindowError({ message: SECRET })).toBe("[UNEXPECTED_ERROR]");
+    expect(h.used.fetch).toBe(0);
+    expect(readdirSync(h.root)).toEqual([]);
+  });
+
+  it("CL13: no credential, URL or host appears in any line, report or written file", () => {
+    const text = allLines.join("\n");
+    expect(allLines.length).toBeGreaterThan(50);
+    for (const banned of [SECRET, HOST, "https://", "wss://"])
+      expect(text.includes(banned), banned).toBe(false);
+    const scan = (dir: string): void => {
+      for (const name of readdirSync(dir)) {
+        const p = path.join(dir, name);
+        if (statSync(p).isDirectory()) scan(p);
+        else expect(readFileSync(p, "utf8").includes(SECRET), p).toBe(false);
+      }
+    };
+    scan(TMP);
+  });
+
+  it("CL18: the actual entry point: help exits 0, a bad argument exits 1 with fixed text, a dry run writes nothing", async () => {
+    const tsxCli = path.join(BACKEND_DIR, "node_modules", "tsx", "dist", "cli.mjs");
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(([k]) => !/SOLANA|KEY|SECRET|TOKEN|URL/i.test(k)),
+    );
+    const run = (args: string[]) =>
+      new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+        const child = spawn(process.execPath, [tsxCli, CLI_PATH, ...args], {
+          cwd: BACKEND_DIR,
+          env,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d: Buffer) => (stdout += d.toString("utf8")));
+        child.stderr.on("data", (d: Buffer) => (stderr += d.toString("utf8")));
+        child.on("close", (code) => resolve({ code, stdout, stderr }));
+      });
+    const [help, bad] = await Promise.all([run(["--help"]), run(["--pool", SECRET, "--bogus"])]);
+    expect(help.code).toBe(X.OK);
+    expect(help.stdout.startsWith(CPMM_ACTIVE_WINDOW_CLI_USAGE)).toBe(true);
+    expect(help.stderr).toBe("");
+    expect(bad.code).toBe(X.INVALID);
+    expect(bad.stdout).toBe("");
+    expect(bad.stderr.trim()).toBe(
+      "[CPMM_ACTIVE_WINDOW_ERROR] [CLI_INVALID_ARG] unknown, malformed or positional argument",
+    );
+    expect(bad.stderr).not.toContain(SECRET);
+  }, 45_000);
+});

@@ -1,6 +1,6 @@
 # CPMM Active-Window Composition CLI: Step 7 Contract
 
-**Status**: Draft for independent review, documentation only, on `codex/step7-composition-cli-contract`. Nothing here is implemented. It authorizes no live run, operator command, operator packet or credential load, and adds no command to the runbook. Every qualification, admission and completeness flag stays literal `false`.
+**Status**: Revision 1 with the review's decisions on `2e1cfe0` (§8), implemented offline for independent review on `codex/step7-composition-cli-contract` (§9). It is committed locally only, not pushed or merged. It authorizes no live run, operator command, operator packet or credential load, and adds no live command to the runbook. Every qualification, admission and completeness flag stays literal `false`.
 
 It builds on the offline composition accepted through `56120d3451716d968c38299a9bd5516e0f91ebbd` ([composition contract](cpmm-active-window-composition-step7-contract.md)). That acceptance is offline only.
 
@@ -14,29 +14,17 @@ It builds on the offline composition accepted through `56120d3451716d968c38299a9
 - map their frozen results to report lines and an exit code;
 - settle the process.
 
-**No duplicated logic.** The CLI never:
+**No duplicated logic.** The CLI never acquires, observes, enumerates, decides, seals, verifies, evaluates or computes an outcome itself.
 
-- acquires, observes, enumerates or decides;
-- seals or verifies anything itself;
-- evaluates reconciliation or the flow policy;
-- computes an outcome.
+**Reused unchanged**:
 
-**What it reuses, unchanged**:
+- from the composition: `runCpmmActiveWindowComposition`, `verifyCpmmActiveWindowResult`, `checkCpmmActiveWindowProfile`, `PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1` and its label, `CPMM_ACTIVE_WINDOW_CONSTANTS`, `CPMM_RUN_COMPOSITION_LIMITS` and the output root segments;
+- from the observation CLI: `isSolanaAddress`, `settleCpmmObservationProcess` (with `CPMM_OBSERVATION_SHUTDOWN_GRACE_MS`), `isCpmmObservationMainModule`, `CPMM_OBSERVATION_COMPONENT_VERSIONS`, `CPMM_OBSERVATION_RUN_CONSTANTS`, `CPMM_OBSERVATION_SIGNALS`, the `CpmmObservationSignalSource` type, `CPMM_OBSERVATION_CONFIG_ERRORS` and `CPMM_OBSERVATION_DEPENDENCY_ERRORS`;
+- from the configuration: the existing `loadDaemonEnvironment` and `resolveSolanaEndpoints`, both loaded lazily.
 
-| Need                    | Reused from                                                                                                                                                                                                                                                                        |
-| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Live composition (§3.3) | `runCpmmActiveWindowComposition`                                                                                                                                                                                                                                                   |
-| Verification            | `verifyCpmmActiveWindowResult`                                                                                                                                                                                                                                                     |
-| Profile check           | `checkCpmmActiveWindowProfile`                                                                                                                                                                                                                                                     |
-| Profile and constants   | `PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1`, `CPMM_ACTIVE_WINDOW_CONSTANTS`, `CPMM_RUN_COMPOSITION_LIMITS`                                                                                                                                                                     |
-| Output roots            | The existing root-segment constants                                                                                                                                                                                                                                                |
-| Observation CLI exports | `isSolanaAddress`, `settleCpmmObservationProcess`, `isCpmmObservationMainModule`, `printableError`, `CPMM_OBSERVATION_COMPONENT_VERSIONS`, `CPMM_OBSERVATION_RUN_CONSTANTS`, `CPMM_OBSERVATION_SIGNALS`, `CPMM_OBSERVATION_CONFIG_ERRORS` and `CPMM_OBSERVATION_DEPENDENCY_ERRORS` |
+**Correction**: the observation CLI's `printableError` trusts only refusals created inside that module, through a private set. The new CLI therefore keeps its own small fixed-text refusal set with the same rule: only its own refusals are printed as text, and any other error prints `[UNEXPECTED_ERROR]`.
 
-**What stays unchanged**:
-
-- `cpmm-pool-observation.ts` and its tests;
-- its short and extended profiles;
-- every accepted module.
+**Unchanged**: `cpmm-pool-observation.ts`, its tests, its profiles and every accepted module, including the manifest schemas (K4).
 
 **Not in scope**:
 
@@ -48,200 +36,244 @@ It builds on the offline composition accepted through `56120d3451716d968c38299a9
 
 Run from the repository root through `node backend/node_modules/tsx/dist/cli.mjs backend/src/scripts/cpmm-active-window.ts`.
 
-| Mode                   | Arguments                                                                                                                                                                                                                                            | Loads                                                                                                                                       | Writes                                                                                 |
-| ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| **Help**               | `--help`, alone                                                                                                                                                                                                                                      | Nothing                                                                                                                                     | Nothing. Prints the usage and the plan with placeholders.                              |
-| **Dry run** (default)  | `--pool <address> --mint <address> --run-id <id>`                                                                                                                                                                                                    | Nothing: no configuration, credential, `fetch` or `ws` client                                                                               | Nothing. Checks the five outputs are absent, then prints the plan and its digest (§4). |
-| **Live** (decision K1) | The dry-run arguments plus `--live`                                                                                                                                                                                                                  | Configuration, only after every argument and output check passes, through the existing `loadDaemonEnvironment` and `resolveSolanaEndpoints` | The five bundles, through the accepted composition only                                |
-| **Verify**             | `--verify <result-dir>`, plus exactly one directory flag for each role the result's table marks `PRESENT` (`--acquisition-dir`, `--bootstrap-dir`, `--enumeration-dir`, `--observation-dir`), plus optionally `--analysis-credentials` (decision K2) | Nothing by default. With `--analysis-credentials`, the RPC endpoint configuration only. No request either way.                              | Nothing                                                                                |
+| Mode                          | Arguments                                                                                                                   | Configuration                                                                | `fetch` / `ws`             | Writes                                |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- | -------------------------- | ------------------------------------- |
+| **Help**                      | `--help`, alone                                                                                                             | None                                                                         | None                       | Never                                 |
+| **Dry run** (default)         | `--pool <address> --mint <address> --run-id <id>`                                                                           | None                                                                         | None                       | Never                                 |
+| **Live** (K1)                 | The dry-run arguments plus `--live`                                                                                         | Loaded lazily, after every argument and output check                         | Loaded after configuration | Only through the accepted composition |
+| **Verify**                    | `--verify <result-dir>`, plus `--acquisition-dir`, `--bootstrap-dir`, `--enumeration-dir` and `--observation-dir` as needed | None by default                                                              | **Never**                  | Never                                 |
+| **Verify, credentialed** (K2) | Verify plus `--analysis-credentials`                                                                                        | Loaded lazily: `SOLANA_RPC_URL` only, which must be https without a fragment | **Never**                  | Never                                 |
 
 **Argument rules**, the observation CLI's own:
 
-- Unknown, repeated, positional or empty arguments are refused with fixed text that never echoes an argument (`[CLI_INVALID_ARG]`, exit 1).
+- Unknown, repeated, positional or empty values, and `--flag=value` forms, are refused with fixed text that never echoes an argument (`[CLI_INVALID_ARG]`, exit 1).
 - Modes cannot be combined.
 - `--pool` and `--mint` must be canonical base58 for 32 bytes, and must differ.
-- `--run-id` must match `^[A-Za-z0-9][A-Za-z0-9_-]{0,51}$`. That is the composition's limit, so `<runId>-enumeration` stays a valid history bundle ID.
-- There is **no `--profile` flag**. The only profile is the proposed composition profile, and `--profile` is refused.
-- An existing output directory is refused (`[OUTPUT_EXISTS:<ROLE>]`, exit 1) before any configuration is loaded, in the dry run too.
+- `--run-id` must match `^[A-Za-z0-9][A-Za-z0-9_-]{0,51}$` (the composition's limit).
+- There is no `--profile` flag; it is refused as unknown.
+- **In the dry run and live**, an existing output is refused with `[OUTPUT_EXISTS] <role>` (exit 1), before any configuration is loaded.
+- **In verify**, the directory flags are resolved against the repository root, never searched for, and passed straight to the verifier. A directory for an absent role, or a missing directory for a present one, is reported by the verifier (`SOURCE_ROLE_UNEXPECTED`, `SOURCE_MISSING`), never decided by the CLI.
 
-**The verify mode's directory flags** must be absolute or relative to the repository root.
+**"Nothing written" is promised only where it is guaranteed** (refinement 4):
 
-- They are resolved, never searched for.
-- One supplied for an absent role is passed through, so the verifier reports `SOURCE_ROLE_UNEXPECTED`; the CLI does not decide that itself.
-- One missing for a present role is likewise left to the verifier, which reports `SOURCE_MISSING`.
+- Help, dry run and both verify modes never call a writer.
+- In live mode, a refusal before the composition call writes nothing.
+- After the composition is called, anything written is the accepted composition's own sealed evidence, which is never overwritten. An unexpected error at that point may leave such bundles behind.
 
-## 3. Behaviour per mode
+## 3. Behaviour and reports per mode
+
+Reports contain **only what accepted public APIs return** (refinement 1). The CLI never rereads raw bundle files, never infers a missing observation, and never widens an accepted API. A field an API does not expose is printed with the fixed value `NOT_EXPOSED_BY_<API>`.
 
 ### 3.1 Help and dry run
 
-These modes construct no session, transport or client, and never read the environment or a credential file. A static test refuses `process.env`, `fetch(`, `ws` and configuration imports outside the live path's lazy loader (CL02).
+These modes construct no session, transport or client, read no environment and install no listener. They print fixed status lines, the plan (§4) and its digest.
 
-### 3.2 Verify
+### 3.2 Verify (default and credentialed)
 
-The CLI calls `verifyCpmmActiveWindowResult(resultDir, { sources, analysisSecrets? })` once and reports what it returns. Without `--analysis-credentials`, `analysisSecrets` is omitted. The accepted verifier then still checks existence, digests, integrity, dependencies, linkage, the role table and the claims, and limits only the transaction analysis (§7.6 of the composition contract).
+The CLI makes exactly one call: `verifyCpmmActiveWindowResult(resultDir, { sources, analysisSecrets? })`.
 
-**Evidence classes**, each printed with the verifier's fixed codes:
+- **Default verify** omits `analysisSecrets`. The accepted verifier still checks existence, digests, integrity, dependencies, linkage, the role table and the claims, and limits only the transaction analysis.
+- **Credentialed verify** passes `analysisSecrets: [SOLANA_RPC_URL]`. That is the same rule the live run uses: the run core's analysis secrets are the RPC URL plus any further secrets, and the CLI passes none.
+- **Neither mode** loads `fetch` or `ws`, or makes a request.
 
-| Class                 | Verifier result                                                                                                                                                                        | Printed                                                                                           | Exit |
-| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- | ---- |
-| Valid, decided        | `VERIFIED`; outcome `DECIDED_PAPER_FLOW_ELIGIBLE` or `DECIDED_REFUSED`                                                                                                                 | The outcome and the verified-after-capture section (§5)                                           | 0    |
-| Valid, refused        | `VERIFIED`; outcome `DECIDED_REFUSED`                                                                                                                                                  | Every refusal code                                                                                | 0    |
-| Partial (no decision) | `VERIFIED`; one of the six pre-decision outcomes                                                                                                                                       | The role table with absence reasons, and the recorded-only failures                               | 3    |
-| Analysis-limited      | `ANALYSIS_UNAVAILABLE`                                                                                                                                                                 | "transaction analysis not reproduced: no analysis credentials supplied"; no eligibility or counts | 2    |
-| Invalid               | `INTEGRITY_FAILED`, `SOURCE_FAILED`, `DECISION_STATE_INCONSISTENT`, `CLAIMS_INCONSISTENT` or `RECOMPUTATION_MISMATCH`; or a `VERIFIED` bundle whose outcome is `EVIDENCE_NOT_VERIFIED` | The status and codes; no eligibility or counts                                                    | 4    |
-| Not sealed            | A `VERIFIED` bundle whose outcome is `EVIDENCE_NOT_SEALED`                                                                                                                             | The role marked `SEAL_FAILED`                                                                     | 5    |
+**The verify report** carries the verifier's `status`, `codes`, `manifestSha256` and `outcome`. When `recomputed` is not null, it also carries:
 
-### 3.3 Live (if K1 is accepted)
+- `decisionTimeMs`, `notEvaluated` and the role classifications (`integrity`, `replay`, `recorded`);
+- the links, the refusals and the decision-state check status;
+- `paperFlowEligibleAsOfDecision`;
+- counts, only when the status is `VERIFIED` and the outcome is `DECIDED_PAPER_FLOW_ELIGIBLE`.
+
+When `recomputed` is null, those fields are `NOT_AVAILABLE`. Three fields are always fixed, because the verifier does not expose them: `runtimeLifecycle`, `roleAbsenceReasons` and `runExecutionStatus`, each `NOT_EXPOSED_BY_VERIFIER`.
+
+**Verify exit codes describe the evidence only**, never this process's own run:
+
+| Verifier result                                                                                                                                                                 | Exit |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- |
+| A status other than `VERIFIED` and `ANALYSIS_UNAVAILABLE` (`INTEGRITY_FAILED`, `SOURCE_FAILED`, `DECISION_STATE_INCONSISTENT`, `CLAIMS_INCONSISTENT`, `RECOMPUTATION_MISMATCH`) | 4    |
+| `VERIFIED` with outcome `EVIDENCE_NOT_SEALED`                                                                                                                                   | 5    |
+| `VERIFIED` with outcome `EVIDENCE_NOT_VERIFIED`                                                                                                                                 | 4    |
+| `ANALYSIS_UNAVAILABLE` (default verify, source checks passed)                                                                                                                   | 2    |
+| `VERIFIED` with a pre-decision outcome, `CANCELLED_BEFORE_DECISION` included (a partial run)                                                                                    | 3    |
+| `VERIFIED` with a decided outcome, eligible or policy-refused                                                                                                                   | 0    |
+
+Verify cannot see whether the sealed run itself failed after D: the run status is in the runtime lifecycle, which the verifier does not expose. It therefore reports `runExecutionStatus: NOT_EXPOSED_BY_VERIFIER`, and its exit code stays about the evidence.
+
+### 3.3 Live (K1, exercised only with synthetic injected dependencies)
 
 **Setup**:
 
 - The CLI builds the same plan as the dry run, and refuses unless `checkCpmmActiveWindowProfile` returns no codes.
-- It loads the configuration lazily: an https RPC URL and an explicit wss stream URL, each without a fragment.
-- It loads the `ws` client lazily.
+- It loads the configuration through the existing loader, then resolves the endpoints: an explicit wss stream URL, an https RPC URL, and no fragment in either. Each refusal is a fixed `CPMM_OBSERVATION_CONFIG_ERRORS` or `CPMM_OBSERVATION_DEPENDENCY_ERRORS` text.
+- It loads the `ws` client.
 
 **The run**: one call to `runCpmmActiveWindowComposition`, with:
 
-- the real `fetch` and clock;
-- `setTimeout` and `clearTimeout`;
-- an `AbortSignal` linked to the signal listeners (§6);
+- `secrets: []`;
+- the injected or real `fetch`, clock and timers;
+- an `AbortSignal` linked to the signal listeners;
 - `historyComponentVersions` (§4);
-- the observation component versions and run constants, unchanged.
+- the observation component versions and run constants.
 
-It then reports the frozen result. `--live` is not operator approval, and the help text says so.
+**The live report** carries only fields of the composition's frozen public result:
 
-**Testing**: the live path is exercised offline only, with injected dependencies, as the accepted observation CLI's is. This contract adds no live command to the runbook.
+- the outcome, first failure and refusals;
+- eligibility, and counts only when eligible;
+- the source table, with its absence reasons;
+- the links;
+- the decision: captured, D, and the snapshot's readiness;
+- the run's status, first failure, clock failure, cleanup failures, session stop reason, HTTP attempts, owner terminal cause and transport factory calls;
+- the verified-after-capture section;
+- the result bundle's seal and its verification status and codes.
+
+The lifecycle details the composition seals but does not return, such as attempts by purpose, the hook end reason and the capture refusal, are printed as `NOT_EXPOSED_BY_COMPOSITION_RESULT`.
+
+**Live exit codes** (K3 and refinement 2), first matching rule:
+
+| Rule                                                                                                                  | Exit   |
+| --------------------------------------------------------------------------------------------------------------------- | ------ |
+| `SETUP_REFUSED`: 6 when a signal was received, otherwise 1                                                            | 1 or 6 |
+| `EVIDENCE_NOT_SEALED`, or the result bundle not sealed                                                                | 5      |
+| `EVIDENCE_NOT_VERIFIED`, or the result bundle's verification not `VERIFIED`                                           | 4      |
+| A signal was received, or the outcome is `CANCELLED_BEFORE_DECISION`                                                  | 6      |
+| A pre-decision outcome (verified partial run)                                                                         | 3      |
+| A decided outcome whose run is not `SUCCEEDED`: an operational failure after D, such as a socket or hook failure (K3) | 3      |
+| A decided outcome, eligible or ordinary policy-refused, with collection succeeded and the evidence verified           | 0      |
 
 ## 4. Plan and digest
 
-The plan is printed in every mode except verify. It is a JSON object with fixed key order:
+The plan is printed in help, the dry run and live, as a JSON object with fixed key order:
 
 - `kind: "CPMM_ACTIVE_WINDOW_CLI_PLAN"`, `version: 1`;
-- `executionContext: "PAPER_RESEARCH_OBSERVATION_ONLY"`;
-- `mode` (`HELP`, `DRY_RUN` or `LIVE`);
-- `liveExecution: "NOT_APPROVED: offline acceptance only; no operator-limit review or approval"`;
-- `liveFlag` (the observation CLI's meaning: not approval);
+- `executionContext: "PAPER_RESEARCH_OBSERVATION_ONLY"`, `mode`;
+- `liveExecution`: "NOT_APPROVED", for offline acceptance only;
+- `liveFlag`: not approval;
 - `profile`:
-  - `label: "PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1"`;
-  - `status: "PROPOSED_NOT_APPROVED_FOR_LIVE_USE"`;
-  - the complete `limits`, `runConstants`, `compositionConstants` and `runCompositionLimits`;
-  - `derivedFrom: "PROPOSED_EXTENDED_OBSERVATION_PROFILE_V1"`, with `changes` (lifetime 350,000 → 365,000 ms; tracked signatures 256 → 22);
-- `target`: pool and mint, or placeholders in help;
-- `runId`;
-- `outputs`: the five project-relative directories (acquisition, bootstrap, enumeration, observation, result) and `existingOutput: "REFUSED"`;
-- `budget`:
-  - the session lifetime;
-  - attempts by use (acquisition 2, bootstrap 1, enumeration at most 5, transactions at most 22, ceiling 30);
-  - `SOLANA_RPC` pacing, 2,500 ms;
-  - one WebSocket connection with one subscription;
-  - no retry, rerun or backfill;
-- `timeline`:
-  - the warm-up (60,000 + 5,000 ms after acknowledgement);
-  - the enumeration bound (30,000 ms);
-  - the freshness ceiling (15,000 ms);
-  - the post-decision margin (10,000 ms);
-  - the hook bounds (15,000 and 5,000 ms);
+  - its `label` and `status` (not approved for live use);
+  - the complete `limits`, the run constants, the composition constants and the hook bounds;
+  - `derivedFrom`, the extended profile, and the two `changes`;
+- `target`, `runId`;
+- `outputs`: the five project-relative directories and `existingOutput: "REFUSED"`;
+- `endpoints`: labels only, never values;
+- `sessionBudget` (refinement 4, inside the never-extended session lifetime):
+  - the lifetime;
+  - the acquisition and bootstrap bounds;
+  - the owner ceiling;
+  - the attempt allocation (2 + 1 + 5 + 22 = 30), the lane and pacing;
+  - one connection, no retry;
+- `timeline`: the warm-up, the enumeration bound, the freshness ceiling, the post-decision margin and the settle bound;
+- `localOverhead` (refinement 4, separate from the session):
+  - the acquisition seal and verification run inside the lifetime;
+  - the history, observation and result seals and every verification run after the session has stopped;
+  - there is no hard wall-clock bound, and the data bounds limit size, not time;
+- `shutdownFallback` (refinement 4, separate again): the 5,000 ms grace once the result is known. It bounds neither sealing nor verification.
 - `componentVersions`:
-  - `observation`: `CPMM_OBSERVATION_COMPONENT_VERSIONS`;
-  - `history`: a new constant, `CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_VERSIONS`, with its source paths. Like the observation CLI's versions, it holds the commit that last changed each file, and a test checks each value against `git log` (CL12).
-  - `composition`: the same commit-of-last-change for `cpmm-pool-observation-run.ts`, the composition, the result evidence, slice 3 and the policy;
-- `eligibility`:
-  - `basis: "VERIFIED_AFTER_CAPTURE_AS_OF_D"`;
-  - `answerAtDecisionTime: "NOT_AVAILABLE"` (§5);
-- `flags`: every qualification and non-certification flag, each `false`.
+  - `observation`;
+  - `history`, from `CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_VERSIONS` with its sources;
+  - `composition`, plan only (K4);
+- `eligibility`: `basis: "VERIFIED_AFTER_CAPTURE_AS_OF_D"` and `answerAtDecisionTime: "NOT_AVAILABLE"`;
+- `flags`: all `false`.
 
-The digest is the SHA-256 of the printed plan JSON, computed as the observation CLI computes its own. The same arguments always give the same digest. The plan holds no credential, URL or environment value: the live configuration is never part of it.
+The digest is the SHA-256 of the printed plan JSON. The plan holds no credential, URL or environment value.
+
+**Component versions**: each value names the commit that last changed its source file when this CLI was implemented (§9 lists them). CI checks out a shallow clone, so the test does not run `git`. It checks that every version has a source, and that every value is a commit id.
 
 ## 5. Decision time versus verification after capture
 
-The CLI must never present eligibility as something known at the decision.
-
-- **Runtime section**, labelled `RUNTIME OBSERVATION`:
-  - whether a decision was captured;
-  - D;
-  - the readiness reason;
-  - the attempts before and after D;
-  - stop reasons, cancellation and hook outcomes.
-
-  It never contains eligibility or counts.
-
-- **Verified section**, labelled `VERIFIED AFTER CAPTURE, AS OF D`:
-  - the outcome;
-  - `paperOnlyFlowEligible`;
-  - counts, only when eligible and `VERIFIED`;
-  - every refusal code.
-
-  It is preceded by the fixed line: `No answer was available at decision time; this was computed after sealing, as of D.`
-
-- **Exit codes never encode eligibility.** An eligible and a refused decided result both exit 0. Eligibility is read from the report, never inferred from success.
-- **The final JSON report line** carries `eligibilityBasis: "VERIFIED_AFTER_CAPTURE"` and `answerAtDecisionTime: "NOT_AVAILABLE"`, and keeps the two sections in separate keys.
+- **Runtime section**, labelled `RUNTIME OBSERVATION`: it holds no eligibility or counts.
+- **Verified section**, labelled `VERIFIED AFTER CAPTURE, AS OF D`. It is preceded by the fixed line `No answer was available at decision time; this was computed after sealing, as of D.`
+- **Exit codes never encode eligibility.** An eligible and an ordinary policy-refused result both exit 0 (K3).
+- **The final JSON line** carries `eligibilityBasis: "VERIFIED_AFTER_CAPTURE"` and `answerAtDecisionTime: "NOT_AVAILABLE"`, with the runtime and verified sections in separate keys.
 
 ## 6. Cancellation, shutdown and exit codes
 
 **Cancellation (live only)**:
 
-- SIGINT and SIGTERM listeners are installed only around the composition call. The first signal prints `[LIVE] <signal> received` once and aborts the composition's signal.
-- The accepted composition then settles within its own bounds and seals and verifies what it has. Before a decision the outcome is `CANCELLED_BEFORE_DECISION`; after one, the decision is refused with `RUN_NOT_SUCCEEDED`.
-- Listener installation failures and removal failures are handled exactly as in the observation CLI (`[SIGNAL_INSTALL_FAILED]` before any run; `SIGNAL_REMOVE_FAILED:<signal>` reported after).
-- Help, dry run and verify install no listeners.
+- SIGINT and SIGTERM listeners exist only around the composition call. The first signal prints `[LIVE] <signal> received` once and aborts the composition's signal.
+- Installation and removal follow the observation CLI. A listener that attached and then threw is still removed. A failed install refuses the run with `[SIGNAL_INSTALL_FAILED]` and names any cleanup failure.
+- Help, the dry run and both verify modes install no listeners.
 
-**Shutdown**: once the result is known, the CLI calls `settleCpmmObservationProcess(exitCode)`. That sets the exit code and lets the process drain; only a process still alive 5,000 ms later is forced to exit, with the same code and the existing fixed notice.
+**Shutdown**: `settleCpmmObservationProcess(exitCode)`.
 
-**Exit codes** (the observation CLI's numbering, with this composition's meanings):
+**Exit codes**:
 
-| Code | Meaning                                                                                                                      |
-| ---- | ---------------------------------------------------------------------------------------------------------------------------- |
-| 0    | Help, dry run, or a decided result (eligible or refused) whose result bundle is `VERIFIED`                                   |
-| 1    | Invalid arguments, configuration or output; `SETUP_REFUSED`; an unexpected error. Nothing is written.                        |
-| 2    | Evidence limited: `ANALYSIS_UNAVAILABLE` (verify without credentials)                                                        |
-| 3    | The run ended without a decision (a pre-decision outcome), with intact, verified evidence                                    |
-| 4    | Evidence not verified (any non-`VERIFIED` status other than limited, or outcome `EVIDENCE_NOT_VERIFIED`)                     |
-| 5    | A bundle could not be sealed (`EVIDENCE_NOT_SEALED` or the result seal failed)                                               |
-| 6    | Cancelled (a signal was received): `CANCELLED_BEFORE_DECISION`, or a decision refused for `RUN_NOT_SUCCEEDED` after a signal |
-| 7    | The result would have exited 0, 2 or 3, but a signal listener could not be removed                                           |
+| Code | Meaning                                                                                                       |
+| ---- | ------------------------------------------------------------------------------------------------------------- |
+| 0    | Help or dry run, or a verified decided result: eligible or ordinary policy-refused, with collection succeeded |
+| 1    | Invalid arguments, configuration or output; `SETUP_REFUSED`; an unexpected error                              |
+| 2    | Evidence limited (default verify)                                                                             |
+| 3    | A verified partial run, or an operational failure with intact evidence, including one after D                 |
+| 4    | Evidence not verified                                                                                         |
+| 5    | A bundle could not be sealed                                                                                  |
+| 6    | Cancelled: this process received a signal                                                                     |
+| 7    | A signal listener could not be removed, when the code would otherwise have been 0 or 2                        |
 
-**Precedence**: 5 > 4 > 6 > 3 > 2 > 0. Code 7 replaces only 0, 2 and 3, and the failure is still reported.
+**Precedence**: 5 > 4 > 6 > 3 > 2 > 0.
 
-**Output safety**: no credential, URL, raw configuration or free exception text is ever printed. Refusals are fixed messages, and errors go through `printableError` and the existing fixed configuration and dependency refusals.
+- A listener-removal failure replaces **only 0 or 2** with 7 (refinement 2). With any other code it is reported alongside the earlier failure, and that code stands.
+- Nothing prints a credential, URL, raw configuration or free exception text.
 
-## 7. Proposed files, pin and tests
+## 7. Files, pin and tests
 
-| Path                                                                           | Change                                                                                                                                                                      |
-| ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `backend/src/scripts/cpmm-active-window.ts`                                    | New thin entry point (§1–§6). Imports only.                                                                                                                                 |
-| `backend/src/scripts/cpmm-active-window.test.ts`                               | New offline tests: injected `fetch`, `ws` constructor, clock, timers, signal source and configuration loader. Composed runs reuse the accepted composition through the CLI. |
-| `backend/src/scripts/paper-pilot-handoff.ts` and `.test.ts`                    | Two exact allowed-addition paths with near-miss refusals, **in a separate commit**. `REVIEWED_RUNNER_COMMIT` and the reviewed blobs are unchanged.                          |
-| `scripts/vitest.cpmm-scripts.config.ts` and `scripts/verify-isolated.test.mjs` | The test added by name                                                                                                                                                      |
-| This contract, the assessment (§8.38.37) and the runbook (§24)                 | Status and record; the runbook documents help, dry run and verify only                                                                                                      |
+| Path                                                                           | Change                                                                                                                                                                   |
+| ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `backend/src/scripts/cpmm-active-window.ts`                                    | The thin entry point                                                                                                                                                     |
+| `backend/src/scripts/cpmm-active-window.test.ts`                               | Offline tests with injected dependencies. Composed live runs use synthetic transports. The harness is ported from the accepted composition test, with a provenance note. |
+| `backend/src/scripts/paper-pilot-handoff.ts` and `.test.ts`                    | Two exact allowed-addition paths with near-miss refusals, **in a separate commit**                                                                                       |
+| `scripts/vitest.cpmm-scripts.config.ts` and `scripts/verify-isolated.test.mjs` | The test added by name                                                                                                                                                   |
+| This contract, assessment §8.38.37 and runbook §24                             | Status and record. The runbook documents help, dry run and verify only.                                                                                                  |
 
-**Tests** (CL01–CL14):
+**Tests**: CL01–CL14 from revision 0, adjusted as below, plus CL15–CL18 for the refinements.
 
-| ID   | Case                                                                                                                                             |
-| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| CL01 | Help and dry run: exact plan, stable digest, five outputs, profile and versions. Nothing loaded, opened or written; no listener installed.       |
-| CL02 | Static: no `process.env`, `fetch(`, `ws`, configuration or composition logic outside the lazy live path; imports limited to the accepted modules |
-| CL03 | Argument refusals, including `--profile`, combined modes and over-long run IDs. Fixed text, never echoed, exit 1.                                |
-| CL04 | Existing outputs refused before configuration, in the dry run and live                                                                           |
-| CL05 | Verify, valid decided eligible (genuine bundle): exit 0, the two sections, the fixed decision-time line                                          |
-| CL06 | Verify, decided refused (quiet window): exit 0, refusals printed, no counts                                                                      |
-| CL07 | Verify, partial (empty bootstrap): exit 3, role table and absence reasons                                                                        |
-| CL08 | Verify without `--analysis-credentials`: exit 2; with a missing or swapped source: exit 4                                                        |
-| CL09 | Verify of tampered bundles (counts, non-certifications, decision-time copy): exit 4 with the verifier's codes                                    |
-| CL10 | Live, offline, with injected dependencies: an eligible run exits 0; a pre-decision outcome exits 3; a seal failure exits 5                       |
-| CL11 | Cancellation before and after D: exit 6, evidence sealed; listeners removed; a removal failure gives exit 7 for 0, 2 or 3 only                   |
-| CL12 | Component versions equal each source file's last-change commit; the observation CLI's constants unchanged                                        |
-| CL13 | No credential, URL or host in any output line, report or written file                                                                            |
-| CL14 | Eligibility never encoded in the exit code: eligible and refused decided runs both exit 0, and the report distinguishes them                     |
+| ID   | Case                                                                                                                                                                                                           |
+| ---- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| CL01 | Help and dry run: exact plan, stable digest, five outputs, session budget, local overhead and shutdown fallback kept apart. Nothing loaded or written; no listener.                                            |
+| CL02 | Static: configuration access only in the live and credentialed-verify loaders; `ws` and `fetch` only in the live path; no composition logic; imports limited to accepted modules.                              |
+| CL03 | Argument refusals, including `--profile`, combined modes, `--flag=value` and over-long run IDs: fixed text, never echoed, exit 1                                                                               |
+| CL04 | Existing outputs refused before configuration, in the dry run and live                                                                                                                                         |
+| CL05 | Verify, valid decided eligible: exit 0; two sections; the fixed decision-time line; only verifier fields; fields it does not expose marked as such                                                             |
+| CL06 | Verify, policy-refused (a genuine quiet window): exit 0; refusals printed; no counts                                                                                                                           |
+| CL07 | Verify, partial (a genuine empty bootstrap): exit 3                                                                                                                                                            |
+| CL08 | Default verify: exit 2 with no configuration loaded. A missing or swapped source: exit 4, with the verifier's codes and still no configuration.                                                                |
+| CL09 | Verify of tampered bundles: exit 4 with the verifier's codes                                                                                                                                                   |
+| CL10 | Live with injected synthetic dependencies: eligible gives 0; a pre-decision outcome gives 3; a seal failure gives 5                                                                                            |
+| CL11 | Cancellation before and after D gives 6. Listeners are removed. A removal failure turns 0 into 7, and leaves 3 at 3 with the failure reported.                                                                 |
+| CL12 | Every history and composition component version has its source and is a commit id. The observation CLI's constants are unchanged.                                                                              |
+| CL13 | No credential, URL or host in any output line, report or written file                                                                                                                                          |
+| CL14 | Eligibility never in the exit code: eligible and policy-refused both 0, distinguished in the report                                                                                                            |
+| CL15 | Post-decision socket failure: decided, refused with `RUN_NOT_SUCCEEDED`, exit 3, set against the clean policy-refusal control (0)                                                                              |
+| CL16 | Credentialed verify: loads only the configuration, reads only `SOLANA_RPC_URL`, never calls `fetch` or the `ws` loader, makes no request; `VERIFIED` gives exit 0. A non-https URL is refused with fixed text. |
+| CL17 | Safe error reporting: a throwing configuration loader, a `ws` loader or an internal dependency prints only fixed text; the entry point's catch prints `[UNEXPECTED_ERROR]` for anything it did not create      |
+| CL18 | The actual entry point: the main-module guard runs nothing on import; `settleCpmmObservationProcess` is the only exit path; there is one `process.exit` (the backstop's, in the reused helper)                 |
 
-## 8. Decisions for review
+## 8. Decisions (review of `2e1cfe0`)
 
-1. **K1 Live mode.**
-   - **Proposed**: include `--live` in the implementation, exercised offline only with injected dependencies. This matches the accepted observation CLI, keeps one entry point, and adds no runbook command and no approval.
-   - **Alternative**: implement help, dry run and verify first, and add `--live` in a later contract.
-2. **K2 Analysis credentials in verify.**
-   - **Proposed**: an explicit `--analysis-credentials` flag. It loads only the RPC endpoint configuration through the reviewed loader, makes no request and prints nothing from it. Without it, analysis-bearing results can never be confirmed as `VERIFIED` (exit 2).
-   - **Alternative**: verify never loads configuration, as the observation CLI's `--verify` does.
-3. **K3 Decided-refused exit code.**
-   - **Proposed**: 0, because a refusal is a valid, verified outcome, not a failure.
-   - **Alternative**: a distinct code for decided-refused, which would make the exit code partly encode eligibility. It is not proposed.
-4. **K4 Composition component versions.**
-   - **Proposed**: record them in the plan only (information). The result manifest keeps the observation and history versions the accepted composition already records.
+1. **K1**: `--live` is included, exercised only with synthetic injected dependencies.
+2. **K2**: an explicit `--analysis-credentials` flag for read-only verification.
+3. **K3**: eligible and ordinary policy-refused results both exit 0 when collection succeeded and the evidence verifies. An operational failure stays nonzero, even after D (exit 3).
+4. **K4**: composition versions are in the plan only. The accepted manifest schemas are unchanged.
+
+## 9. Implementation record
+
+Implemented offline and committed locally for review. It is not pushed or merged. No real configuration or credential was loaded, no provider request was made, no operator packet exists, and nothing ran live.
+
+- **Entry point** (`cpmm-active-window.ts`):
+  - It parses arguments, builds the plan and its digest, and calls `runCpmmActiveWindowComposition` (live) or `verifyCpmmActiveWindowResult` (verify).
+  - It maps their frozen public results to the mode-specific reports and exit codes of §3 and §6, and settles through `settleCpmmObservationProcess`.
+  - Configuration is reached only through `readConfiguration`, which the live path and `--analysis-credentials` call. `ws` is reached only through `loadInstalledWebSocket`, and `fetch` only in the live path.
+  - It has its own fixed-text refusal set, and `printableCpmmActiveWindowError`.
+- **Component versions**: history `historyCollector cfa8683`, `requestSession bebe191`, `acquisitionEvidence e3d875d`, `sanitizer 573738f`, `historyEvidence 8e6d940`. Composition, in the plan only: `runCore 942e610`, `composition 942e610`, `resultEvidence 56120d3`, `reconciliation 1fac369`, `paperFlowPolicy 3570706`. Each is the commit that last changed its source when the CLI was implemented.
+- **Tests** (`cpmm-active-window.test.ts`, 16 tests covering CL01–CL18; several IDs share a test):
+  - Live runs use the accepted composition, with injected synthetic `fetch`, a fake `ws` client, a virtual clock, injected timers, a fake signal source and an injected configuration.
+  - The verify tests run against bundles those live runs sealed.
+  - CL18 spawns the real entry point under `tsx`, with a configuration-free environment and a 45 s per-test timeout, as the accepted observation CLI test does.
+  - The driver waits in real time while no virtual timer is pending, because the live path's lazy imports take real time.
+  - The test is added by name to the guarded selection and the isolated-selection assertion.
+- **Targeted reversions**: 12 reversions of the exit-code mapping, the cleanup rule, the credential gating, the report and the argument and output checks, each counted only when its intended test failed. All 12 were caught by the intended test. One (removing the live pre-decision rule) first survived, because the only pre-decision live case also had a failed run; CL07 gained an anchor-less enumeration whose run succeeded. There were no infrastructure failures, and the source was restored and checked by SHA-256.
+- **Pin**: the two exact allowances and their near-miss refusals are a separate commit.
+
+**Limitations**:
+
+- **Verify cannot see a sealed run's operational failure after D.** That needs the runtime lifecycle, which the verifier does not expose, so it reports `runExecutionStatus: NOT_EXPOSED_BY_VERIFIER` and its exit code stays about the evidence.
+- **Some live lifecycle details are not shown.** Attempts by purpose, the hook end reason and the capture refusal are sealed but not returned by the composition, so the live report marks them `NOT_EXPOSED_BY_COMPOSITION_RESULT`.
+- **The forced-exit notice reuses the observation CLI's text**, because `settleCpmmObservationProcess` is reused unchanged.
+- **Component versions are not checked against `git` in CI**, because CI uses a shallow checkout.
