@@ -362,3 +362,7 @@ The contract for reconciling one CPMM observation window against linked, verifie
 ## 22. Step 7 CPMM Paper-Only Flow Policy Contract (For Review)
 
 The contract for deriving paper-only buy and sell counts from fully reconciled, nonempty CPMM windows is in [`cpmm-paper-flow-policy-step7-contract.md`](cpmm-paper-flow-policy-step7-contract.md) (assessment §8.38.35). Review accepted its direction and decisions, and the isolated, unwired policy is accepted after independent review through `9cd15fd`. Nothing is wired, run or authorized by it, and there is no operator command for it.
+
+## 23. Step 7 CPMM Active-Window Composition Contract (For Review)
+
+The draft contract for composing one bounded, active-only CPMM observation with history, reconciliation and the paper-flow policy is in [`cpmm-active-window-composition-step7-contract.md`](cpmm-active-window-composition-step7-contract.md) (assessment §8.38.36). It is documentation only and pending independent review. Nothing is implemented, wired, run or authorized by it, there is no operator command for it, and neither profile in §4 is changed by it.

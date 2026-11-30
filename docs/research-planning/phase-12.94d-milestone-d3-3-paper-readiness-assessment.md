@@ -12589,3 +12589,14 @@ Implementation notes and limitations are in contract §13. Tests are synthetic a
 - **Counts**: buy and sell counts of corroborated, deduplicated decoded swap events from the sealed, digest-bound transaction evidence, never from ledger ingestion totals, which are consistency checks only. The flow ratio follows the established AMM convention. No thresholds or strategy decisions are defined.
 - **Not yet exposed**: the accepted observation verifier does not expose decoded swap events. The contract proposes one additive read-only helper in that module (decision P1), or a duplicate re-derivation instead.
 - **Markers**: only `paperOnlyFlowEligible`; completeness, session identity and strategy admission stay `false`.
+
+#### 8.38.36 Step 7 CPMM Active-Window Paper-Flow Composition Contract (For Review)
+
+**Status**: **Draft contract for independent review, documentation only.** Nothing is implemented. It authorizes no request, operator command, operator packet, credential load or live run, and every qualification, admission and completeness flag remains `false`. The full contract is in [`cpmm-active-window-composition-step7-contract.md`](cpmm-active-window-composition-step7-contract.md).
+
+- **Goal**: one bounded, active-only CPMM observation composing acquisition, bootstrap, subscription, warm-up, enumeration, a runtime decision, shutdown, sealing and verification on one session, followed by reconciliation and the paper-flow policy as of the decision. There are no simulated entries or orders.
+- **Timing boundary**: the runtime decision `D` is one guarded clock read taken while the epoch is open. It makes no eligibility claim. Eligibility exists only as a fact verified after capture, by the accepted evaluators at exactly `D`. There is no backdating and no relaxed freshness or closed-epoch rule.
+- **Decision state**: a snapshot taken at `D` from existing read-only accessors, with in-process `WeakSet` provenance and post-capture consistency checks against the sealed evidence (session dispatch bracket, ledger frontier, collector epoch, enumeration, and ingestion observed at `D`).
+- **Budget**: one session for all of it (acquisition 2, bootstrap 1, enumeration 5, transactions). Neither existing profile satisfies the joint ceilings, so both are refused unchanged. A separate composition profile is proposed: extended, with a 365,000 ms lifetime and 22 tracked signatures.
+- **Result**: a derived result bundle bound to the four source manifests, with runtime observations and facts verified after capture in separate files, and a read-only verifier.
+- **Open decisions**: K1–K6 (architecture hook, profile, margins, readiness, bootstrap failure, snapshot durability).
