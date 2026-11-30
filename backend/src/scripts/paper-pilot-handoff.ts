@@ -175,6 +175,12 @@ export const ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER = Object.freeze([
   // docs/research-planning/cpmm-paper-flow-policy-step7-contract.md).
   "backend/src/scripts/cpmm-paper-flow-policy.ts",
   "backend/src/scripts/cpmm-paper-flow-policy.test.ts",
+  // The offline CPMM active-window composition, its result evidence and their synthetic tests
+  // (Step 7; docs/research-planning/cpmm-active-window-composition-step7-contract.md).
+  "backend/src/scripts/cpmm-active-window-composition.ts",
+  "backend/src/scripts/cpmm-active-window-composition.test.ts",
+  "backend/src/scripts/cpmm-active-window-result-evidence.ts",
+  "backend/src/scripts/cpmm-active-window-result-evidence.test.ts",
 ]);
 
 export interface ReviewedTreeEntry {

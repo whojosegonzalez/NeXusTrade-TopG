@@ -1245,6 +1245,10 @@ describe("Watched-evidence handoff (offline integration)", () => {
       "backend/src/scripts/cpmm-window-reconciliation.test.ts",
       "backend/src/scripts/cpmm-paper-flow-policy.ts",
       "backend/src/scripts/cpmm-paper-flow-policy.test.ts",
+      "backend/src/scripts/cpmm-active-window-composition.ts",
+      "backend/src/scripts/cpmm-active-window-composition.test.ts",
+      "backend/src/scripts/cpmm-active-window-result-evidence.ts",
+      "backend/src/scripts/cpmm-active-window-result-evidence.test.ts",
     ];
     // The wrapper and its sequence core are pinned (compared with the pinned commit, clean).
     expect(PIN_PATHS).toContain("scripts/paper-pilot-sequence.ps1");
@@ -1397,6 +1401,21 @@ describe("Watched-evidence handoff (offline integration)", () => {
       "backend/src/scripts/cpmm-paper-flow-policy.ts/extra.ts",
       "backend/src/candidate-scanner/cpmm-paper-flow-policy.ts",
       "backend/src/scripts/cpmm-paper-flow-policy",
+      "backend/src/scripts/cpmm-active-window-composition.test-support.ts",
+      "backend/src/scripts/cpmm-active-window-composition-cli.ts",
+      "backend/src/scripts/cpmm-active-window-composition.fixtures.ts",
+      "backend/src/scripts/cpmm-active-window-compositions.ts",
+      "backend/src/scripts/cpmm-active-window-composition.js",
+      "backend/src/scripts/CpmmActiveWindowComposition.ts",
+      "backend/src/scripts/cpmm-active-window-composition.ts/extra.ts",
+      "backend/src/candidate-scanner/cpmm-active-window-composition.ts",
+      "backend/src/scripts/cpmm-active-window-composition",
+      "backend/src/scripts/cpmm-active-window-result-evidence.test-support.ts",
+      "backend/src/scripts/cpmm-active-window-result-evidences.ts",
+      "backend/src/scripts/cpmm-active-window-result-evidence.js",
+      "backend/src/scripts/CpmmActiveWindowResultEvidence.ts",
+      "backend/src/candidate-scanner/cpmm-active-window-result-evidence.ts",
+      "backend/src/scripts/cpmm-active-window-result",
     ]) {
       expect(pinWith(`A\t${extra}`), extra).toEqual([
         `REVIEWED_RUNNER_DEPENDENCY_CHANGED:${extra}`,
