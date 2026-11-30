@@ -76,14 +76,14 @@ The CLI makes exactly one call: `verifyCpmmActiveWindowResult(resultDir, { sourc
 - **Credentialed verify** passes `analysisSecrets: [SOLANA_RPC_URL]`. That is the same rule the live run uses: the run core's analysis secrets are the RPC URL plus any further secrets, and the CLI passes none.
 - **Neither mode** loads `fetch` or `ws`, or makes a request.
 
-**The verify report** carries the verifier's `status`, `codes`, `manifestSha256` and `outcome`. When `recomputed` is not null, it also carries:
+**The verify report** carries the verifier's `status`, `codes`, `manifestSha256` and `outcome` projected through the closed, known outcome vocabulary (`UNKNOWN` for anything outside that vocabulary, never stringifying or retaining untrusted values). When `recomputed` is not null, it also carries:
 
 - `decisionTimeMs`, `notEvaluated` and the role classifications (`integrity`, `replay`, `recorded`);
 - the links, the refusals and the decision-state check status;
-- `paperFlowEligibleAsOfDecision`;
-- counts, only when the status is `VERIFIED` and the outcome is `DECIDED_PAPER_FLOW_ELIGIBLE`.
+- `paperFlowEligibleAsOfDecision`: `true` only when `status === "VERIFIED"` and `outcome === "DECIDED_PAPER_FLOW_ELIGIBLE"` (with `recomputed` eligible), `false` for other verified sealed outcomes, and `NOT_VERIFIED` whenever verification fails or the bundle is `EVIDENCE_NOT_SEALED` / `EVIDENCE_NOT_VERIFIED` / `UNKNOWN` outcome;
+- counts, only when `status === "VERIFIED"` and `outcome === "DECIDED_PAPER_FLOW_ELIGIBLE"` (otherwise `null`).
 
-When `recomputed` is null, those fields are `NOT_AVAILABLE`. Three fields are always fixed, because the verifier does not expose them: `runtimeLifecycle`, `roleAbsenceReasons` and `runExecutionStatus`, each `NOT_EXPOSED_BY_VERIFIER`.
+When `recomputed` is null, those fields are `NOT_AVAILABLE`. Text lines use the same projected outcome (`UNKNOWN`) and gated eligibility (`yes`, `no`, or `NOT_VERIFIED`). Three fields are always fixed, because the verifier does not expose them: `runtimeLifecycle`, `roleAbsenceReasons` and `runExecutionStatus`, each `NOT_EXPOSED_BY_VERIFIER`.
 
 **Verify exit codes describe the evidence only**, never this process's own run:
 
@@ -116,8 +116,8 @@ Verify cannot see whether the sealed run itself failed after D: the run status i
 
 **The live report** carries only fields of the composition's frozen public result:
 
-- the outcome, first failure and refusals;
-- eligibility, and counts only when eligible;
+- the projected outcome (through the closed live outcome vocabulary, `UNKNOWN` otherwise), first failure and refusals;
+- eligibility (`true` / `false` when sealed and verified with an eligible or refused/partial outcome; `NOT_VERIFIED` otherwise), and counts only when eligible and `SUCCEEDED`;
 - the source table, with its absence reasons;
 - the links;
 - the decision: captured, D, and the snapshot's readiness;
@@ -175,7 +175,7 @@ The plan is printed in help, the dry run and live, as a JSON object with fixed k
 
 The digest is the SHA-256 of the printed plan JSON. The plan holds no credential, URL or environment value.
 
-**Component versions**: each value names the commit that last changed its source file when this CLI was implemented (§9 lists them). CI checks out a shallow clone, so the test does not run `git`. It checks that every version has a source, and that every value is a commit id.
+**Component versions**: each value names the commit that last changed its source file when this CLI was implemented (§9 lists them). Because `.github/workflows/isolated-verification.yml` uses `fetch-depth: 0`, CL12 resolves every version through `git` against its source file's last-change commit and verifies every source path exists.
 
 ## 5. Decision time versus verification after capture
 
@@ -224,26 +224,27 @@ The digest is the SHA-256 of the printed plan JSON. The plan holds no credential
 
 **Tests**: CL01–CL14 from revision 0, adjusted as below, plus CL15–CL18 for the refinements.
 
-| ID   | Case                                                                                                                                                                                                           |
-| ---- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| CL01 | Help and dry run: exact plan, stable digest, five outputs, session budget, local overhead and shutdown fallback kept apart. Nothing loaded or written; no listener.                                            |
-| CL02 | Static: configuration access only in the live and credentialed-verify loaders; `ws` and `fetch` only in the live path; no composition logic; imports limited to accepted modules.                              |
-| CL03 | Argument refusals, including `--profile`, combined modes, `--flag=value` and over-long run IDs: fixed text, never echoed, exit 1                                                                               |
-| CL04 | Existing outputs refused before configuration, in the dry run and live                                                                                                                                         |
-| CL05 | Verify, valid decided eligible: exit 0; two sections; the fixed decision-time line; only verifier fields; fields it does not expose marked as such                                                             |
-| CL06 | Verify, policy-refused (a genuine quiet window): exit 0; refusals printed; no counts                                                                                                                           |
-| CL07 | Verify, partial (a genuine empty bootstrap): exit 3                                                                                                                                                            |
-| CL08 | Default verify: exit 2 with no configuration loaded. A missing or swapped source: exit 4, with the verifier's codes and still no configuration.                                                                |
-| CL09 | Verify of tampered bundles: exit 4 with the verifier's codes                                                                                                                                                   |
-| CL10 | Live with injected synthetic dependencies: eligible gives 0; a pre-decision outcome gives 3; a seal failure gives 5                                                                                            |
-| CL11 | Cancellation before and after D gives 6. Listeners are removed. A removal failure turns 0 into 7, and leaves 3 at 3 with the failure reported.                                                                 |
-| CL12 | Every history and composition component version has its source and is a commit id. The observation CLI's constants are unchanged.                                                                              |
-| CL13 | No credential, URL or host in any output line, report or written file                                                                                                                                          |
-| CL14 | Eligibility never in the exit code: eligible and policy-refused both 0, distinguished in the report                                                                                                            |
-| CL15 | Post-decision socket failure: decided, refused with `RUN_NOT_SUCCEEDED`, exit 3, set against the clean policy-refusal control (0)                                                                              |
-| CL16 | Credentialed verify: loads only the configuration, reads only `SOLANA_RPC_URL`, never calls `fetch` or the `ws` loader, makes no request; `VERIFIED` gives exit 0. A non-https URL is refused with fixed text. |
-| CL17 | Safe error reporting: a throwing configuration loader, a `ws` loader or an internal dependency prints only fixed text; the entry point's catch prints `[UNEXPECTED_ERROR]` for anything it did not create      |
-| CL18 | The actual entry point: the main-module guard runs nothing on import; `settleCpmmObservationProcess` is the only exit path; there is one `process.exit` (the backstop's, in the reused helper)                 |
+| ID    | Case                                                                                                                                                                                                                                                                         |
+| ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| CL01  | Help and dry run: exact plan, stable digest, five outputs, session budget, local overhead and shutdown fallback kept apart. Nothing loaded or written; no listener.                                                                                                          |
+| CL02  | Static: configuration access only in the live and credentialed-verify loaders; `ws` and `fetch` only in the live path; no composition logic; imports limited to accepted modules.                                                                                            |
+| CL03  | Argument refusals, including `--profile`, combined modes, `--flag=value` and over-long run IDs: fixed text, never echoed, exit 1                                                                                                                                             |
+| CL04  | Existing outputs refused before configuration, in the dry run and live                                                                                                                                                                                                       |
+| CL05  | Verify, valid decided eligible: exit 0; two sections; the fixed decision-time line; only verifier fields; fields it does not expose marked as such                                                                                                                           |
+| CL06  | Verify, policy-refused (a genuine quiet window): exit 0; refusals printed; no counts                                                                                                                                                                                         |
+| CL07  | Verify, partial (a genuine empty bootstrap): exit 3                                                                                                                                                                                                                          |
+| CL08  | Default verify: exit 2 with no configuration loaded. A missing or swapped source: exit 4, with the verifier's codes and still no configuration.                                                                                                                              |
+| CL09  | Verify of tampered bundles: exit 4 with the verifier's codes; eligibility is `NOT_VERIFIED` (never `yes`/`true`) and counts are `null`                                                                                                                                       |
+| CL09b | Malformed result manifest outcomes (untrusted string URL, object, array, throwing `toString`) project to `UNKNOWN` without echoing or retaining raw values; recomputation mismatches also gate eligibility (`NOT_VERIFIED`); valid-outcome controls keep their known outcome |
+| CL10  | Live with injected synthetic dependencies: eligible gives 0; a pre-decision outcome gives 3; a seal failure gives 5                                                                                                                                                          |
+| CL11  | Cancellation before and after D gives 6. Listeners are removed. A removal failure turns 0 into 7, and leaves 3 at 3 with the failure reported.                                                                                                                               |
+| CL12  | Every history and composition component version exists at its source path and resolves in `git` to its source file's last-change commit. The observation CLI's constants are unchanged.                                                                                      |
+| CL13  | No credential, URL or host in any output line, report or written file                                                                                                                                                                                                        |
+| CL14  | Eligibility never in the exit code: eligible and policy-refused both 0, distinguished in the report                                                                                                                                                                          |
+| CL15  | Post-decision socket failure: decided, refused with `RUN_NOT_SUCCEEDED`, exit 3, set against the clean policy-refusal control (0)                                                                                                                                            |
+| CL16  | Credentialed verify: loads only the configuration, reads only `SOLANA_RPC_URL`, never calls `fetch` or the `ws` loader, makes no request; `VERIFIED` gives exit 0. A non-https URL is refused with fixed text.                                                               |
+| CL17  | Safe error reporting: a throwing configuration loader, a `ws` loader or an internal dependency prints only fixed text; the entry point's catch prints `[UNEXPECTED_ERROR]` for anything it did not create                                                                    |
+| CL18  | The actual entry point: the main-module guard runs nothing on import; `settleCpmmObservationProcess` is the only exit path; there is one `process.exit` (the backstop's, in the reused helper)                                                                               |
 
 ## 8. Decisions (review of `2e1cfe0`)
 
@@ -261,8 +262,8 @@ Implemented offline and committed locally for review. It is not pushed or merged
   - It maps their frozen public results to the mode-specific reports and exit codes of §3 and §6, and settles through `settleCpmmObservationProcess`.
   - Configuration is reached only through `readConfiguration`, which the live path and `--analysis-credentials` call. `ws` is reached only through `loadInstalledWebSocket`, and `fetch` only in the live path.
   - It has its own fixed-text refusal set, and `printableCpmmActiveWindowError`.
-- **Component versions**: history `historyCollector cfa8683`, `requestSession bebe191`, `acquisitionEvidence e3d875d`, `sanitizer 573738f`, `historyEvidence 8e6d940`. Composition, in the plan only: `runCore 942e610`, `composition 942e610`, `resultEvidence 56120d3`, `reconciliation 1fac369`, `paperFlowPolicy 3570706`. Each is the commit that last changed its source when the CLI was implemented.
-- **Tests** (`cpmm-active-window.test.ts`, 16 tests covering CL01–CL18; several IDs share a test):
+- **Component versions**: history `historyCollector cfa8683`, `requestSession bebe191`, `acquisitionEvidence e3d875d`, `sanitizer 573738f`, `historyEvidence 8e6d940`. Composition, in the plan only: `runCore 942e610`, `composition 942e610`, `resultEvidence 56120d3`, `reconciliation 1fac369`, `paperFlowPolicy 3570706`. Each is verified in `git` against the commit that last changed its source (`isolated-verification.yml` uses `fetch-depth: 0`).
+- **Tests** (`cpmm-active-window.test.ts`, 17 tests covering CL01–CL18, including CL09b; several IDs share a test):
   - Live runs use the accepted composition, with injected synthetic `fetch`, a fake `ws` client, a virtual clock, injected timers, a fake signal source and an injected configuration.
   - The verify tests run against bundles those live runs sealed.
   - CL18 spawns the real entry point under `tsx`, with a configuration-free environment and a 45 s per-test timeout, as the accepted observation CLI test does.
@@ -276,4 +277,4 @@ Implemented offline and committed locally for review. It is not pushed or merged
 - **Verify cannot see a sealed run's operational failure after D.** That needs the runtime lifecycle, which the verifier does not expose, so it reports `runExecutionStatus: NOT_EXPOSED_BY_VERIFIER` and its exit code stays about the evidence.
 - **Some live lifecycle details are not shown.** Attempts by purpose, the hook end reason and the capture refusal are sealed but not returned by the composition, so the live report marks them `NOT_EXPOSED_BY_COMPOSITION_RESULT`.
 - **The forced-exit notice reuses the observation CLI's text**, because `settleCpmmObservationProcess` is reused unchanged.
-- **Component versions are not checked against `git` in CI**, because CI uses a shallow checkout.
+- **Review fixes (on `1e73cff2082ba01afeda611a70a0511eebfa4f8d`)**: outcomes in `--verify` and `--live` project strictly through the closed `CpmmActiveWindowOutcome` vocabulary (`UNKNOWN` otherwise, never stringifying or retaining untrusted values); eligibility and counts are gated on overall verification success (`VERIFIED` and sealed/verified non-error outcome), showing `NOT_VERIFIED` (or `NOT_AVAILABLE` when uncomputed) and `counts: null` on invalid or limited evidence; `CL12` verifies all 10 component version commits directly against `git` (matching `isolated-verification.yml`'s `fetch-depth: 0`); and 5/5 targeted reversions of these guards were caught and restored with matching SHA-256.

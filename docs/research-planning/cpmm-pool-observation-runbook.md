@@ -405,4 +405,4 @@ node backend/node_modules/tsx/dist/cli.mjs backend/src/scripts/cpmm-active-windo
 | 6    | Cancelled                                                                       |
 | 7    | A listener could not be removed, otherwise 0 or 2                               |
 
-Eligibility is never encoded in the exit code: read the report's "verified after capture, as of D" section. No answer is available at decision time.
+Eligibility is never encoded in the exit code: read the report's "verified after capture, as of D" section (`NOT_VERIFIED` or `NOT_AVAILABLE` on invalid or limited evidence, never a positive claim; unknown manifest outcomes project to `UNKNOWN`). No answer is available at decision time.

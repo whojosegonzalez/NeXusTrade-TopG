@@ -12608,7 +12608,7 @@ Implementation notes and limitations are in contract §13. Tests are synthetic a
 
 #### 8.38.37 Step 7 CPMM Active-Window Composition CLI Contract (For Review)
 
-**Status**: **Revision 1, with review decisions K1–K4, is implemented offline and committed locally for independent review (not pushed or merged).** The thin entry point `cpmm-active-window.ts` reuses the accepted composition and verifier, with 16 offline tests (CL01–CL18). `--live` is exercised only with synthetic injected dependencies. No live run, operator packet or credential load is authorized. The full contract is in [`cpmm-active-window-cli-step7-contract.md`](cpmm-active-window-cli-step7-contract.md).
+**Status**: **Revision 1, with review decisions K1–K4, is implemented offline and committed locally for independent review (not pushed or merged).** The thin entry point `cpmm-active-window.ts` reuses the accepted composition and verifier, with 17 offline tests (CL01–CL18, including CL09b and CL12's `git` version-history check; outcomes projected through the closed vocabulary to `UNKNOWN`; eligibility/counts gated on `VERIFIED` non-error outcomes, otherwise `NOT_VERIFIED`). `--live` is exercised only with synthetic injected dependencies. No live run, operator packet or credential load is authorized. The full contract is in [`cpmm-active-window-cli-step7-contract.md`](cpmm-active-window-cli-step7-contract.md).
 
 - **Proposal**: a thin entry point, `cpmm-active-window.ts`, that only reuses the accepted composition, verifier and profile check. The observation CLI and its profiles are unchanged.
 - **Modes**:

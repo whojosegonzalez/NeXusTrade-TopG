@@ -417,16 +417,30 @@ const PRE_DECISION: readonly string[] = [
   "CANCELLED_BEFORE_DECISION",
 ];
 const DECIDED: readonly string[] = ["DECIDED_PAPER_FLOW_ELIGIBLE", "DECIDED_REFUSED"];
+const SEALED_OUTCOMES: ReadonlySet<unknown> = new Set([
+  ...PRE_DECISION,
+  ...DECIDED,
+  "EVIDENCE_NOT_SEALED",
+  "EVIDENCE_NOT_VERIFIED",
+]);
+const LIVE_OUTCOMES: ReadonlySet<unknown> = new Set([...SEALED_OUTCOMES, "SETUP_REFUSED"]);
+const UNKNOWN_OUTCOME = "UNKNOWN" as const;
+const NOT_VERIFIED = "NOT_VERIFIED" as const;
+
+function projectOutcome(raw: unknown, allowed: ReadonlySet<unknown>): string {
+  return typeof raw === "string" && allowed.has(raw) ? raw : UNKNOWN_OUTCOME;
+}
 
 /** Verify: about the evidence only, from the verifier's public result. */
 export function cpmmActiveWindowVerifyExitCode(v: CpmmActiveWindowResultVerification): number {
   const X = CPMM_ACTIVE_WINDOW_CLI_EXIT_CODES;
   if (v.status === "ANALYSIS_UNAVAILABLE") return X.EVIDENCE_LIMITED;
   if (v.status !== "VERIFIED") return X.EVIDENCE_NOT_VERIFIED;
-  if (v.outcome === "EVIDENCE_NOT_SEALED") return X.SEAL_FAILED;
-  if (v.outcome === "EVIDENCE_NOT_VERIFIED") return X.EVIDENCE_NOT_VERIFIED;
-  if (DECIDED.includes(v.outcome as string)) return X.OK;
-  if (PRE_DECISION.includes(v.outcome as string)) return X.PARTIAL_OR_RUN_FAILED;
+  const outcome = projectOutcome(v.outcome, SEALED_OUTCOMES);
+  if (outcome === "EVIDENCE_NOT_SEALED") return X.SEAL_FAILED;
+  if (outcome === "EVIDENCE_NOT_VERIFIED") return X.EVIDENCE_NOT_VERIFIED;
+  if (DECIDED.includes(outcome)) return X.OK;
+  if (PRE_DECISION.includes(outcome)) return X.PARTIAL_OR_RUN_FAILED;
   return X.EVIDENCE_NOT_VERIFIED;
 }
 
@@ -436,20 +450,22 @@ export function cpmmActiveWindowLiveExitCode(
   signalReceived: boolean,
 ): number {
   const X = CPMM_ACTIVE_WINDOW_CLI_EXIT_CODES;
-  if (r.outcome === "SETUP_REFUSED") return signalReceived ? X.CANCELLED : X.INVALID;
+  const outcome = projectOutcome(r.outcome, LIVE_OUTCOMES);
+  if (outcome === "SETUP_REFUSED") return signalReceived ? X.CANCELLED : X.INVALID;
   const bundle = r.resultBundle;
-  if (r.outcome === "EVIDENCE_NOT_SEALED" || bundle === null || !bundle.seal.ok) {
+  if (outcome === "EVIDENCE_NOT_SEALED" || bundle === null || !bundle.seal.ok) {
     return X.SEAL_FAILED;
   }
   if (
-    r.outcome === "EVIDENCE_NOT_VERIFIED" ||
+    outcome === "EVIDENCE_NOT_VERIFIED" ||
     bundle.verification === null ||
     bundle.verification.status !== "VERIFIED"
   ) {
     return X.EVIDENCE_NOT_VERIFIED;
   }
-  if (signalReceived || r.outcome === "CANCELLED_BEFORE_DECISION") return X.CANCELLED;
-  if (PRE_DECISION.includes(r.outcome)) return X.PARTIAL_OR_RUN_FAILED;
+  if (signalReceived || outcome === "CANCELLED_BEFORE_DECISION") return X.CANCELLED;
+  if (PRE_DECISION.includes(outcome)) return X.PARTIAL_OR_RUN_FAILED;
+  if (!DECIDED.includes(outcome)) return X.EVIDENCE_NOT_VERIFIED;
   // K3: an operational failure stays nonzero even after D.
   if (r.run === null || r.run.status !== "SUCCEEDED") return X.PARTIAL_OR_RUN_FAILED;
   return X.OK;
@@ -472,7 +488,18 @@ const NOT_AVAILABLE = "NOT_AVAILABLE" as const;
 
 export function cpmmActiveWindowVerifyReport(v: CpmmActiveWindowResultVerification) {
   const s = v.recomputed;
-  const showCounts = v.status === "VERIFIED" && v.outcome === "DECIDED_PAPER_FLOW_ELIGIBLE";
+  const outcome = projectOutcome(v.outcome, SEALED_OUTCOMES);
+  const overallVerified =
+    v.status === "VERIFIED" &&
+    outcome !== UNKNOWN_OUTCOME &&
+    outcome !== "EVIDENCE_NOT_SEALED" &&
+    outcome !== "EVIDENCE_NOT_VERIFIED";
+  const eligible =
+    overallVerified &&
+    outcome === "DECIDED_PAPER_FLOW_ELIGIBLE" &&
+    s !== null &&
+    s.paperFlowEligibleAsOfDecision === true;
+  const displayedEligibility = overallVerified ? eligible : NOT_VERIFIED;
   return {
     kind: "CPMM_ACTIVE_WINDOW_CLI_VERIFY_REPORT",
     version: 1,
@@ -480,7 +507,7 @@ export function cpmmActiveWindowVerifyReport(v: CpmmActiveWindowResultVerificati
       status: v.status,
       codes: [...v.codes],
       manifestSha256: v.manifestSha256,
-      outcome: v.outcome,
+      outcome,
     },
     runtime: {
       runtimeLifecycle: NOT_EXPOSED_BY_VERIFIER,
@@ -502,8 +529,8 @@ export function cpmmActiveWindowVerifyReport(v: CpmmActiveWindowResultVerificati
             linkedHistoryRoles: [...s.linkage.linkedHistoryRoles],
             decisionStateChecks: s.decisionStateChecks?.status ?? NOT_AVAILABLE,
             refusals: [...s.refusals],
-            paperFlowEligibleAsOfDecision: s.paperFlowEligibleAsOfDecision,
-            counts: showCounts ? s.counts : null,
+            paperFlowEligibleAsOfDecision: displayedEligibility,
+            counts: eligible ? s.counts : null,
           },
     eligibilityBasis: "VERIFIED_AFTER_CAPTURE",
     answerAtDecisionTime: "NOT_AVAILABLE",
@@ -519,10 +546,25 @@ export function cpmmActiveWindowLiveReport(
   const run = r.run;
   const v = r.verifiedAfterCapture;
   const bundle = r.resultBundle;
+  const outcome = projectOutcome(r.outcome, LIVE_OUTCOMES);
+  const overallVerified =
+    outcome !== UNKNOWN_OUTCOME &&
+    outcome !== "SETUP_REFUSED" &&
+    outcome !== "EVIDENCE_NOT_SEALED" &&
+    outcome !== "EVIDENCE_NOT_VERIFIED" &&
+    bundle !== null &&
+    bundle.seal.ok &&
+    bundle.verification?.status === "VERIFIED";
+  const eligible =
+    overallVerified &&
+    outcome === "DECIDED_PAPER_FLOW_ELIGIBLE" &&
+    run?.status === "SUCCEEDED" &&
+    r.paperOnlyFlowEligible === true;
+  const displayedEligibility = overallVerified ? eligible : NOT_VERIFIED;
   return {
     kind: "CPMM_ACTIVE_WINDOW_CLI_LIVE_REPORT",
     version: 1,
-    outcome: r.outcome,
+    outcome,
     firstFailure: r.firstFailure,
     runtime: {
       decisionCaptured: r.decision.captured,
@@ -556,8 +598,8 @@ export function cpmmActiveWindowLiveReport(
             decisionTimeMs: v.decisionTimeMs,
             notEvaluated: v.notEvaluated,
             refusals: [...r.refusals],
-            paperOnlyFlowEligible: r.paperOnlyFlowEligible,
-            counts: r.paperOnlyFlowEligible ? r.counts : null,
+            paperOnlyFlowEligible: displayedEligibility,
+            counts: eligible ? r.counts : null,
           },
     resultBundle:
       bundle === null
@@ -660,7 +702,7 @@ async function runVerify(
   log(
     `[VERIFY] Read-only: ${analysisSecrets === null ? "no configuration or credential loaded" : "SOLANA_RPC_URL read for transaction analysis only (never printed)"}; no request; nothing written.`,
   );
-  log(`[VERIFY] Verifier status: ${v.status}; outcome: ${String(v.outcome ?? "unknown")}`);
+  log(`[VERIFY] Verifier status: ${v.status}; outcome: ${report.verifier.outcome}`);
   log(`[VERIFY] Codes: ${v.codes.length ? v.codes.join(", ") : "none"}`);
   log(
     `[VERIFY] RUNTIME OBSERVATION: ${NOT_EXPOSED_BY_VERIFIER} (lifecycle, absence reasons, run status)`,
@@ -673,7 +715,7 @@ async function runVerify(
       ? ["Verified section: NOT_AVAILABLE (no recomputation)"]
       : [
           `Decision time (D): ${s.decisionTimeMs ?? "none"}; not evaluated: ${s.notEvaluated ?? "no"}`,
-          `Paper-only flow eligible: ${s.paperFlowEligibleAsOfDecision ? "yes" : "no"}; counts: ${s.counts === null ? "none" : JSON.stringify(s.counts)}`,
+          `Paper-only flow eligible: ${typeof s.paperFlowEligibleAsOfDecision === "boolean" ? (s.paperFlowEligibleAsOfDecision ? "yes" : "no") : s.paperFlowEligibleAsOfDecision}; counts: ${s.counts === null ? "none" : JSON.stringify(s.counts)}`,
           `Refusals: ${s.refusals.length ? s.refusals.join(", ") : "none"}`,
         ],
   );
@@ -801,7 +843,7 @@ async function runLive(
   const rt = report.runtime;
   log("[LIVE] RUNTIME OBSERVATION");
   log(
-    `[LIVE] Outcome: ${result.outcome}; first failure: ${result.firstFailure === null ? "none" : `${result.firstFailure.phase}:${result.firstFailure.code}`}`,
+    `[LIVE] Outcome: ${report.outcome}; first failure: ${result.firstFailure === null ? "none" : `${result.firstFailure.phase}:${result.firstFailure.code}`}`,
   );
   log(
     `[LIVE] Decision captured: ${rt.decisionCaptured ? `yes, D = ${String(rt.decisionTimeMs)}` : "no"}; signal received: ${signalReceived ? "yes" : "no"}`,
@@ -825,7 +867,7 @@ async function runLive(
     vs === NOT_AVAILABLE
       ? ["Verified section: NOT_AVAILABLE"]
       : [
-          `Paper-only flow eligible: ${vs.paperOnlyFlowEligible ? "yes" : "no"}; counts: ${vs.counts === null ? "none" : JSON.stringify(vs.counts)}`,
+          `Paper-only flow eligible: ${typeof vs.paperOnlyFlowEligible === "boolean" ? (vs.paperOnlyFlowEligible ? "yes" : "no") : vs.paperOnlyFlowEligible}; counts: ${vs.counts === null ? "none" : JSON.stringify(vs.counts)}`,
           `Refusals: ${vs.refusals.length ? vs.refusals.join(", ") : "none"}`,
         ],
   );

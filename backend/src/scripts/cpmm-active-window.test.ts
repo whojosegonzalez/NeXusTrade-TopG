@@ -11,7 +11,7 @@
  * driver are ported from the accepted `cpmm-active-window-composition.test.ts` (accepted through
  * 56120d3); that file is unchanged.
  */
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   cpSync,
@@ -69,7 +69,10 @@ import {
   CPMM_EXTENDED_OBSERVATION_PROFILE_LIMITS,
 } from "./cpmm-pool-observation.js";
 import { PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1 } from "./cpmm-active-window-composition.js";
-import { CPMM_ACTIVE_WINDOW_RESULT_FILES } from "./cpmm-active-window-result-evidence.js";
+import {
+  CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS,
+  CPMM_ACTIVE_WINDOW_RESULT_FILES,
+} from "./cpmm-active-window-result-evidence.js";
 import {
   CPMM_ACTIVE_WINDOW_ANALYSIS_ERRORS,
   CPMM_ACTIVE_WINDOW_CLI_EXIT_CODES,
@@ -80,6 +83,8 @@ import {
   CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_SOURCES,
   CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_VERSIONS,
   cpmmActiveWindowCliExitCode,
+  cpmmActiveWindowLiveReport,
+  cpmmActiveWindowVerifyReport,
   printableCpmmActiveWindowError,
   runCpmmActiveWindowCli,
   type CpmmActiveWindowCliDeps,
@@ -1053,9 +1058,175 @@ describe("Step 7 CPMM active-window composition CLI (CL01–CL18)", () => {
     const v = verifyDeps(h);
     const out = await runCpmmActiveWindowCli([...args, "--analysis-credentials"], v.deps);
     expect(out.exitCode).toBe(X.EVIDENCE_NOT_VERIFIED);
+    expect(reportOf(out).verifier.status).toBe("CLAIMS_INCONSISTENT");
     expect(reportOf(out).verifier.codes).toContain("CLAIM_MISMATCH:COUNTS");
+    expect(reportOf(out).verifiedAfterCapture.paperFlowEligibleAsOfDecision).toBe("NOT_VERIFIED");
     expect(reportOf(out).verifiedAfterCapture.counts).toBeNull();
+    expect(v.lines.join("\n")).not.toContain("Paper-only flow eligible: yes");
+    expect(v.lines).toContain("[VERIFY] Paper-only flow eligible: NOT_VERIFIED; counts: none");
     rmSync(copy, { recursive: true, force: true });
+  });
+
+  it("CL09b: malformed result manifest outcomes never echo untrusted strings, objects or arrays", async () => {
+    for (const badOutcome of [RPC_URL, { url: RPC_URL }, [RPC_URL, STREAM_URL]] as const) {
+      const root = freshRoot();
+      const relDir = "data/research/cpmm-active-window-results/malformed-outcome";
+      const absDir = path.join(root, ...relDir.split("/"));
+      mkdirSync(absDir, { recursive: true });
+      writeFileSync(
+        path.join(absDir, CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest),
+        `${JSON.stringify(
+          {
+            kind: "CPMM_ACTIVE_WINDOW_RESULT",
+            version: 1,
+            files: [],
+            outcome: badOutcome,
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      const v = verifyDeps(harness({ root }), { projectRoot: root });
+      const out = await runCpmmActiveWindowCli(["--verify", relDir], v.deps);
+      expect(out.exitCode).toBe(X.EVIDENCE_NOT_VERIFIED);
+      const rep = reportOf(out);
+      expect(rep.verifier.status).toBe("INTEGRITY_FAILED");
+      expect(rep.verifier.outcome).toBe("UNKNOWN");
+      expect(rep.verifiedAfterCapture).toBe("NOT_AVAILABLE");
+      expect(v.lines).toContain("[VERIFY] Verifier status: INTEGRITY_FAILED; outcome: UNKNOWN");
+      const joined = v.lines.join("\n");
+      expect(joined).not.toContain(SECRET);
+      expect(joined).not.toContain(HOST);
+      expect(joined).not.toContain("[object Object]");
+      expect(v.used).toEqual({ loadEnvironment: 0, fetch: 0, ws: 0 });
+      rmSync(root, { recursive: true, force: true });
+    }
+    // Throwing toString / object / array / unknown string inputs to report builders are never stringified or retained.
+    const trap = {
+      url: RPC_URL,
+      toString() {
+        throw new Error(`stringified ${SECRET}`);
+      },
+    };
+    for (const adversarial of [RPC_URL, trap, [RPC_URL], 42, null] as unknown[]) {
+      const vr = cpmmActiveWindowVerifyReport({
+        status: "INTEGRITY_FAILED",
+        codes: ["MANIFEST_FILES_INVALID"],
+        manifestSha256: "a".repeat(64),
+        outcome: adversarial,
+        recomputed: null,
+      });
+      expect(vr.verifier.outcome).toBe("UNKNOWN");
+      const jsonVr = JSON.stringify(vr);
+      expect(jsonVr).not.toContain(SECRET);
+      expect(jsonVr).not.toContain(HOST);
+    }
+    const lr = cpmmActiveWindowLiveReport(
+      {
+        ...active.r.report,
+        outcome: trap as unknown as "DECIDED_REFUSED",
+        firstFailure: null,
+        run: null,
+        sources: [],
+        linkedHistoryRoles: [],
+        decision: { captured: false, decisionTimeMs: null, state: null },
+        verifiedAfterCapture: {
+          roles: [],
+          linkage: {
+            observationManifestSha256: null,
+            observationSchemaVersion: null,
+            linkedHistoryRoles: [],
+            links: [],
+            ok: false,
+            codes: [],
+          },
+          decisionTimeMs: null,
+          notEvaluated: null,
+          reconciliation: null,
+          paperFlow: null,
+          decisionStateChecks: null,
+          refusals: [],
+          paperFlowEligibleAsOfDecision: true,
+          counts: { buys: 1, sells: 0, flowRatio: 1, unit: "SWAP_EVENTS" },
+        },
+        refusals: [],
+        resultBundle: {
+          seal: { ok: false, code: "WRITE_FAILED", outDir: null, manifestSha256: null },
+          verification: null,
+        },
+        paperOnlyFlowEligible: true,
+        counts: { buys: 1, sells: 0, flowRatio: 1, unit: "SWAP_EVENTS" },
+        nonCertifications: CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS,
+      } as unknown as Parameters<typeof cpmmActiveWindowLiveReport>[0],
+      false,
+      [],
+    );
+    expect(lr.outcome).toBe("UNKNOWN");
+    expect(lr.verifiedAfterCapture).not.toBe("NOT_AVAILABLE");
+    if (lr.verifiedAfterCapture !== "NOT_AVAILABLE") {
+      expect(lr.verifiedAfterCapture.paperOnlyFlowEligible).toBe("NOT_VERIFIED");
+      expect(lr.verifiedAfterCapture.counts).toBeNull();
+    }
+    expect(JSON.stringify(lr)).not.toContain(SECRET);
+    // Tampered verified-after-capture recomputation mismatch also hides positive eligibility despite recomputed true.
+    const { h, r } = active;
+    const dir = path.join(h.root, "data", "research", "cpmm-active-window-results", "aw-1");
+    const copy = `${dir}-recompute-tampered`;
+    cpSync(dir, copy, { recursive: true });
+    const vPath = path.join(copy, CPMM_ACTIVE_WINDOW_RESULT_FILES.verified);
+    const vDoc = JSON.parse(readFileSync(vPath, "utf8")) as Doc;
+    vDoc.linkage.observationSchemaVersion = 99;
+    const vText = `${JSON.stringify(vDoc, null, 2)}\n`;
+    writeFileSync(vPath, vText);
+    const mCopyPath = path.join(copy, CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest);
+    const mCopy = JSON.parse(readFileSync(mCopyPath, "utf8")) as Doc;
+    const fEntry = (mCopy.files as Doc[]).find(
+      (e) => e.path === CPMM_ACTIVE_WINDOW_RESULT_FILES.verified,
+    )!;
+    fEntry.sha256 = sha(vText);
+    fEntry.bytes = Buffer.byteLength(vText);
+    writeFileSync(mCopyPath, `${JSON.stringify(mCopy, null, 2)}\n`);
+    const vArgs = verifyArgs(h, r);
+    vArgs[1] = path.relative(h.root, copy);
+    const vDepsTampered = verifyDeps(h);
+    const mismatched = await runCpmmActiveWindowCli(
+      [...vArgs, "--analysis-credentials"],
+      vDepsTampered.deps,
+    );
+    expect(mismatched.exitCode).toBe(X.EVIDENCE_NOT_VERIFIED);
+    expect(reportOf(mismatched).verifier.status).toBe("RECOMPUTATION_MISMATCH");
+    expect(reportOf(mismatched).verifiedAfterCapture.paperFlowEligibleAsOfDecision).toBe(
+      "NOT_VERIFIED",
+    );
+    expect(reportOf(mismatched).verifiedAfterCapture.counts).toBeNull();
+    expect(vDepsTampered.lines.join("\n")).not.toContain("Paper-only flow eligible: yes");
+    rmSync(copy, { recursive: true, force: true });
+    // Control: a known outcome in an otherwise malformed manifest stays in the closed vocabulary.
+    const controlRoot = freshRoot();
+    const relDir = "data/research/cpmm-active-window-results/valid-outcome-control";
+    const absDir = path.join(controlRoot, ...relDir.split("/"));
+    mkdirSync(absDir, { recursive: true });
+    writeFileSync(
+      path.join(absDir, CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest),
+      `${JSON.stringify(
+        {
+          kind: "CPMM_ACTIVE_WINDOW_RESULT",
+          version: 1,
+          files: [],
+          outcome: "DECIDED_REFUSED",
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    const vc = verifyDeps(harness({ root: controlRoot }), { projectRoot: controlRoot });
+    const out = await runCpmmActiveWindowCli(["--verify", relDir], vc.deps);
+    expect(out.exitCode).toBe(X.EVIDENCE_NOT_VERIFIED);
+    expect(reportOf(out).verifier.outcome).toBe("DECIDED_REFUSED");
+    expect(vc.lines).toContain(
+      "[VERIFY] Verifier status: INTEGRITY_FAILED; outcome: DECIDED_REFUSED",
+    );
+    expect(reportOf(out).verifiedAfterCapture).toBe("NOT_AVAILABLE");
   });
 
   it("CL10/CL15: live: eligible 0; a socket failure after D is an operational failure (3) beside the clean policy refusal (0)", async () => {
@@ -1142,7 +1313,8 @@ describe("Step 7 CPMM active-window composition CLI (CL01–CL18)", () => {
     expect(readdirSync(h.root)).toEqual([]);
   });
 
-  it("CL12: component versions name a source and a commit; the observation CLI's constants are unchanged", () => {
+  it("CL12: component versions match their sources' last-change commits; the observation CLI's constants are unchanged", () => {
+    const repoRoot = path.resolve(BACKEND_DIR, "..");
     for (const [versions, sources] of [
       [CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_VERSIONS, CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_SOURCES],
       [
@@ -1151,9 +1323,20 @@ describe("Step 7 CPMM active-window composition CLI (CL01–CL18)", () => {
       ],
     ] as const) {
       expect(Object.keys(sources).sort()).toEqual(Object.keys(versions).sort());
-      for (const v of Object.values(versions)) expect(v).toMatch(/^[0-9a-f]{7,40}$/);
-      for (const p of Object.values(sources)) {
-        expect(existsSync(path.join(BACKEND_DIR, "..", ...p.split("/"))), p).toBe(true);
+      for (const [key, srcPath] of Object.entries(sources)) {
+        const v = versions[key];
+        expect(v, `${key}:${srcPath}`).toMatch(/^[0-9a-f]{7,40}$/);
+        expect(existsSync(path.join(repoRoot, ...srcPath.split("/"))), srcPath).toBe(true);
+        const expectedCommit = execFileSync("git", ["log", "-1", "--format=%H", "--", srcPath], {
+          cwd: repoRoot,
+          encoding: "utf8",
+        }).trim();
+        const resolved = execFileSync("git", ["rev-parse", "--verify", `${v}^{commit}`], {
+          cwd: repoRoot,
+          encoding: "utf8",
+        }).trim();
+        expect(expectedCommit, srcPath).toMatch(/^[0-9a-f]{40}$/);
+        expect(resolved, `${key}:${srcPath}`).toBe(expectedCommit);
       }
     }
     expect(Object.keys(CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_VERSIONS)).toEqual([
