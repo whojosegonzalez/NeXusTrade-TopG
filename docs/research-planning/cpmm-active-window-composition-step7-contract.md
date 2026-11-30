@@ -1,6 +1,6 @@
 # CPMM Active-Window Paper-Flow Composition: Step 7 Implementation Contract
 
-**Status**: Revision 2, implemented offline for independent review (§13), on `codex/step7-paper-flow-composition-contract`. It is committed locally only, not pushed or merged.
+**Status**: Revision 2. **The offline implementation is accepted** after independent review through `56120d3451716d968c38299a9bd5516e0f91ebbd` (§13): the reviewer independently passed all 158 affected tests, eight additional checks and the pin check. Acceptance is of the **offline** implementation only. It is not live authorization: no live run, operator command, operator packet or credential load is approved, the proposed composition profile is not approved for live use, and every qualification, admission and completeness flag stays literal `false`.
 
 Review of `23304e8` asked for three contract corrections before implementation, each made here:
 
@@ -781,9 +781,9 @@ These are added to the inherited slice 3 and paper-flow lists:
 - With a composition, the run's recorder observes exchanges only from the observation window's start (§8.1 item 6). The recorder's other-exchange counts therefore cover the window only; the acquisition and bootstrap exchanges are evidenced by their own bundles.
 - A 429 on any request stops the shared session (the accepted session rule), so it ends the observation as well as the operation that received it.
 
-## 13. Implementation record (revision 2, committed locally for review)
+## 13. Implementation record (revision 2, accepted offline)
 
-Implemented offline on `codex/step7-paper-flow-composition-contract`. It is not pushed or merged. No credential was loaded, no provider request was made, no operator packet exists and nothing ran live. Historical evidence and the wallet are untouched, and all five qualification flags stay `false`.
+Implemented offline and accepted through `56120d3451716d968c38299a9bd5516e0f91ebbd`, then integrated into `main`. Acceptance is of the **offline** implementation only. It is not live authorization: no live run, operator command, operator packet or credential load is approved, the proposed composition profile is not approved for live use, and every qualification, admission and completeness flag stays literal `false`. No credential was loaded, no provider request was made, no operator packet exists and nothing ran live. Historical evidence and the wallet are untouched, and all five qualification flags stay `false`.
 
 - **Run core** (`cpmm-pool-observation-run.ts`, Option A):
   - the additive `composition` option, the §8.1 types and `CPMM_RUN_COMPOSITION_LIMITS`;
