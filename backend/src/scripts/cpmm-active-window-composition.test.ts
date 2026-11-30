@@ -736,10 +736,12 @@ async function drive<T>(h: Harness, s: Scenario, pending: Promise<T>): Promise<T
 }
 
 const results: CpmmActiveWindowCompositionResult[] = [];
+const runs: { h: Harness; r: CpmmActiveWindowCompositionResult }[] = [];
 async function compose(s: Scenario = {}) {
   const h = harness(s);
   const r = await drive(h, s, runCpmmActiveWindowComposition(h.options()));
   results.push(r);
+  runs.push({ h, r });
   return { h, r };
 }
 
@@ -1348,11 +1350,20 @@ describe("Step 7 CPMM active-window composition (contract C01–C30)", () => {
     const rv = verifyResult(h, r, inside);
     expect(rv.recomputed!.decisionStateChecks!.status).toBe("CONSISTENT");
     expect(rv.recomputed!.decisionStateChecks!.consistentDecisionInterval).toEqual(interval);
-    // Not rewritten, the sealed verified section no longer matches the recomputation.
-    expect(rv.status).toBe("RECOMPUTATION_MISMATCH");
-    const rewritten = tamper(inside, CPMM_ACTIVE_WINDOW_RESULT_FILES.verified, (d) => {
+    // Not rewritten, the other recorded copies of D and the sealed verified section disagree.
+    expect(rv.status).toBe("CLAIMS_INCONSISTENT");
+    expect(rv.codes).toEqual(
+      expect.arrayContaining(["CLAIM_MISMATCH:DECISION_TIME", "RECOMPUTATION_MISMATCH"]),
+    );
+    // A consistent forgery rewrites every copy (state, lifecycle and verified section); then the
+    // bundle verifies. This is the documented limitation (§2.3).
+    const withVerified = tamper(inside, CPMM_ACTIVE_WINDOW_RESULT_FILES.verified, (d) => {
       for (const k of Object.keys(d)) delete d[k];
       Object.assign(d, JSON.parse(JSON.stringify(rv.recomputed)));
+    });
+    expect(verifyResult(h, r, withVerified).codes).toEqual(["CLAIM_MISMATCH:DECISION_TIME"]);
+    const rewritten = tamper(withVerified, CPMM_ACTIVE_WINDOW_RESULT_FILES.lifecycle, (l) => {
+      l.phases.decisionTimeMs = D + 1_000;
     });
     expect(verifyResult(h, r, rewritten).status).toBe("VERIFIED");
   });
@@ -1714,6 +1725,9 @@ describe("Step 7 CPMM active-window composition (contract C01–C30)", () => {
       analysisSecrets: [],
     });
     const obs = noCreds.section.roles.find((x) => x.role === "OBSERVATION")!;
+    // Without credentials the evaluation is not attempted at all.
+    expect(noCreds.section.notEvaluated).toBe("ANALYSIS_CREDENTIALS_NOT_SUPPLIED");
+    expect(noCreds.section.reconciliation).toBeNull();
     expect(obs.replay).toBe("UNAVAILABLE");
     expect(noCreds.section.paperFlowEligibleAsOfDecision).toBe(false);
     expect(verifyCpmmActiveWindowResult(resultDir(r), { sources: sourcesOf(h, r) }).status).toBe(
@@ -1834,5 +1848,159 @@ describe("Step 7 CPMM active-window composition (contract C01–C30)", () => {
     expect(verifyResult(h, r, upgraded).codes).toContain("ROLE_TABLE_INCONSISTENT");
     expect(existsSync(resultDir(r))).toBe(true);
     expect(CPMM_ACTIVE_WINDOW_CONSTANTS.decisionPollMs).toBe(100);
+  });
+
+  // --- review of 2414c8f: claims bound to evidence; sources checked without credentials --------
+
+  it("C31: result claims are bound to the verified evidence (counts, non-certifications, decision-time copies)", () => {
+    const { h, r } = active;
+    const dir = resultDir(r);
+    const check = (copy: string) => verifyResult(h, r, copy);
+    // Controls: genuine eligible, refused and partial results verify.
+    expect(check(dir).status).toBe("VERIFIED");
+    const refused = runs.find((x) => x.r.outcome === "DECIDED_REFUSED" && x.r.counts === null)!;
+    expect(verifyResult(refused.h, refused.r).status).toBe("VERIFIED");
+    const partial = runs.find((x) => x.r.outcome === "BOOTSTRAP_NOT_ANCHORED")!;
+    expect(verifyResult(partial.h, partial.r).status).toBe("VERIFIED");
+    // Eligible counts must equal the recomputation exactly.
+    const counts = check(
+      tamper(dir, CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest, (m) => {
+        m.counts = { buys: 999, sells: 888, flowRatio: 123, unit: "SWAP_EVENTS" };
+      }),
+    );
+    expect(counts.status).not.toBe("VERIFIED");
+    expect(counts.codes).toContain("CLAIM_MISMATCH:COUNTS");
+    expect(counts.recomputed!.counts).toEqual({
+      buys: 1,
+      sells: 0,
+      flowRatio: 1,
+      unit: "SWAP_EVENTS",
+    });
+    // Both copies forged consistently still fail against the recomputation.
+    const forged = { buys: 2, sells: 0, flowRatio: 2, unit: "SWAP_EVENTS" };
+    const both = check(
+      tamper(
+        tamper(dir, CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest, (m) => (m.counts = forged)),
+        CPMM_ACTIVE_WINDOW_RESULT_FILES.verified,
+        (v) => (v.counts = forged),
+      ),
+    );
+    expect(both.status).not.toBe("VERIFIED");
+    expect(both.codes).toContain("CLAIM_MISMATCH:COUNTS");
+    // Refused counts must be null.
+    const refusedCounts = verifyResult(
+      refused.h,
+      refused.r,
+      tamper(resultDir(refused.r), CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest, (m) => {
+        m.counts = { buys: 1, sells: 0, flowRatio: 1, unit: "SWAP_EVENTS" };
+      }),
+    );
+    expect(refusedCounts.status).not.toBe("VERIFIED");
+    expect(refusedCounts.codes).toContain("CLAIM_MISMATCH:COUNTS");
+    // Non-certifications keep their exact literal false values.
+    const certified = check(
+      tamper(dir, CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest, (m) => {
+        for (const k of Object.keys(m.nonCertifications as Doc)) m.nonCertifications[k] = true;
+      }),
+    );
+    expect(certified.status).toBe("INTEGRITY_FAILED");
+    expect(certified.codes).toContain("SCHEMA_INVALID:MANIFEST:nonCertifications");
+    const dropped = check(
+      tamper(dir, CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest, (m) => {
+        delete m.nonCertifications.admissionEligible;
+      }),
+    );
+    expect(dropped.codes).toContain("SCHEMA_INVALID:MANIFEST:nonCertifications");
+    // Every recorded copy of the decision time must agree.
+    const lifecycleTime = check(
+      tamper(dir, CPMM_ACTIVE_WINDOW_RESULT_FILES.lifecycle, (l) => {
+        l.phases.decisionTimeMs += 999_999_999;
+      }),
+    );
+    expect(lifecycleTime.status).not.toBe("VERIFIED");
+    expect(lifecycleTime.codes).toContain("CLAIM_MISMATCH:DECISION_TIME");
+    const verifiedTime = check(
+      tamper(dir, CPMM_ACTIVE_WINDOW_RESULT_FILES.verified, (v) => {
+        v.decisionTimeMs += 1;
+      }),
+    );
+    expect(verifiedTime.codes).toContain("CLAIM_MISMATCH:DECISION_TIME");
+    // Cross-document copies of the outcome, the role table and the links must agree.
+    const outcome = check(
+      tamper(dir, CPMM_ACTIVE_WINDOW_RESULT_FILES.lifecycle, (l) => {
+        l.outcome = "DECIDED_REFUSED";
+      }),
+    );
+    expect(outcome.codes).toContain("CLAIM_MISMATCH:OUTCOME");
+    const sources = check(
+      tamper(dir, CPMM_ACTIVE_WINDOW_RESULT_FILES.lifecycle, (l) => {
+        l.linkedHistoryRoles = ["ENUMERATION"];
+      }),
+    );
+    expect(sources.codes).toContain("CLAIM_MISMATCH:LINKED_HISTORY_ROLES");
+    // Schemas: unknown keys and wrong kinds are refused.
+    const extra = check(
+      tamper(dir, CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest, (m) => {
+        m.qualificationEligible = true;
+      }),
+    );
+    expect(extra.codes).toContain("SCHEMA_INVALID:MANIFEST:keys");
+    const kind = check(
+      tamper(dir, CPMM_ACTIVE_WINDOW_RESULT_FILES.decisionState, (d) => {
+        d.provenance = "VERIFIED_AFTER_CAPTURE";
+      }),
+    );
+    expect(kind.codes).toContain("SCHEMA_INVALID:DECISION_STATE:provenance");
+    const eligibleFlag = check(
+      tamper(dir, CPMM_ACTIVE_WINDOW_RESULT_FILES.verified, (v) => {
+        v.counts = null;
+      }),
+    );
+    expect(eligibleFlag.codes).toContain("CLAIM_MISMATCH:COUNTS");
+  });
+
+  it("C32: available sources are checked without analysis credentials; only the analysis is limited", () => {
+    const { h, r } = active;
+    const dir = resultDir(r);
+    const sources = sourcesOf(h, r);
+    const noCreds = (s: Record<string, string>) =>
+      verifyCpmmActiveWindowResult(dir, { sources: s });
+    // Control: genuine sources, no credentials: limited, nothing else.
+    const control = noCreds(sources);
+    expect(control.status).toBe("ANALYSIS_UNAVAILABLE");
+    expect(control.codes).toEqual(["ANALYSIS_CREDENTIALS_NOT_SUPPLIED"]);
+    // A nonexistent absolute directory for a present role.
+    const missing = noCreds({ ...sources, acquisition: path.join(TMP, "no-such-acquisition") });
+    expect(missing.status).toBe("SOURCE_FAILED");
+    expect(missing.codes).toContain("SOURCE_MISSING:ACQUISITION");
+    // A swapped source (another run's observation).
+    const quiet = runs.find((x) => x.r !== r && x.r.sources.every((s) => s.status === "PRESENT"))!;
+    const swapped = noCreds({ ...sources, observation: sourcesOf(quiet.h, quiet.r).observation! });
+    expect(swapped.status).toBe("SOURCE_FAILED");
+    expect(swapped.codes).toContain("SOURCE_BINDING_MISMATCH:OBSERVATION");
+    // An altered source file under an unchanged manifest.
+    const altered = copyDir(sources.enumeration!);
+    const op = path.join(altered, "operation.json");
+    const before = readFileSync(op, "utf8");
+    writeFileSync(op, `${before} `);
+    expect(readFileSync(op, "utf8")).not.toBe(before);
+    const alteredResult = noCreds({ ...sources, enumeration: altered });
+    expect(alteredResult.status).toBe("SOURCE_FAILED");
+    expect(alteredResult.codes).toContain("SOURCE_INTEGRITY_FAILED:ENUMERATION");
+    // A dependency broken by a swapped bootstrap shows in the dependent role. (Another full run's
+    // bootstrap is byte-identical here, same page and clock, so C09's empty page is used.)
+    const empty = runs.find((x) => x.r.outcome === "BOOTSTRAP_NOT_ANCHORED")!;
+    const otherBootstrap = sourcesOf(empty.h, empty.r).bootstrap!;
+    expect(readFileSync(path.join(otherBootstrap, "history-manifest.json"), "utf8")).not.toBe(
+      readFileSync(path.join(sources.bootstrap!, "history-manifest.json"), "utf8"),
+    );
+    const dep = noCreds({ ...sources, bootstrap: otherBootstrap });
+    expect(dep.status).toBe("SOURCE_FAILED");
+    expect(dep.codes).toEqual(
+      expect.arrayContaining([
+        "SOURCE_BINDING_MISMATCH:BOOTSTRAP",
+        "ROLE_INTEGRITY_FAILED:ENUMERATION",
+      ]),
+    );
   });
 });

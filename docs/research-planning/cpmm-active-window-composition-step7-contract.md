@@ -462,7 +462,28 @@ Its status is one of:
 - `SOURCE_FAILED`, with the §7.5 codes;
 - `RECOMPUTATION_MISMATCH`;
 - `ANALYSIS_UNAVAILABLE`: limited, never eligible;
-- `DECISION_STATE_INCONSISTENT`.
+- `DECISION_STATE_INCONSISTENT`;
+- `CLAIMS_INCONSISTENT`: the documents are each valid, but disagree with each other or with the recomputation (review of `2414c8f`, §13.1).
+
+**Claims bound to the evidence (review of `2414c8f`)**: every document's schema is checked first, and any failure gives `INTEGRITY_FAILED` with `SCHEMA_INVALID:<file>:<field>`. The schemas are:
+
+- **Manifest**: exactly its keys; the run-ID rule; a known outcome; a well-formed first failure; boolean eligibility; counts that are null or well formed; four well-formed source roles; valid links; and `nonCertifications` with exactly its keys, each literal `false`.
+- **Lifecycle**: exactly its keys, kind, version and provenance, a valid run status, and exactly its phases.
+- **Decision-state document**: exactly its keys, kind and `RUNTIME_OBSERVATION` provenance, and a state that is null or a well-formed snapshot.
+- **Verified section**: exactly its keys and kind.
+
+Then the shared claims, each a `CLAIM_MISMATCH:<claim>`:
+
+- **Decision time**: every recorded copy of D agrees (the state, `lifecycle.phases.decisionTimeMs` and the verified section).
+- **Shared fields**: the lifecycle's run ID, outcome, first failure, source table and links equal the manifest's, and the verified section's links equal them too.
+- **Eligibility**: the eligibility flag matches the outcome.
+- **Counts**: eligible counts equal the verified section's and, with credentials, the recomputation's exactly. Refused counts are null.
+
+The sealer applies the same checks before writing anything.
+
+**Without analysis credentials**: everything that needs no credentials still runs: source existence, manifest digests, integrity, dependencies, linkage, the role table and the claims. The observation verifier is then called without `analysisSecrets`, its accepted credential-scanning path, and only the transaction analysis and the evaluation are skipped (`NOT_EVALUATED: ANALYSIS_CREDENTIALS_NOT_SUPPLIED`). A missing, altered or swapped source therefore gives `SOURCE_FAILED`, and disagreeing documents give `CLAIMS_INCONSISTENT`. Only a bundle whose every available check passes is `ANALYSIS_UNAVAILABLE`.
+
+**Sealer confinement**: before any filesystem change, the run ID must match the run core's rule (one plain component, `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`), otherwise `RUN_ID_INVALID`. The resolved output must be exactly `<projectRoot>/data/research/cpmm-active-window-results/<runId>`, otherwise `OUTPUT_PATH_INVALID`. No existing component below the project root may be a link, otherwise `OUTPUT_PATH_LINK`.
 
 ## 8. Option A: the bounded run hook
 
@@ -791,6 +812,34 @@ Implemented offline on `codex/step7-paper-flow-composition-contract`. It is not 
   - Both suites are listed by name in `scripts/vitest.cpmm-scripts.config.ts` and the isolated-selection assertion.
 - **Targeted reversions**: two passes, each reversion counted only when its intended test failed. The composition suite ran 38 reversions of the run hooks, the composition and the result evidence. 33 were caught by the intended test. One was caught only by other tests: the session-bracket boundary moved, caught by C04, C05, C16 and C28 but not the intended C03 (RE02 catches it as intended). Four survived. (a) The settle bound's lifetime clamp never binds in these runs (Limitations). (b) A slot added without a composition forwards nothing, so no output changes. (c) The epoch-open check at capture is unreachable: an abnormal close settles the owner and aborts the hook first, and the profile places the freshness deadline before the nominal end. C12b shows that path. (d) The interval check is layered, because every interval bound coincides with a named check in genuine runs; RE06 catches it on synthetic input. The result-evidence suite ran 14 reversions, all caught by the intended test. One (an enumeration decided after D, recorded consistently) first survived, and RE06 gained that case before the rerun. No infrastructure failures in either pass; the sources were restored and checked by SHA-256 after each pass.
 - **Pin**: the four exact runner-pin additions and their near-miss refusals are a separate commit. `REVIEWED_RUNNER_COMMIT` and every reviewed blob entry are unchanged.
+
+### 13.1 Review of `2414c8f`: three blockers, reproduced first
+
+The three regressions below were each shown failing against the `2414c8f` code before any implementation change:
+
+- **C31** (claim binding): a manifest with counts changed to 999/888/123 returned `VERIFIED`.
+- **C32** (source checks without credentials): a nonexistent acquisition directory returned `ANALYSIS_UNAVAILABLE`.
+- **RE09** (sealer confinement): `../../../../escaped-review` sealed with `ok: true` outside the project root. In the test this landed in its own temporary directory.
+
+The fixes are confined to `cpmm-active-window-result-evidence.ts` (§7.6), its tests and this record. The composition, the run core, the accepted evaluators, the profiles, the limits and the qualification rules are unchanged.
+
+- **C31** checks every rule above on a genuine eligible bundle, with genuine eligible, refused and partial controls that still verify:
+  - forged eligible counts, non-null refused counts, and verified-section counts that disagree;
+  - every non-certification set to `true`, and one removed;
+  - D moved in the lifecycle or in the verified section;
+  - the outcome or links changed in the lifecycle;
+  - an unknown manifest key, and a wrong decision-state provenance.
+- **C32** works without analysis credentials. The genuine control gives only `ANALYSIS_CREDENTIALS_NOT_SUPPLIED`. Then:
+  - a nonexistent acquisition directory gives `SOURCE_MISSING`;
+  - another run's observation gives `SOURCE_BINDING_MISMATCH`;
+  - an altered enumeration file gives `SOURCE_INTEGRITY_FAILED`;
+  - a different bootstrap gives `SOURCE_BINDING_MISMATCH:BOOTSTRAP` plus the dependent `ROLE_INTEGRITY_FAILED:ENUMERATION`.
+
+  Each of these is `SOURCE_FAILED`.
+
+- **RE09** refuses a set of run IDs with `RUN_ID_INVALID`, writing nothing: traversal, `.`, `..`, empty, separators of both kinds, absolute paths, too long, a leading dash and a space. It also refuses a junction inside the project with `OUTPUT_PATH_LINK`, writing nothing, and keeps a valid-ID control. RE07 adds the sealer's own claim refusals, which also write nothing.
+- **C16** is updated: a decision time moved inside its consistent interval is now caught as `CLAIMS_INCONSISTENT` unless every copy is rewritten. A forger who rewrites the state, the lifecycle and the verified section together still verifies, which is the documented limitation (§2.3).
+- **Targeted reversions of the new checks**: 18 reversions, each counted only when its intended test failed. 16 were caught by the intended test, none only by other tests, with no infrastructure failures. Two first survived and are caught after added assertions: eligible counts compared directly with the recomputation, now checked by forging both copies consistently in C31; and the evaluation skipped without credentials, now asserted on the direct computation in C27. Two survivors are equivalent. The resolved-location confinement sits behind the run-ID rule, so a valid run ID cannot escape and the check is defence in depth. Passing an empty credentials list instead of none gives identical results, because the accepted observation verifier treats both as not supplied. The source was restored and checked by SHA-256.
 
 **Limitations:**
 

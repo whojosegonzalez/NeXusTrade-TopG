@@ -244,6 +244,281 @@ const plain = (v: unknown): unknown => (v === undefined ? null : JSON.parse(JSON
 const posix = (p: string): string => p.split(path.sep).join("/");
 
 // ---------------------------------------------------------------------------------------------
+// Document schemas and cross-document claims (review of 2414c8f)
+// ---------------------------------------------------------------------------------------------
+
+/** The run identifier rule of the run core; a single path component, never a traversal. */
+const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const SHA256 = /^[0-9a-f]{64}$/;
+const MANIFEST_KEYS = [
+  "kind",
+  "version",
+  "runId",
+  "outcome",
+  "firstFailure",
+  "paperOnlyFlowEligible",
+  "counts",
+  "sources",
+  "linkedHistoryRoles",
+  "componentVersions",
+  "nonCertifications",
+  "files",
+] as const;
+/** The lifecycle keys the composition supplies (the sealer adds kind, version and provenance). */
+export const CPMM_ACTIVE_WINDOW_LIFECYCLE_KEYS = Object.freeze([
+  "runId",
+  "outcome",
+  "firstFailure",
+  "profile",
+  "run",
+  "phases",
+  "operations",
+  "attemptsByPurpose",
+  "sources",
+  "linkedHistoryRoles",
+] as const);
+const LIFECYCLE_DOC_KEYS = ["kind", "version", "provenance", ...CPMM_ACTIVE_WINDOW_LIFECYCLE_KEYS];
+const PHASE_KEYS = [
+  "acknowledgedAtMs",
+  "enumerationStartedAtMs",
+  "decisionTimeMs",
+  "duringEnd",
+  "captureRefusal",
+] as const;
+const DECISION_DOC_KEYS = ["kind", "version", "provenance", "state"] as const;
+const STATE_KEYS = [
+  "kind",
+  "version",
+  "decisionTimeMs",
+  "observationLedgerStart",
+  "sessionLedgerLength",
+  "sessionEntries",
+  "ledgerRecords",
+  "ledgerCounters",
+  "ledgerEpoch",
+  "collectorEpoch",
+  "enumeration",
+  "readiness",
+] as const;
+const VERIFIED_KEYS = [
+  "kind",
+  "version",
+  "roles",
+  "linkage",
+  "decisionTimeMs",
+  "notEvaluated",
+  "reconciliation",
+  "paperFlow",
+  "decisionStateChecks",
+  "refusals",
+  "paperFlowEligibleAsOfDecision",
+  "counts",
+] as const;
+const OUTCOMES: readonly string[] = [
+  "CANCELLED_BEFORE_DECISION",
+  "ACQUISITION_NOT_REPRODUCED",
+  "BOOTSTRAP_NOT_ANCHORED",
+  "OBSERVATION_ENDED_BEFORE_DECISION",
+  "ENUMERATION_NOT_USABLE",
+  "DECISION_NOT_CAPTURED",
+  "EVIDENCE_NOT_SEALED",
+  "EVIDENCE_NOT_VERIFIED",
+  "DECIDED_REFUSED",
+  "DECIDED_PAPER_FLOW_ELIGIBLE",
+];
+const REASONS: readonly string[] = [
+  "NOT_REACHED",
+  "OPERATION_NOT_STARTED",
+  "NOT_PRODUCED",
+  "SEAL_FAILED",
+];
+
+/** Exactly these own keys, no others (order is not significant). */
+const exactKeys = (v: unknown, keys: readonly string[]): v is Record<string, unknown> =>
+  isRec(v) &&
+  Object.keys(v).length === keys.length &&
+  keys.every((k) => Object.prototype.hasOwnProperty.call(v, k));
+/** Canonical JSON (sorted keys) for structural equality of plain documents. */
+const canon = (v: unknown): string =>
+  JSON.stringify(v, (_k, x: unknown) =>
+    isRec(x)
+      ? Object.fromEntries(
+          Object.keys(x)
+            .sort()
+            .map((k) => [k, x[k]]),
+        )
+      : x,
+  );
+const same = (a: unknown, b: unknown): boolean => canon(a) === canon(b);
+const intOrNull = (v: unknown): boolean => v === null || isInt(v);
+
+function countsValid(c: unknown): boolean {
+  if (c === null) return true;
+  return (
+    exactKeys(c, ["buys", "sells", "flowRatio", "unit"]) &&
+    isInt(c.buys) &&
+    c.buys >= 0 &&
+    isInt(c.sells) &&
+    c.sells >= 0 &&
+    typeof c.flowRatio === "number" &&
+    Number.isFinite(c.flowRatio) &&
+    c.unit === "SWAP_EVENTS"
+  );
+}
+
+function sourceRoleValid(r: unknown): boolean {
+  if (!isRec(r) || !CPMM_ACTIVE_WINDOW_ROLES.includes(r.role as never)) return false;
+  if (r.status === "PRESENT") {
+    return (
+      exactKeys(r, ["role", "status", "relativeDir", "manifestSha256"]) &&
+      typeof r.relativeDir === "string" &&
+      typeof r.manifestSha256 === "string" &&
+      SHA256.test(r.manifestSha256)
+    );
+  }
+  return (
+    exactKeys(r, ["role", "status", "reason"]) &&
+    r.status === "ABSENT" &&
+    REASONS.includes(r.reason as string)
+  );
+}
+
+/**
+ * The schemas of the four documents and the claims they must share (review of 2414c8f). Pure;
+ * never throws. `schema` codes mean a document is not a valid result document; `claims` codes
+ * mean valid documents disagree with each other. Recomputation is checked separately.
+ */
+export function checkCpmmActiveWindowDocuments(docs: {
+  readonly manifest: unknown;
+  readonly lifecycle: unknown;
+  readonly decisionState: unknown;
+  readonly verified: unknown;
+}): { readonly schema: readonly string[]; readonly claims: readonly string[] } {
+  const schema = new Set<string>();
+  const claims = new Set<string>();
+  try {
+    const m = docs.manifest;
+    const bad = (file: string, field: string) => schema.add(`SCHEMA_INVALID:${file}:${field}`);
+    // The manifest.
+    if (!exactKeys(m, MANIFEST_KEYS)) bad("MANIFEST", "keys");
+    if (own(m, "kind") !== "CPMM_ACTIVE_WINDOW_RESULT" || own(m, "version") !== 1)
+      bad("MANIFEST", "kind");
+    const runId = own(m, "runId");
+    if (typeof runId !== "string" || !RUN_ID.test(runId)) bad("MANIFEST", "runId");
+    if (!OUTCOMES.includes(own(m, "outcome") as string)) bad("MANIFEST", "outcome");
+    const ff = own(m, "firstFailure");
+    if (
+      !(
+        ff === null ||
+        (exactKeys(ff, ["phase", "code"]) &&
+          typeof ff.phase === "string" &&
+          typeof ff.code === "string")
+      )
+    ) {
+      bad("MANIFEST", "firstFailure");
+    }
+    if (typeof own(m, "paperOnlyFlowEligible") !== "boolean")
+      bad("MANIFEST", "paperOnlyFlowEligible");
+    if (!countsValid(own(m, "counts"))) bad("MANIFEST", "counts");
+    const sources = own(m, "sources");
+    if (!Array.isArray(sources) || sources.length !== 4 || !sources.every(sourceRoleValid))
+      bad("MANIFEST", "sources");
+    const linked = own(m, "linkedHistoryRoles");
+    if (!Array.isArray(linked) || !linked.every((x) => x === "BOOTSTRAP" || x === "ENUMERATION")) {
+      bad("MANIFEST", "linkedHistoryRoles");
+    }
+    const versions = own(m, "componentVersions");
+    if (!isRec(versions) || !Object.values(versions).every((x) => typeof x === "string")) {
+      bad("MANIFEST", "componentVersions");
+    }
+    const nc = own(m, "nonCertifications");
+    const ncKeys = Object.keys(CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS);
+    if (!exactKeys(nc, ncKeys) || !ncKeys.every((k) => nc[k] === false))
+      bad("MANIFEST", "nonCertifications");
+
+    // The runtime lifecycle.
+    const l = docs.lifecycle;
+    if (!exactKeys(l, LIFECYCLE_DOC_KEYS)) bad("LIFECYCLE", "keys");
+    if (
+      own(l, "kind") !== "CPMM_ACTIVE_WINDOW_RUNTIME_LIFECYCLE" ||
+      own(l, "version") !== 1 ||
+      own(l, "provenance") !== "RUNTIME_OBSERVATION"
+    ) {
+      bad("LIFECYCLE", "kind");
+    }
+    const run = own(l, "run");
+    if (!isRec(run) || (run.status !== "SUCCEEDED" && run.status !== "FAILED"))
+      bad("LIFECYCLE", "run");
+    const phases = own(l, "phases");
+    if (!exactKeys(phases, PHASE_KEYS) || !intOrNull(phases.decisionTimeMs))
+      bad("LIFECYCLE", "phases");
+    for (const k of ["profile", "operations", "attemptsByPurpose"])
+      if (!isRec(own(l, k))) bad("LIFECYCLE", k);
+
+    // The runtime decision state.
+    const d = docs.decisionState;
+    if (!exactKeys(d, DECISION_DOC_KEYS)) bad("DECISION_STATE", "keys");
+    if (own(d, "kind") !== "CPMM_ACTIVE_WINDOW_RUNTIME_DECISION_STATE" || own(d, "version") !== 1) {
+      bad("DECISION_STATE", "kind");
+    }
+    if (own(d, "provenance") !== "RUNTIME_OBSERVATION") bad("DECISION_STATE", "provenance");
+    const state = own(d, "state");
+    if (
+      state !== null &&
+      !(
+        exactKeys(state, STATE_KEYS) &&
+        state.kind === "CPMM_ACTIVE_WINDOW_DECISION_STATE" &&
+        state.version === 1 &&
+        isInt(state.decisionTimeMs) &&
+        state.decisionTimeMs > 0
+      )
+    ) {
+      bad("DECISION_STATE", "state");
+    }
+
+    // The section verified after capture.
+    const v = docs.verified;
+    if (!exactKeys(v, VERIFIED_KEYS)) bad("VERIFIED", "keys");
+    if (own(v, "kind") !== "CPMM_ACTIVE_WINDOW_VERIFIED_AFTER_CAPTURE" || own(v, "version") !== 1) {
+      bad("VERIFIED", "kind");
+    }
+    if (typeof own(v, "paperFlowEligibleAsOfDecision") !== "boolean")
+      bad("VERIFIED", "paperFlowEligibleAsOfDecision");
+    if (!countsValid(own(v, "counts"))) bad("VERIFIED", "counts");
+    if (!intOrNull(own(v, "decisionTimeMs"))) bad("VERIFIED", "decisionTimeMs");
+    if (schema.size > 0) return { schema: [...schema].sort(), claims: [] };
+
+    // Cross-document claims.
+    const claim = (what: string) => claims.add(`CLAIM_MISMATCH:${what}`);
+    const D = state === null ? null : (state as Record<string, unknown>).decisionTimeMs;
+    if (get(l, "phases", "decisionTimeMs") !== D || own(v, "decisionTimeMs") !== D)
+      claim("DECISION_TIME");
+    if (own(l, "runId") !== runId) claim("RUN_ID");
+    if (own(l, "outcome") !== own(m, "outcome")) claim("OUTCOME");
+    if (!same(own(l, "firstFailure"), ff)) claim("FIRST_FAILURE");
+    if (!same(own(l, "sources"), sources)) claim("SOURCES");
+    if (
+      !same(own(l, "linkedHistoryRoles"), linked) ||
+      !same(get(v, "linkage", "linkedHistoryRoles"), linked)
+    ) {
+      claim("LINKED_HISTORY_ROLES");
+    }
+    const eligible = own(m, "outcome") === "DECIDED_PAPER_FLOW_ELIGIBLE";
+    if (own(m, "paperOnlyFlowEligible") !== eligible) claim("ELIGIBILITY");
+    const vEligible = own(v, "paperFlowEligibleAsOfDecision") === true;
+    if (eligible) {
+      if (!vEligible || own(m, "counts") === null || !same(own(m, "counts"), own(v, "counts")))
+        claim("COUNTS");
+    } else if (own(m, "counts") !== null) claim("COUNTS");
+    if (!vEligible && own(v, "counts") !== null) claim("COUNTS");
+    if (vEligible && own(v, "counts") === null) claim("COUNTS");
+  } catch {
+    schema.add("SCHEMA_INVALID:UNREADABLE");
+  }
+  return { schema: [...schema].sort(), claims: [...claims].sort() };
+}
+
+// ---------------------------------------------------------------------------------------------
 // Role classifications (contract §7.4, revision 2)
 // ---------------------------------------------------------------------------------------------
 
@@ -430,7 +705,7 @@ function verifyObservationRole(
   const v = verifyCpmmObservationEvidence(dir, {
     acquisitionDir,
     ...(linked.length === 0 ? {} : { historyDirs }),
-    analysisSecrets: [...analysisSecrets],
+    ...(analysisSecrets.length === 0 ? {} : { analysisSecrets: [...analysisSecrets] }),
   });
   const findings: string[] = [];
   const src = sourceState("OBSERVATION", dir, entry.manifestSha256, v.manifestSha256);
@@ -805,6 +1080,7 @@ export function computeCpmmActiveWindowVerification(input: CpmmActiveWindowVerif
     notEvaluated = "DECISION_NOT_CAPTURED";
   } else if (!isInt(D) || D <= 0) notEvaluated = "DECISION_TIME_INVALID";
   else if (checks.some((c) => c.integrity !== "VERIFIED")) notEvaluated = "SOURCE_NOT_VERIFIED";
+  else if (input.analysisSecrets.length === 0) notEvaluated = "ANALYSIS_CREDENTIALS_NOT_SUPPLIED";
 
   let reconciliation: unknown = null;
   let paperFlow: unknown = null;
@@ -942,11 +1218,40 @@ export function sealCpmmActiveWindowResult(
     if (input.decisionState !== null && !isCpmmActiveWindowDecisionState(input.decisionState)) {
       return { ok: false, code: "DECISION_STATE_PROVENANCE_UNVERIFIED", outDir: null };
     }
-    if (!path.isAbsolute(input.projectRoot)) {
+    if (typeof input.projectRoot !== "string" || !path.isAbsolute(input.projectRoot)) {
       return { ok: false, code: "PROJECT_ROOT_INVALID", outDir: null };
     }
-    const parent = path.join(input.projectRoot, ...CPMM_ACTIVE_WINDOW_RESULT_ROOT_SEGMENTS);
-    outDir = path.join(parent, input.runId);
+    // Confinement before anything is created: one plain path component under the fixed root.
+    if (typeof input.runId !== "string" || !RUN_ID.test(input.runId)) {
+      return { ok: false, code: "RUN_ID_INVALID", outDir: null };
+    }
+    const projectRoot = path.resolve(input.projectRoot);
+    const parent = path.join(projectRoot, ...CPMM_ACTIVE_WINDOW_RESULT_ROOT_SEGMENTS);
+    const candidate = path.join(parent, input.runId);
+    const rel = path.relative(projectRoot, candidate);
+    if (
+      path.dirname(candidate) !== parent ||
+      rel.startsWith("..") ||
+      path.isAbsolute(rel) ||
+      posix(rel) !== [...CPMM_ACTIVE_WINDOW_RESULT_ROOT_SEGMENTS, input.runId].join("/")
+    ) {
+      return { ok: false, code: "OUTPUT_PATH_INVALID", outDir: null };
+    }
+    // No existing component below the project root may be a link (it could lead outside).
+    let walk = projectRoot;
+    for (const segment of [...CPMM_ACTIVE_WINDOW_RESULT_ROOT_SEGMENTS, input.runId]) {
+      walk = path.join(walk, segment);
+      let st: ReturnType<typeof lstatSync> | null = null;
+      try {
+        st = lstatSync(walk);
+      } catch {
+        st = null;
+      }
+      if (st === null) break;
+      if (st.isSymbolicLink()) return { ok: false, code: "OUTPUT_PATH_LINK", outDir: null };
+      if (!st.isDirectory()) return { ok: false, code: "OUTPUT_PATH_INVALID", outDir: null };
+    }
+    outDir = candidate;
     if (existsSync(outDir)) return { ok: false, code: "OUTPUT_EXISTS", outDir };
     const secrets = deriveEvidenceSecrets(input.credentials.urls, input.credentials.additional);
     const content: Record<string, string> = {
@@ -988,6 +1293,15 @@ export function sealCpmmActiveWindowResult(
     });
     const r = residue(manifest, CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest, secrets);
     if (r !== null) return { ok: false, code: r, outDir: null };
+    // The same schema and claim checks the verifier applies, before anything is written.
+    const checked = checkCpmmActiveWindowDocuments({
+      manifest: JSON.parse(manifest),
+      lifecycle: JSON.parse(content[CPMM_ACTIVE_WINDOW_RESULT_FILES.lifecycle]!),
+      decisionState: JSON.parse(content[CPMM_ACTIVE_WINDOW_RESULT_FILES.decisionState]!),
+      verified: JSON.parse(content[CPMM_ACTIVE_WINDOW_RESULT_FILES.verified]!),
+    });
+    const refusal = checked.schema[0] ?? checked.claims[0];
+    if (refusal !== undefined) return { ok: false, code: refusal, outDir: null };
     mkdirSync(parent, { recursive: true });
     mkdirSync(outDir);
     for (const f of CONTENT_FILES) {
@@ -1012,6 +1326,8 @@ export type CpmmActiveWindowResultStatus =
   | "INTEGRITY_FAILED"
   | "SOURCE_FAILED"
   | "DECISION_STATE_INCONSISTENT"
+  /** Valid documents that disagree with each other or with the recomputation (2414c8f review). */
+  | "CLAIMS_INCONSISTENT"
   | "RECOMPUTATION_MISMATCH"
   | "ANALYSIS_UNAVAILABLE";
 
@@ -1147,6 +1463,16 @@ export function verifyCpmmActiveWindowResult(
       }
     }
     if (codes.size > 0) return done("INTEGRITY_FAILED", manifestSha256, outcome, null);
+    // Every document's schema, then the claims they share (review of 2414c8f).
+    const documents = checkCpmmActiveWindowDocuments({
+      manifest,
+      lifecycle: docs[CPMM_ACTIVE_WINDOW_RESULT_FILES.lifecycle],
+      decisionState: docs[CPMM_ACTIVE_WINDOW_RESULT_FILES.decisionState],
+      verified: docs[CPMM_ACTIVE_WINDOW_RESULT_FILES.verified],
+    });
+    for (const c of documents.schema) codes.add(c);
+    if (codes.size > 0) return done("INTEGRITY_FAILED", manifestSha256, outcome, null);
+    for (const c of documents.claims) codes.add(c);
 
     // The role table against the outcome (§7.2), and what was supplied (§7.5).
     const roles = arr(own(manifest, "sources")) as CpmmActiveWindowSourceRole[];
@@ -1193,18 +1519,8 @@ export function verifyCpmmActiveWindowResult(
     );
     const decisionDoc = docs[CPMM_ACTIVE_WINDOW_RESULT_FILES.decisionState];
     const state = own(decisionDoc, "state") ?? null;
-    if (secrets.length === 0) {
-      codes.add("ANALYSIS_CREDENTIALS_NOT_SUPPLIED");
-      const sourceProblem = [...codes].some(
-        (c) => c.startsWith("SOURCE_") || c.startsWith("ROLE_"),
-      );
-      return done(
-        sourceProblem ? "SOURCE_FAILED" : "ANALYSIS_UNAVAILABLE",
-        manifestSha256,
-        outcome,
-        null,
-      );
-    }
+    // Every source check that needs no credentials runs either way: existence, digests,
+    // integrity, dependencies and linkage. Only the transaction analysis needs credentials.
     const { section, sourceCodes } = computeCpmmActiveWindowVerification({
       roles,
       linkedHistoryRoles: linked,
@@ -1213,8 +1529,36 @@ export function verifyCpmmActiveWindowResult(
       analysisSecrets: secrets,
     });
     for (const c of sourceCodes) codes.add(c);
+    for (const c of section.roles) {
+      if (c.integrity === "FAILED") codes.add(`ROLE_INTEGRITY_FAILED:${c.role}`);
+      if (c.replay === "MISMATCH") codes.add(`ROLE_REPLAY_MISMATCH:${c.role}`);
+    }
+    const sourceProblem = (): boolean =>
+      [...codes].some((c) => c.startsWith("SOURCE_") || c.startsWith("ROLE_"));
+    const claimProblem = (): boolean =>
+      [...codes].some((c) => c.startsWith("CLAIM_") || c === "OUTCOME_INCONSISTENT");
+    if (secrets.length === 0) {
+      codes.add("ANALYSIS_CREDENTIALS_NOT_SUPPLIED");
+      return done(
+        sourceProblem()
+          ? "SOURCE_FAILED"
+          : claimProblem()
+            ? "CLAIMS_INCONSISTENT"
+            : "ANALYSIS_UNAVAILABLE",
+        manifestSha256,
+        outcome,
+        null,
+      );
+    }
     const sealed = docs[CPMM_ACTIVE_WINDOW_RESULT_FILES.verified];
     if (JSON.stringify(sealed) !== JSON.stringify(section)) codes.add("RECOMPUTATION_MISMATCH");
+    // Eligible counts must equal the recomputation exactly.
+    if (
+      outcome === "DECIDED_PAPER_FLOW_ELIGIBLE" &&
+      !same(own(manifest, "counts"), section.counts)
+    ) {
+      codes.add("CLAIM_MISMATCH:COUNTS");
+    }
     // The decided outcomes must follow from the recomputed section and the recorded run status.
     const lifecycle = docs[CPMM_ACTIVE_WINDOW_RESULT_FILES.lifecycle];
     const runSucceeded = get(lifecycle, "run", "status") === "SUCCEEDED";
@@ -1229,15 +1573,15 @@ export function verifyCpmmActiveWindowResult(
       codes.add("OUTCOME_INCONSISTENT");
     }
     const all = [...codes];
-    const status: CpmmActiveWindowResultStatus = all.some(
-      (c) => c.startsWith("SOURCE_") || c.startsWith("ROLE_"),
-    )
+    const status: CpmmActiveWindowResultStatus = sourceProblem()
       ? "SOURCE_FAILED"
       : section.decisionStateChecks?.status === "INCONSISTENT"
         ? "DECISION_STATE_INCONSISTENT"
-        : all.length > 0
-          ? "RECOMPUTATION_MISMATCH"
-          : "VERIFIED";
+        : claimProblem()
+          ? "CLAIMS_INCONSISTENT"
+          : all.length > 0
+            ? "RECOMPUTATION_MISMATCH"
+            : "VERIFIED";
     if (section.decisionStateChecks?.status === "INCONSISTENT") {
       for (const f of section.decisionStateChecks.failures) codes.add(f);
     }

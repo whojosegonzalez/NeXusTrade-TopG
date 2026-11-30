@@ -7,7 +7,17 @@
  * decision-state consistency check at its boundary, the sealer's refusals and the verifier's
  * integrity checks. Offline guard only: temporary directories, no request, no credential file.
  */
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -42,6 +52,31 @@ const A = (
   reason: "NOT_REACHED" | "OPERATION_NOT_STARTED" | "NOT_PRODUCED" | "SEAL_FAILED",
 ): CpmmActiveWindowSourceRole => ({ role, status: "ABSENT", reason });
 const ALL4 = [P("ACQUISITION"), P("BOOTSTRAP"), P("ENUMERATION"), P("OBSERVATION")];
+const NONE4 = (): CpmmActiveWindowSourceRole[] => [
+  A("ACQUISITION", "SEAL_FAILED"),
+  A("BOOTSTRAP", "NOT_REACHED"),
+  A("ENUMERATION", "NOT_REACHED"),
+  A("OBSERVATION", "NOT_REACHED"),
+];
+/** A schema-valid runtime lifecycle whose copies agree with the manifest the sealer writes. */
+const lifecycleFor = (runId: string, outcome: string, firstFailure: unknown, note?: string) => ({
+  runId,
+  outcome,
+  firstFailure,
+  profile: note === undefined ? {} : { note },
+  run: { status: "FAILED" },
+  phases: {
+    acknowledgedAtMs: null,
+    enumerationStartedAtMs: null,
+    decisionTimeMs: null,
+    duringEnd: null,
+    captureRefusal: null,
+  },
+  operations: {},
+  attemptsByPurpose: {},
+  sources: NONE4(),
+  linkedHistoryRoles: [],
+});
 const BOTH = ["BOOTSTRAP", "ENUMERATION"] as const;
 
 // --- a synthetic decision state and loaded evidence at their boundaries ----------------------
@@ -430,7 +465,10 @@ describe("Step 7 CPMM active-window result evidence (RE01–RE08)", () => {
         A("OBSERVATION", "NOT_REACHED"),
       ],
       linkedHistoryRoles: [] as const,
-      lifecycle: { note: "ok" },
+      lifecycle: lifecycleFor("re", "ACQUISITION_NOT_REPRODUCED", {
+        phase: "ACQUISITION",
+        code: "X",
+      }),
       decisionState: null,
       verified: section,
       paperOnlyFlowEligible: false,
@@ -444,12 +482,39 @@ describe("Step 7 CPMM active-window result evidence (RE01–RE08)", () => {
       code: "DECISION_STATE_PROVENANCE_UNVERIFIED",
       outDir: null,
     });
-    const leaky = input({ lifecycle: { note: secret } });
+    const leaky = input({
+      lifecycle: lifecycleFor(
+        "re",
+        "ACQUISITION_NOT_REPRODUCED",
+        { phase: "ACQUISITION", code: "X" },
+        secret,
+      ),
+    });
     expect(sealCpmmActiveWindowResult(leaky)).toMatchObject({
       ok: false,
       code: `RESIDUAL_CREDENTIAL:${CPMM_ACTIVE_WINDOW_RESULT_FILES.lifecycle}`,
     });
     expect(readdirSync(TMP).includes(path.basename(leaky.projectRoot))).toBe(false);
+    const disagreeing = input({
+      lifecycle: lifecycleFor("re", "DECIDED_REFUSED", { phase: "ACQUISITION", code: "X" }),
+    });
+    expect(sealCpmmActiveWindowResult(disagreeing)).toEqual({
+      ok: false,
+      code: "CLAIM_MISMATCH:OUTCOME",
+      outDir: null,
+    });
+    const counted = input({ counts: { buys: 1, sells: 0, flowRatio: 1, unit: "SWAP_EVENTS" } });
+    expect(sealCpmmActiveWindowResult({ ...counted, paperOnlyFlowEligible: true })).toMatchObject({
+      ok: false,
+    });
+    const schemaless = input({ lifecycle: { note: "missing every field" } });
+    expect(sealCpmmActiveWindowResult(schemaless)).toMatchObject({
+      ok: false,
+      code: expect.stringMatching(/^SCHEMA_INVALID:LIFECYCLE:/),
+    });
+    for (const x of [disagreeing, counted, schemaless]) {
+      expect(readdirSync(TMP).includes(path.basename(x.projectRoot))).toBe(false);
+    }
     const good = input();
     const sealed = sealCpmmActiveWindowResult(good);
     expect(sealed.ok).toBe(true);
@@ -493,7 +558,10 @@ describe("Step 7 CPMM active-window result evidence (RE01–RE08)", () => {
         A("OBSERVATION", "NOT_REACHED"),
       ],
       linkedHistoryRoles: [],
-      lifecycle: { run: { status: "FAILED" } },
+      lifecycle: lifecycleFor("re", "EVIDENCE_NOT_SEALED", {
+        phase: "SEALING",
+        code: "SEAL_FAILED:ACQUISITION",
+      }),
       decisionState: null,
       verified: section,
       paperOnlyFlowEligible: false,
@@ -525,5 +593,122 @@ describe("Step 7 CPMM active-window result evidence (RE01–RE08)", () => {
     expect(v(path.join(TMP, "missing")).codes).toEqual(["MANIFEST_UNREADABLE"]);
     expect(v("relative/path").codes).toEqual(["RESULT_DIRECTORY_INVALID"]);
     expect(v(dir, null as unknown as Doc).status).toBe("ANALYSIS_UNAVAILABLE");
+  });
+
+  it("RE09: the sealer confines its output before any filesystem change (review of 2414c8f)", () => {
+    const section = computeCpmmActiveWindowVerification({
+      roles: [
+        A("ACQUISITION", "SEAL_FAILED"),
+        A("BOOTSTRAP", "NOT_REACHED"),
+        A("ENUMERATION", "NOT_REACHED"),
+        A("OBSERVATION", "NOT_REACHED"),
+      ],
+      linkedHistoryRoles: [],
+      dirs: {},
+      decisionState: null,
+      analysisSecrets: ["synthetic-secret"],
+    }).section;
+    const base = path.join(TMP, "confine");
+    mkdirSync(base);
+    const projectRoot = path.join(base, "project");
+    mkdirSync(projectRoot);
+    const input = (runId: string, over: Doc = {}) => ({
+      projectRoot,
+      runId,
+      outcome: "EVIDENCE_NOT_SEALED" as const,
+      firstFailure: { phase: "SEALING", code: "SEAL_FAILED:ACQUISITION" },
+      roles: [
+        A("ACQUISITION", "SEAL_FAILED"),
+        A("BOOTSTRAP", "NOT_REACHED"),
+        A("ENUMERATION", "NOT_REACHED"),
+        A("OBSERVATION", "NOT_REACHED"),
+      ],
+      linkedHistoryRoles: [] as const,
+      lifecycle: lifecycleFor(runId, "EVIDENCE_NOT_SEALED", {
+        phase: "SEALING",
+        code: "SEAL_FAILED:ACQUISITION",
+      }),
+      decisionState: null,
+      verified: section,
+      paperOnlyFlowEligible: false,
+      counts: null,
+      componentVersions: {},
+      credentials: { urls: ["https://h.test/"], additional: ["synthetic-secret"] },
+      ...over,
+    });
+    const tree = (d: string): string[] => {
+      const out: string[] = [];
+      const walk = (x: string, rel: string): void => {
+        for (const name of readdirSync(x).sort()) {
+          out.push(`${rel}${name}`);
+          if (lstatSync(path.join(x, name)).isDirectory())
+            walk(path.join(x, name), `${rel}${name}/`);
+        }
+      };
+      walk(d, "");
+      return out;
+    };
+    const before = tree(base);
+    for (const runId of [
+      "../../../../escaped-review",
+      "../escaped",
+      "..",
+      ".",
+      "",
+      "a/b",
+      "a\\b",
+      path.join(base, "absolute"),
+      "/absolute",
+      "C:\\absolute",
+      "x".repeat(65),
+      "-leading-dash",
+      "with space",
+    ]) {
+      const sealed = sealCpmmActiveWindowResult(input(runId));
+      expect(sealed, runId).toEqual({ ok: false, code: "RUN_ID_INVALID", outDir: null });
+    }
+    expect(sealCpmmActiveWindowResult(input(7 as unknown as string))).toMatchObject({
+      ok: false,
+      code: "RUN_ID_INVALID",
+    });
+    expect(sealCpmmActiveWindowResult(input("valid", { projectRoot: "relative" }))).toMatchObject({
+      ok: false,
+      code: "PROJECT_ROOT_INVALID",
+    });
+    expect(tree(base)).toEqual(before);
+    expect(
+      existsSync(
+        path.resolve(
+          projectRoot,
+          "data/research/cpmm-active-window-results",
+          "../../../../escaped-review",
+        ),
+      ),
+    ).toBe(false);
+    // A linked path component inside the project is refused before anything is created.
+    const outside = path.join(base, "outside");
+    mkdirSync(outside);
+    const linkedRoot = path.join(base, "linked");
+    mkdirSync(linkedRoot);
+    symlinkSync(outside, path.join(linkedRoot, "data"), "junction");
+    const linkedBefore = tree(base);
+    expect(
+      sealCpmmActiveWindowResult(input("valid-id", { projectRoot: linkedRoot })),
+    ).toMatchObject({
+      ok: false,
+      code: "OUTPUT_PATH_LINK",
+    });
+    expect(tree(base)).toEqual(linkedBefore);
+    expect(readdirSync(outside)).toEqual([]);
+    // Control: a valid run ID writes exactly the bundle under the project root.
+    const ok = sealCpmmActiveWindowResult(input("valid-id_1"));
+    expect(ok.ok).toBe(true);
+    const outDir = (ok as { outDir: string }).outDir;
+    expect(outDir).toBe(
+      path.join(projectRoot, "data", "research", "cpmm-active-window-results", "valid-id_1"),
+    );
+    expect(readdirSync(outDir).sort()).toEqual(
+      Object.values(CPMM_ACTIVE_WINDOW_RESULT_FILES).sort(),
+    );
   });
 });
