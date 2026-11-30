@@ -12580,3 +12580,12 @@ Implementation notes and limitations are in contract §13. Tests are synthetic a
 - **Freshness**: decision age ≤ 15,000 ms from the verified cutoff retrieval time, with causality first and missing timing reported explicitly.
 - **Policies**: no-target, failed-transaction, quiet-window and active-window policies stay unreviewed. The best outcome is `RECONCILED_ACTIVE_WINDOW_POLICY_PENDING`, an accounting agreement only. Quiet windows are `QUIET_WINDOW_POLICY_PENDING`.
 - **Open policy decisions**: eight, listed in contract §14 with fail-closed defaults.
+
+#### 8.38.35 Step 7 CPMM Paper-Only Active-Window Flow Policy Contract (For Review)
+
+**Status**: **Contract for independent review; documentation only.** Nothing is implemented. It authorizes no implementation, request, operator command, operator packet, credential load or live run, and every qualification, admission and completeness flag remains `false`. The full contract is in [`cpmm-paper-flow-policy-step7-contract.md`](cpmm-paper-flow-policy-step7-contract.md).
+
+- **Scope**: nonempty CPMM windows that the accepted slice 3 evaluator reconciles, where every history signature matched a successfully resolved target-pool swap, under an explicit CPMM-named `PAPER_SIMULATION` or `BACKTEST` opt-in. Quiet windows, no-target outcomes and failed transactions stay pending and blocking.
+- **Counts**: buy and sell counts of corroborated, deduplicated decoded swap events from the sealed, digest-bound transaction evidence, never from ledger ingestion totals, which are consistency checks only. The flow ratio follows the established AMM convention. No thresholds or strategy decisions are defined.
+- **Not yet exposed**: the accepted observation verifier does not expose decoded swap events. The contract proposes one additive read-only helper in that module (decision P1), or a duplicate re-derivation instead.
+- **Markers**: only `paperOnlyFlowEligible`; completeness, session identity and strategy admission stay `false`.

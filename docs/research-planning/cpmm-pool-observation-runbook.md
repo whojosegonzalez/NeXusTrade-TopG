@@ -358,3 +358,7 @@ The contract for sealing and verifying history evidence, and for linking it to o
 ## 21. Step 7 Slice 3 Contract: Bounded Window Reconciliation (For Review)
 
 The contract for reconciling one CPMM observation window against linked, verified history evidence is in [`cpmm-window-reconciliation-step7-slice3-contract.md`](cpmm-window-reconciliation-step7-slice3-contract.md) (assessment §8.38.34). Review accepted its architecture and defaults, and the isolated, unwired evaluator is accepted after independent review through `1fac369`. Nothing is wired, run or authorized by it, and there is no operator command for it.
+
+## 22. Step 7 CPMM Paper-Only Flow Policy Contract (For Review)
+
+The contract for deriving paper-only buy and sell counts from fully reconciled, nonempty CPMM windows is in [`cpmm-paper-flow-policy-step7-contract.md`](cpmm-paper-flow-policy-step7-contract.md) (assessment §8.38.35). It is documentation only and pending independent review. Nothing is implemented, wired, run or authorized by it, and there is no operator command for it.
