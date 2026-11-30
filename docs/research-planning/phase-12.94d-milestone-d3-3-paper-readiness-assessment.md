@@ -12617,3 +12617,7 @@ Implementation notes and limitations are in contract §13. Tests are synthetic a
   - an optional `--live`, exercised offline only (decision K1).
 - **Evidence classes**: valid, refused, partial, analysis-limited and invalid evidence map to fixed reports and exit codes.
 - **Eligibility**: it is printed only as verified after capture, as of D, and is never encoded in the exit code.
+
+#### 8.38.38 Step 7 CPMM Active-Window CLI Offline Rehearsal (For Review)
+
+**Status**: **Offline rehearsal prepared on branch `codex/step7-cli-rehearsal` (committed locally, not pushed).** Uses `PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1` (`cfbf15f9d5df96de1229c07d219c1f03296055d60369316e7eea3e622638b98f`), real CLI/composition/verifier paths, and synthetic dependencies only (`CL01`–`CL18` plus `RH01`–`RH05`). Runtime logic, profiles, and limits are unchanged; no live credentials, provider requests, target selection, operator packet, or live run occurred. All qualification flags remain literal `false`. See [`cpmm-active-window-cli-rehearsal-packet.md`](cpmm-active-window-cli-rehearsal-packet.md).

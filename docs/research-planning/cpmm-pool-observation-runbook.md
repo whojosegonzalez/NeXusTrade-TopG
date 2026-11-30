@@ -406,3 +406,7 @@ node backend/node_modules/tsx/dist/cli.mjs backend/src/scripts/cpmm-active-windo
 | 7    | A listener could not be removed, otherwise 0 or 2                               |
 
 Eligibility is never encoded in the exit code: read the report's "verified after capture, as of D" section (`NOT_VERIFIED` or `NOT_AVAILABLE` on invalid or limited evidence, never a positive claim; unknown manifest outcomes project to `UNKNOWN`). No answer is available at decision time.
+
+## 25. Step 7 CPMM Active-Window CLI Offline Rehearsal (Offline Only)
+
+An offline rehearsal review packet for the combined CLI under `PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1` is recorded on branch `codex/step7-cli-rehearsal` in [`cpmm-active-window-cli-rehearsal-packet.md`](cpmm-active-window-cli-rehearsal-packet.md) (assessment §8.38.38). It uses synthetic dependencies only (`CL01`–`CL18`, `RH01`–`RH05`) and leaves runtime logic, profiles, limits, wallet, and operator permissions unchanged. It authorizes no live run or operator packet.

@@ -82,6 +82,7 @@ import {
   CPMM_ACTIVE_WINDOW_DECISION_TIME_LINE,
   CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_SOURCES,
   CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_VERSIONS,
+  buildCpmmActiveWindowPlan,
   cpmmActiveWindowCliExitCode,
   cpmmActiveWindowLiveReport,
   cpmmActiveWindowVerifyReport,
@@ -1480,5 +1481,356 @@ describe("Step 7 CPMM active-window composition CLI (CL01–CL18)", () => {
       "[CPMM_ACTIVE_WINDOW_ERROR] [CLI_INVALID_ARG] unknown, malformed or positional argument",
     );
     expect(bad.stderr).not.toContain(SECRET);
+  }, 45_000);
+});
+
+describe("Step 7 CPMM active-window CLI offline rehearsal (RH01–RH05)", () => {
+  it("RH01: acquisition failure (3), observation seal failure (5) and RUN_NOT_SUCCEEDED verify (2/0)", async () => {
+    // 1. Acquisition HTTP 500 -> 0 retries, 1 attempt, 0 WS connections, ACQUISITION_NOT_REPRODUCED (3).
+    const hAcq = harness({});
+    const baseAcqFetch = hAcq.deps().fetchFn!;
+    let acqAttempts = 0;
+    const acqRes = await drive(
+      hAcq,
+      {},
+      runCpmmActiveWindowCli(
+        [...ARGS("rh-acq"), "--live"],
+        hAcq.deps({
+          fetchFn: (async (url, init) => {
+            acqAttempts++;
+            const req = JSON.parse(String(init?.body)) as RpcRequest;
+            if (req.method === "getMultipleAccounts") {
+              return new Response("upstream error", { status: 500 });
+            }
+            return baseAcqFetch(url, init);
+          }) as typeof fetch,
+        }),
+      ),
+    );
+    expect(acqAttempts).toBe(1);
+    expect(hAcq.instances).toHaveLength(0);
+    expect(acqRes.exitCode).toBe(X.PARTIAL_OR_RUN_FAILED);
+    expect(reportOf(acqRes).outcome).toBe("ACQUISITION_NOT_REPRODUCED");
+    expect(reportOf(acqRes).runtime.run.webSocketConnections).toBe(0);
+    expect(reportOf(acqRes).verifiedAfterCapture.paperOnlyFlowEligible).toBe(false);
+    expect(reportOf(acqRes).verifiedAfterCapture.counts).toBeNull();
+
+    // 2. Observation root blocked by regular file -> EVIDENCE_NOT_SEALED (5), no positive eligibility.
+    const obsRoot = freshRoot();
+    mkdirSync(path.join(obsRoot, "data", "research"), { recursive: true });
+    writeFileSync(path.join(obsRoot, "data", "research", "cpmm-observations"), "not a directory");
+    const obsSeal = await live({
+      arrivals: [{ n: 1, at: 30_000 }],
+      root: obsRoot,
+      runId: "rh-obs-seal",
+    });
+    expect(obsSeal.r.exitCode).toBe(X.SEAL_FAILED);
+    expect(reportOf(obsSeal.r).outcome).toBe("EVIDENCE_NOT_SEALED");
+    expect(reportOf(obsSeal.r).verifiedAfterCapture.paperOnlyFlowEligible).toBe("NOT_VERIFIED");
+
+    // 3. Sealed DECIDED_REFUSED with RUN_NOT_SUCCEEDED: verify exits 2 default, 0 credentialed (evidence only).
+    const dropped = await live({
+      runId: "rh-dropped",
+      arrivals: [{ n: 1, at: 30_000 }],
+      events: [{ at: E_REL + 20_000, fn: (x) => x.client.drop() }],
+    });
+    expect(dropped.r.exitCode).toBe(X.PARTIAL_OR_RUN_FAILED);
+    const vArgs = [
+      "--verify",
+      "data/research/cpmm-active-window-results/rh-dropped",
+      ...(reportOf(dropped.r).sources as Doc[])
+        .filter((s) => s.status === "PRESENT")
+        .flatMap((s) => [`--${String(s.role).toLowerCase()}-dir`, String(s.relativeDir)]),
+    ];
+    const defV = verifyDeps(dropped.h);
+    const defOut = await runCpmmActiveWindowCli(vArgs, defV.deps);
+    expect(defOut.exitCode).toBe(X.EVIDENCE_LIMITED);
+    const credV = verifyDeps(dropped.h);
+    const credOut = await runCpmmActiveWindowCli([...vArgs, "--analysis-credentials"], credV.deps);
+    expect(credOut.exitCode).toBe(X.OK);
+    expect(reportOf(credOut).verifier).toMatchObject({
+      status: "VERIFIED",
+      outcome: "DECIDED_REFUSED",
+    });
+    expect(reportOf(dropped.r).verifiedAfterCapture.refusals).toContain("RUN_NOT_SUCCEEDED");
+    expect(reportOf(credOut).runtime.runExecutionStatus).toBe("NOT_EXPOSED_BY_VERIFIER");
+    expect(reportOf(credOut).verifiedAfterCapture.refusals.length).toBeGreaterThan(0);
+    expect(reportOf(credOut).verifiedAfterCapture.refusals).not.toContain("RUN_NOT_SUCCEEDED");
+    expect(reportOf(credOut).verifiedAfterCapture.paperFlowEligibleAsOfDecision).toBe(false);
+    expect(reportOf(credOut).verifiedAfterCapture.counts).toBeNull();
+  });
+
+  it("RH02: joint request budget (30), pacing (>=2,500 ms), 22-signature cap (23rd refused) and 4-outstanding limit", async () => {
+    // (a) 23 staggered in-window arrivals (every 2,600 ms): 22 retrievals succeed, 23rd hits TRACKING_CAPACITY_REACHED;
+    // enumeration paginates at limit 20 within the shared 30-attempt budget.
+    const arrivals23: Arrival[] = Array.from({ length: 23 }, (_, i) => ({
+      n: i + 1,
+      at: 4_000 + i * 2_600,
+    }));
+    const hSat = harness({ runId: "rh-budget-23", arrivals: arrivals23 });
+    const baseSatFetch = hSat.deps().fetchFn!;
+    const fullSorted = () =>
+      [
+        ...arrivals23.map((a) => ({
+          signature: signatureOf(a.n),
+          slot: hSat.slotOf(a),
+          blockTime: Math.floor((hSat.ackAt! + a.at) / 1000) - 1,
+        })),
+        A,
+        OLDER,
+      ].sort((x, y) => y.slot - x.slot);
+    const satRes = await drive(
+      hSat,
+      { runId: "rh-budget-23", arrivals: arrivals23 },
+      runCpmmActiveWindowCli(
+        [...ARGS("rh-budget-23"), "--live"],
+        hSat.deps({
+          fetchFn: (async (url, init) => {
+            const req = JSON.parse(String(init?.body)) as RpcRequest;
+            if (
+              req.method === "getSignaturesForAddress" &&
+              "minContextSlot" in (req.params[1] as Record<string, unknown>)
+            ) {
+              const cfg = req.params[1] as Record<string, unknown>;
+              const all = fullSorted();
+              const start =
+                typeof cfg.before === "string"
+                  ? all.findIndex((x) => x.signature === cfg.before) + 1
+                  : 0;
+              hSat.used.fetch++;
+              hSat.calls.push({ ...req, at: hSat.state.now });
+              return new Response(pageResponse(req.id, all.slice(start, start + 20)), {
+                status: 200,
+              });
+            }
+            return baseSatFetch(url, init);
+          }) as typeof fetch,
+        }),
+      ),
+    );
+    expect(satRes.exitCode).toBe(X.OK);
+    const satRep = reportOf(satRes);
+    expect(satRep.outcome).toBe("DECIDED_REFUSED");
+    expect(satRep.verifiedAfterCapture.paperOnlyFlowEligible).toBe(false);
+    expect(satRep.verifiedAfterCapture.counts).toBeNull();
+    expect(satRep.runtime.run.status).toBe("SUCCEEDED");
+    expect(satRep.runtime.run.httpAttempts).toBeLessThanOrEqual(30);
+    expect(satRep.runtime.run.webSocketConnections).toBe(1);
+    const txCalls = hSat.calls.filter((c) => c.method === "getTransaction");
+    expect(txCalls).toHaveLength(22);
+    const rpcCalls = hSat.calls;
+    for (let i = 1; i < rpcCalls.length; i++) {
+      expect(rpcCalls[i]!.at - rpcCalls[i - 1]!.at).toBeGreaterThanOrEqual(2_500);
+    }
+
+    // (b) 5 simultaneous arrivals while getTransaction is stalled -> owner stops at maxOutstandingResolutions = 4.
+    const arrivals5: Arrival[] = Array.from({ length: 5 }, (_, i) => ({
+      n: i + 1,
+      at: 30_000,
+    }));
+    const hOut = harness({ runId: "rh-outstanding", arrivals: arrivals5 });
+    const baseOutFetch = hOut.deps().fetchFn!;
+    const outRes = await drive(
+      hOut,
+      { runId: "rh-outstanding", arrivals: arrivals5 },
+      runCpmmActiveWindowCli(
+        [...ARGS("rh-outstanding"), "--live"],
+        hOut.deps({
+          fetchFn: (async (url, init) => {
+            const req = JSON.parse(String(init?.body)) as RpcRequest;
+            if (req.method === "getTransaction") {
+              await new Promise<void>((resolve) => {
+                hOut.timers.setTimeout(resolve, 6_000);
+              });
+            }
+            return baseOutFetch(url, init);
+          }) as typeof fetch,
+        }),
+      ),
+    );
+    expect(outRes.exitCode).toBe(X.PARTIAL_OR_RUN_FAILED);
+    expect(reportOf(outRes).runtime.run.status).toBe("FAILED");
+    expect(reportOf(outRes).runtime.run.ownerTerminalCause).toBe("PROCESSING_OVERFLOW");
+    expect(reportOf(outRes).runtime.run.webSocketConnections).toBe(1);
+  });
+
+  it("RH03: timing boundaries — 65,000 ms warm-up, 15,000 ms freshness deadline D, 300,000 ms observation inside 365,000 ms lifetime", async () => {
+    const arrivalsStall: Arrival[] = [
+      { n: 1, at: 30_000 },
+      { n: 2, at: E_REL + 3_000 },
+      { n: 3, at: E_REL + 3_100 },
+    ];
+    const hTime = harness({ runId: "rh-freshness", arrivals: arrivalsStall });
+    const baseTimeFetch = hTime.deps().fetchFn!;
+    const res = await drive(
+      hTime,
+      { runId: "rh-freshness", arrivals: arrivalsStall },
+      runCpmmActiveWindowCli(
+        [...ARGS("rh-freshness"), "--live"],
+        hTime.deps({
+          fetchFn: (async (url, init) => {
+            const req = JSON.parse(String(init?.body)) as RpcRequest;
+            if (req.method === "getTransaction" && req.params[0] === signatureOf(3)) {
+              await new Promise<void>((resolve) => {
+                hTime.timers.setTimeout(resolve, 9_000);
+              });
+              hTime.used.fetch++;
+              hTime.calls.push({ ...req, at: hTime.state.now });
+              return new Response(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: req.id,
+                  result: txResult(
+                    signatureOf(3),
+                    SLOT + 3,
+                    Math.floor((hTime.ackAt! + 60_500) / 1000) - 1,
+                  ),
+                }),
+                { status: 200 },
+              );
+            }
+            if (
+              req.method === "getSignaturesForAddress" &&
+              "minContextSlot" in (req.params[1] as Record<string, unknown>)
+            ) {
+              hTime.used.fetch++;
+              hTime.calls.push({ ...req, at: hTime.state.now });
+              const bt = (ms: number) => Math.floor((hTime.ackAt! + ms) / 1000) - 1;
+              return new Response(
+                pageResponse(req.id, [
+                  { signature: signatureOf(3), slot: SLOT + 3, blockTime: bt(60_500) },
+                  { signature: signatureOf(2), slot: SLOT + 2, blockTime: bt(60_000) },
+                  { signature: signatureOf(1), slot: SLOT + 1, blockTime: bt(30_000) },
+                  A,
+                  OLDER,
+                ]),
+                { status: 200 },
+              );
+            }
+            return baseTimeFetch(url, init);
+          }) as typeof fetch,
+        }),
+      ),
+    );
+    const rep = reportOf(res);
+    expect(res.exitCode).toBe(X.OK);
+    expect(rep.outcome).toBe("DECIDED_REFUSED");
+    expect(rep.runtime.decisionCaptured).toBe(true);
+    expect(rep.runtime.readiness.kind).toBe("FRESHNESS_DEADLINE");
+    expect(rep.runtime.decisionTimeMs - hTime.ackAt!).toBeGreaterThanOrEqual(65_000 + 15_000);
+    expect(rep.verifiedAfterCapture.refusals.length).toBeGreaterThan(0);
+    expect(rep.verifiedAfterCapture.paperOnlyFlowEligible).toBe(false);
+    expect(rep.verifiedAfterCapture.counts).toBeNull();
+    expect(hTime.state.now - T0).toBeLessThanOrEqual(365_000);
+    expect(rep.runtime.run.webSocketConnections).toBe(1);
+  });
+
+  it("RH04: HTTP 429 causes zero retries, late activity stops cleanly, and secret-bearing payloads are redacted", async () => {
+    const arrivalsLate: Arrival[] = [
+      { n: 1, at: 30_000 },
+      { n: 2, at: E_REL + 25_000, late: true },
+    ];
+    const h429 = harness({ runId: "rh-429", arrivals: arrivalsLate });
+    const base429Fetch = h429.deps().fetchFn!;
+    let txAttempts = 0;
+    const res = await drive(
+      h429,
+      { runId: "rh-429", arrivals: arrivalsLate },
+      runCpmmActiveWindowCli(
+        [...ARGS("rh-429"), "--live"],
+        h429.deps({
+          fetchFn: (async (url, init) => {
+            const req = JSON.parse(String(init?.body)) as RpcRequest;
+            if (req.method === "getTransaction") {
+              txAttempts++;
+              return new Response(`rate limited ${RPC_URL}`, { status: 429 });
+            }
+            return base429Fetch(url, init);
+          }) as typeof fetch,
+        }),
+      ),
+    );
+    expect(txAttempts).toBe(1);
+    const rep = reportOf(res);
+    expect(res.exitCode).toBe(X.PARTIAL_OR_RUN_FAILED);
+    expect(rep.runtime.run.status).toBe("FAILED");
+    expect(rep.runtime.run.sessionStopReason).toBe("HTTP_429_RECEIVED");
+    expect(rep.runtime.run.webSocketConnections).toBe(1);
+    const text = h429.lines.join("\n");
+    for (const banned of [SECRET, HOST, "https://", "wss://"]) {
+      expect(text.includes(banned), banned).toBe(false);
+    }
+  });
+
+  it("RH05: real child-process tsx dry-run and verify execute cleanly with exact digests and no writes", async () => {
+    const tsxCli = path.join(BACKEND_DIR, "node_modules", "tsx", "dist", "cli.mjs");
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(([k]) => !/SOLANA|KEY|SECRET|TOKEN|URL/i.test(k)),
+    );
+    const run = (args: string[], cwd = BACKEND_DIR) =>
+      new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+        const child = spawn(process.execPath, [tsxCli, CLI_PATH, ...args], {
+          cwd,
+          env,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d: Buffer) => (stdout += d.toString("utf8")));
+        child.stderr.on("data", (d: Buffer) => (stderr += d.toString("utf8")));
+        child.on("close", (code) => resolve({ code, stdout, stderr }));
+      });
+
+    // Dry run from repo backend cwd writes nothing and prints the exact plan digest.
+    const dryRunId = "rh-dry-nonexistent-check";
+    const repoRoot = path.resolve(BACKEND_DIR, "..");
+    const dry = await run([
+      "--pool",
+      TARGET.poolAddress,
+      "--mint",
+      CANDIDATE,
+      "--run-id",
+      dryRunId,
+    ]);
+    expect(dry.code).toBe(X.OK);
+    expect(dry.stderr).toBe("");
+    expect(
+      existsSync(path.join(repoRoot, "data", "research", "cpmm-active-window-results", dryRunId)),
+    ).toBe(false);
+    const dryLines = dry.stdout.trim().split(/\r?\n/);
+    const planLine = dryLines.find((l) => l.startsWith('{"kind":"CPMM_ACTIVE_WINDOW_CLI_PLAN"'))!;
+    const expectedPlan = buildCpmmActiveWindowPlan({
+      mode: "DRY_RUN",
+      runId: dryRunId,
+      target: TARGET,
+      outputs: {
+        acquisition: `data/research/cpmm-acquisitions/${dryRunId}`,
+        bootstrap: `data/research/cpmm-history/${dryRunId}-bootstrap`,
+        enumeration: `data/research/cpmm-history/${dryRunId}-enumeration`,
+        observation: `data/research/cpmm-observations/${dryRunId}`,
+        result: `data/research/cpmm-active-window-results/${dryRunId}`,
+      },
+    });
+    expect(planLine).toBe(JSON.stringify(expectedPlan));
+    expect(dry.stdout).toContain(`[DRY_RUN] Plan digest (sha256): ${sha(planLine)}`);
+
+    // Child-process verify on a sealed bundle runs read-only and exits 2 without credentials.
+    const sealed = await live({ runId: "rh-child-verify", arrivals: [{ n: 1, at: 30_000 }] });
+    const absArgs = [
+      "--verify",
+      path.join(sealed.h.root, "data", "research", "cpmm-active-window-results", "rh-child-verify"),
+      ...(reportOf(sealed.r).sources as Doc[])
+        .filter((s) => s.status === "PRESENT")
+        .flatMap((s) => [
+          `--${String(s.role).toLowerCase()}-dir`,
+          path.join(sealed.h.root, ...String(s.relativeDir).split("/")),
+        ]),
+    ];
+    const verified = await run(absArgs);
+    expect(verified.code).toBe(X.EVIDENCE_LIMITED);
+    expect(verified.stderr).toBe("");
+    const verifyReport = JSON.parse(verified.stdout.trim().split(/\r?\n/).at(-1)!) as Doc;
+    expect(verifyReport.verifier.codes).toEqual(["ANALYSIS_CREDENTIALS_NOT_SUPPLIED"]);
+    expect(verifyReport.verifiedAfterCapture).toBe("NOT_AVAILABLE");
   }, 45_000);
 });
