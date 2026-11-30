@@ -1243,6 +1243,8 @@ describe("Watched-evidence handoff (offline integration)", () => {
       "backend/src/scripts/cpmm-history-evidence.test.ts",
       "backend/src/scripts/cpmm-window-reconciliation.ts",
       "backend/src/scripts/cpmm-window-reconciliation.test.ts",
+      "backend/src/scripts/cpmm-paper-flow-policy.ts",
+      "backend/src/scripts/cpmm-paper-flow-policy.test.ts",
     ];
     // The wrapper and its sequence core are pinned (compared with the pinned commit, clean).
     expect(PIN_PATHS).toContain("scripts/paper-pilot-sequence.ps1");
@@ -1386,6 +1388,15 @@ describe("Watched-evidence handoff (offline integration)", () => {
       "backend/src/scripts/cpmm-window-reconciliation.ts/extra.ts",
       "backend/src/candidate-scanner/cpmm-window-reconciliation.ts",
       "backend/src/scripts/cpmm-window-reconciliation",
+      "backend/src/scripts/cpmm-paper-flow-policy.test-support.ts",
+      "backend/src/scripts/cpmm-paper-flow-policy-cli.ts",
+      "backend/src/scripts/cpmm-paper-flow-policy.fixtures.ts",
+      "backend/src/scripts/cpmm-paper-flow-policies.ts",
+      "backend/src/scripts/cpmm-paper-flow-policy.js",
+      "backend/src/scripts/CpmmPaperFlowPolicy.ts",
+      "backend/src/scripts/cpmm-paper-flow-policy.ts/extra.ts",
+      "backend/src/candidate-scanner/cpmm-paper-flow-policy.ts",
+      "backend/src/scripts/cpmm-paper-flow-policy",
     ]) {
       expect(pinWith(`A\t${extra}`), extra).toEqual([
         `REVIEWED_RUNNER_DEPENDENCY_CHANGED:${extra}`,
