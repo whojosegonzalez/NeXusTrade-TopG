@@ -902,7 +902,7 @@ const BOOTSTRAP_PAGE = [A, OLDER];
 
 interface Scenario {
   label: string;
-  page: readonly { signature: string; slot: number; blockTime: number | null }[];
+  page: readonly { signature: string; slot: number; blockTime: number | null; err?: unknown }[];
   /** Notifications by host receipt time (each signature resolved once with a v1 swap). */
   arrivals: readonly { at: number; n: number }[];
   anchor?: "BOOTSTRAP" | "LEDGER";
@@ -1068,6 +1068,12 @@ const LATE_COMPLETION: Scenario = {
   ],
 };
 // A LEDGER_RECORD anchor on the in-window swap itself: the window cannot be covered.
+// Review of cc89292: a failed history-only record in the window (history verifies as usable).
+const FAILED_HISTORY_ONLY: Scenario = {
+  label: "failed-history-only",
+  page: [{ ...EXTRA, err: { InstructionError: [0, { Custom: 1 }] } }, rec(1), A, OLDER],
+  arrivals: ACTIVE.arrivals,
+};
 const LEDGER_ANCHORED: Scenario = {
   label: "ledger-anchored",
   page: [rec(1), A, OLDER],
@@ -1246,6 +1252,9 @@ describe("Step 7 slice 3: bounded CPMM window reconciliation", () => {
     expect(err.blocking).toEqual(
       codes("POLICY_PENDING_FAILED_TRANSACTION", "METADATA_CONFLICT_FAILURE_STATUS"),
     );
+    // Primary class: policy-pending outranks the conflict; the conflict is still listed.
+    expect(err.comparison!.policyPending).toEqual([sig1]);
+    expect(err.comparison!.conflicts).toEqual([{ signature: sig1, kind: "FAILURE_STATUS" }]);
   });
 
   it("W07: unknown positions, lateness and cross-epoch duplicates", () => {
@@ -1866,5 +1875,114 @@ describe("Step 7 slice 3: bounded CPMM window reconciliation", () => {
       ),
     );
     expect(referenced.blocking).toEqual(codes("METADATA_CONFLICT_LEDGER"));
+  });
+
+  it("W21 (review of cc89292): failed-transaction policy blockers do not depend on the primary class", async () => {
+    // Genuine: a failed history-only record; HISTORY_ONLY stays its single primary class.
+    const x = await once(FAILED_HISTORY_ONLY);
+    const l = load(x);
+    expect(l.history.verification!.usability).toEqual({ usable: true, reasons: [] });
+    const r = keep(evaluate(l));
+    expect(r.status).toBe("BLOCKED");
+    expect(r.blocking).toEqual(["HISTORY_ONLY", "POLICY_PENDING_FAILED_TRANSACTION"]);
+    expect(r.comparison!.historyOnly).toEqual([EXTRA.signature]);
+    expect(r.comparison!.policyPending).toEqual([]);
+    expect(r.comparison!.matched).toEqual([sig1]);
+  });
+
+  it("W21b (review of cc89292): a failed history record of another epoch's ledger record", () => {
+    const err = { InstructionError: [0, { Custom: 1 }] };
+    const cross = keep(
+      mutated(loaded, (c) => {
+        recordOf(c).epoch = 0;
+        historyRecordOf(c).err = err;
+      }),
+    );
+    expect(cross.blocking).toEqual(
+      codes(
+        "CROSS_EPOCH_EVIDENCE",
+        "POLICY_PENDING_FAILED_TRANSACTION",
+        "METADATA_CONFLICT_FAILURE_STATUS",
+      ),
+    );
+    expect(cross.comparison!.crossEpoch).toEqual([sig1]);
+    expect(cross.comparison!.policyPending).toEqual([]);
+    // Classification precedence is unchanged: the same failed record of this epoch, unresolved.
+    const unresolved = keep(
+      mutated(loaded, (c) => {
+        recordOf(c).disposition = "UNRESOLVED";
+        historyRecordOf(c).err = err;
+      }),
+    );
+    expect(unresolved.blocking).toEqual(
+      codes("UNRESOLVED_RECORD", "POLICY_PENDING_FAILED_TRANSACTION"),
+    );
+    expect(unresolved.comparison!.unresolved).toEqual([sig1]);
+  });
+
+  it("W22 (review of cc89292): malformed loader inputs, revoked proxies included, never throw", async () => {
+    const revoked = () => {
+      const p = Proxy.revocable([], {});
+      p.revoke();
+      return p.proxy;
+    };
+    const revokedObject = () => {
+      const p = Proxy.revocable({}, {});
+      p.revoke();
+      return p.proxy;
+    };
+    let verified = 0;
+    const hooks = { afterObservationVerification: () => void verified++ };
+    const inputs: unknown[] = [
+      { ...baseInput(active), analysisSecrets: revoked() },
+      { ...baseInput(active), historyDirs: revokedObject() },
+      revokedObject(),
+      revoked(),
+      { ...baseInput(active), analysisSecrets: new Proxy([], {}) },
+      { ...baseInput(active), analysisSecrets: "not-a-list" },
+      null,
+      42,
+    ];
+    for (const input of inputs) {
+      let l: CpmmWindowReconciliationEvidence | undefined;
+      expect(() => {
+        l = loadCpmmWindowReconciliationEvidence(input as never, hooks);
+      }).not.toThrow();
+      expect(l!.loaderFindings).toEqual(["INPUT_INVALID"]);
+      expect(Object.isFrozen(l) && Object.isFrozen(l!.observation)).toBe(true);
+      expect(l!.observation.verification).toBeNull();
+      expect(JSON.stringify(l)).not.toMatch(/revoked|TypeError|proxy/i);
+      const r = keep(evaluate(l));
+      expect(r.status).toBe("INVALID_INPUT");
+      expect(r.invalidInput).toEqual(["OPTIONS_INVALID"]);
+    }
+    // A live proxy around an otherwise valid input is refused without touching any trap.
+    let trapped = 0;
+    const live = new Proxy(baseInput(active), {
+      getOwnPropertyDescriptor: (t, k) => {
+        trapped++;
+        return Reflect.getOwnPropertyDescriptor(t, k);
+      },
+      get: (t, k) => {
+        trapped++;
+        return Reflect.get(t, k);
+      },
+    });
+    const viaProxy = loadCpmmWindowReconciliationEvidence(live, hooks);
+    expect(viaProxy.loaderFindings).toEqual(["INPUT_INVALID"]);
+    expect(trapped).toBe(0);
+    // Refused before any verification or file read.
+    expect(verified).toBe(0);
+    // Control: explicit secrets still pass through, and the genuine run still reconciles.
+    const control = loadCpmmWindowReconciliationEvidence(baseInput(active), hooks);
+    expect(verified).toBe(1);
+    expect(control.loaderFindings).toEqual([]);
+    expect(evaluate(control).status).toBe("RECONCILED_ACTIVE_WINDOW_POLICY_PENDING");
+  });
+  const baseInput = (x: Bundles) => ({
+    observationDir: x.observation,
+    acquisitionDir: x.acquisitionDir,
+    historyDirs: x.historyDirs,
+    analysisSecrets: [...ANALYSIS.analysisSecrets],
   });
 });

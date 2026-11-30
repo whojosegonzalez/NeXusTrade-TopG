@@ -200,7 +200,8 @@ function get(v: unknown, ...keys: string[]): unknown {
   return cur;
 }
 function arr(v: unknown): unknown[] | null {
-  if (!Array.isArray(v) || utilTypes.isProxy(v)) return null;
+  // isProxy first: Array.isArray throws on a revoked proxy (review of cc89292).
+  if (typeof v !== "object" || v === null || utilTypes.isProxy(v) || !Array.isArray(v)) return null;
   const out: unknown[] = [];
   for (let i = 0; i < v.length; i++) out.push(own(v, String(i)));
   return out;
@@ -333,6 +334,48 @@ export interface CpmmWindowReconciliationEvidence {
 
 const LOADED = new WeakSet<object>();
 
+/**
+ * The loader's input through own data properties only; null for anything malformed. Never throws:
+ * proxies (revoked ones included) and getters are refused before they are touched (review of
+ * cc89292), and any other exception is treated as malformed input.
+ */
+function parseLoadInput(input: unknown): {
+  readonly observationDir: string;
+  readonly acquisitionDir: string;
+  readonly enumerationDir: string;
+  readonly bootstrapDir: string | undefined;
+  readonly secretList: string[] | undefined;
+} | null {
+  try {
+    const absolute = (v: unknown): v is string => isStr(v) && path.isAbsolute(v);
+    const observationDir = own(input, "observationDir");
+    const acquisitionDir = own(input, "acquisitionDir");
+    const historyDirs = own(input, "historyDirs");
+    const enumerationDir = own(historyDirs, "enumeration");
+    const bootstrapDir = own(historyDirs, "bootstrap");
+    const secrets = own(input, "analysisSecrets");
+    const secretList = secrets === undefined ? undefined : arr(secrets);
+    if (
+      !absolute(observationDir) ||
+      !absolute(acquisitionDir) ||
+      !absolute(enumerationDir) ||
+      (bootstrapDir !== undefined && !absolute(bootstrapDir)) ||
+      (secretList !== undefined && (secretList === null || !secretList.every(isStr)))
+    ) {
+      return null;
+    }
+    return {
+      observationDir,
+      acquisitionDir,
+      enumerationDir,
+      bootstrapDir: bootstrapDir as string | undefined,
+      secretList: secretList as string[] | undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
 const windowFromEvidence = (evidence: unknown): { startMs: number; endMs: number } | null => {
   const t = get(evidence, "cutoff", "blockTimeSec");
   if (!isInt(t) || t * 1000 < CPMM_RECONCILIATION_WINDOW_MS) return null;
@@ -368,23 +411,10 @@ export function loadCpmmWindowReconciliationEvidence(
     },
     window: null,
   });
-  const absolute = (v: unknown): v is string => isStr(v) && path.isAbsolute(v);
-  const observationDir = own(input, "observationDir");
-  const acquisitionDir = own(input, "acquisitionDir");
-  const historyDirs = own(input, "historyDirs");
-  const enumerationDir = own(historyDirs, "enumeration");
-  const bootstrapDir = own(historyDirs, "bootstrap");
-  const secrets = own(input, "analysisSecrets");
-  const secretList = secrets === undefined ? undefined : arr(secrets);
-  if (
-    !absolute(observationDir) ||
-    !absolute(acquisitionDir) ||
-    !absolute(enumerationDir) ||
-    (bootstrapDir !== undefined && !absolute(bootstrapDir)) ||
-    (secretList !== undefined && (secretList === null || !secretList.every(isStr)))
-  ) {
-    return freezeLoaded(empty());
-  }
+  const parsed = parseLoadInput(input);
+  // Malformed input: refused before any verification or file read, without exception text.
+  if (parsed === null) return freezeLoaded(empty());
+  const { observationDir, acquisitionDir, enumerationDir, bootstrapDir, secretList } = parsed;
   const dirs = {
     ...(bootstrapDir === undefined ? {} : { bootstrap: bootstrapDir as string }),
     enumeration: enumerationDir,
@@ -394,9 +424,7 @@ export function loadCpmmWindowReconciliationEvidence(
   const verification = verifyCpmmObservationEvidence(observationDir, {
     acquisitionDir,
     historyDirs: dirs,
-    ...(secretList === undefined || secretList === null
-      ? {}
-      : { analysisSecrets: secretList as string[] }),
+    ...(secretList === undefined ? {} : { analysisSecrets: secretList }),
   });
   hooks?.afterObservationVerification?.();
 
@@ -1096,6 +1124,16 @@ function compare(i: CompareInput): CpmmReconciliationComparison {
   for (const s of H) {
     const r = bySig.get(s);
     const h = histBySig.get(s);
+    // History-policy blockers first, independent of the primary classification below (review of
+    // cc89292): a failed history record blocks whether it is history-only, of another epoch's
+    // ledger record or of this epoch's; a known contradiction with an INGESTED record is a
+    // conflict whatever that record's epoch.
+    const err = own(h, "err");
+    const failed = err !== null && err !== undefined;
+    if (failed) {
+      block("POLICY_PENDING_FAILED_TRANSACTION");
+      if (own(r, "disposition") === "INGESTED") conflict(s, "FAILURE_STATUS");
+    }
     if (r === undefined) {
       assign(s, "historyOnly");
       continue;
@@ -1109,16 +1147,10 @@ function compare(i: CompareInput): CpmmReconciliationComparison {
     const p = place(r);
     if (p === "UNKNOWN") assign(s, "positionUnknown");
     const disposition = own(r, "disposition");
-    const err = own(h, "err");
-    const failed = err !== null && err !== undefined;
     if (isStr(disposition) && DISPOSITION_UNRESOLVED.has(disposition)) assign(s, "unresolved");
     else if (disposition === "POLICY_PENDING") assign(s, "policyPending");
     else if (disposition !== "INGESTED") assign(s, "unresolved");
-    if (failed) {
-      assign(s, "policyPending");
-      block("POLICY_PENDING_FAILED_TRANSACTION");
-      if (disposition === "INGESTED") conflict(s, "FAILURE_STATUS");
-    }
+    if (failed) assign(s, "policyPending");
     const conflictedHere = conflicts.some((c) => c.signature === s);
     if (!known || conflictedHere) assign(s, "conflicted");
     if (disposition === "INGESTED" && p === "IN" && known && !conflictedHere && !failed) {
