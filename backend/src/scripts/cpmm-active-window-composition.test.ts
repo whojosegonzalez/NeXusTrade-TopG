@@ -1,0 +1,1838 @@
+/**
+ * Step 7: offline end-to-end tests of the CPMM active-window composition (contract
+ * docs/research-planning/cpmm-active-window-composition-step7-contract.md, matrix C01–C30).
+ *
+ * Every composed run uses the real accepted run core, session, acquisition, adapter, tracker,
+ * ledger, collector, owner, wrapper, recorder, fan-out, witnessed-history collector, sealers,
+ * verifiers, slice 3 loader and evaluator, observation helper and paper-flow policy, over a virtual
+ * clock, injected timers, a scripted in-memory fetch and a fake `ws`-like client, under the
+ * proposed composition profile. Output goes to fresh temporary directories, removed afterwards.
+ * Offline guard only: no socket, provider request, credential file, real clock or `data/`.
+ *
+ * Provenance: the fake client, pool, swap and frame fixtures and the virtual-clock harness are
+ * ported from the accepted `cpmm-pool-observation-run.test.ts` (roadmap step 3) and the v1
+ * transaction shape from `cpmm-window-reconciliation.test.ts` (slice 3); those files are unchanged.
+ */
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { createHash } from "node:crypto";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { PublicKey } from "@solana/web3.js";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { encodeBase58 } from "../providers/solana-rpc/SolanaRpcMintAccountParser.js";
+import {
+  FIXTURE_CPMM_POOL_ADDRESS,
+  FIXTURE_CPMM_TOKEN_0_VAULT,
+  FIXTURE_CPMM_TOKEN_1_VAULT,
+  createAuthoritativeCpmmSplVaultBuffer,
+  createAuthoritativeRaydiumCpmmBuffer,
+} from "../research/pilot/fixtures/AuthoritativeCpmmFixtures.js";
+import type {
+  CpmmWsClientConstructor,
+  CpmmWsClientEvent,
+  CpmmWsClientLike,
+  CpmmWsClientOptions,
+} from "../candidate-scanner/CpmmPoolWebSocketTransport.js";
+import {
+  PaperRequestSession,
+  type PaperRequestSessionTimers,
+} from "../candidate-scanner/PaperRequestSession.js";
+import {
+  CANONICAL_CPMM_AUTH_BUMP,
+  adaptRaydiumCpmmPoolState,
+} from "../candidate-scanner/RaydiumCpmmPoolStateAdapter.js";
+import {
+  CPMM_SWAP_BASE_INPUT_DISCRIMINATOR,
+  CPMM_SWAP_EVENT_DISCRIMINATOR,
+  RAYDIUM_CPMM_AUTHORITY,
+  RAYDIUM_CPMM_PROGRAM_ID,
+  SPL_TOKEN_PROGRAM_ID,
+  WSOL_MINT,
+} from "../candidate-scanner/RaydiumCpmmSwapDecoder.js";
+import { CpmmWitnessedHistoryCollector } from "../candidate-scanner/CpmmWitnessedHistory.js";
+import {
+  pageResponse,
+  scalarResponse,
+  syntheticSignature,
+  type SyntheticHistoryRecord,
+} from "../candidate-scanner/fixtures/SyntheticCpmmHistoryFixture.js";
+import { sealCpmmHistoryEvidence } from "./cpmm-history-evidence.js";
+import {
+  CPMM_EXTENDED_OBSERVATION_PROFILE_LIMITS,
+  CPMM_OBSERVATION_PROFILE_LIMITS,
+} from "./cpmm-pool-observation.js";
+import {
+  CPMM_RUN_COMPOSITION_LIMITS,
+  runCpmmPoolObservation,
+  type CpmmObservationRunComposition,
+  type CpmmObservationRunOptions,
+} from "./cpmm-pool-observation-run.js";
+import { loadCpmmWindowReconciliationEvidence } from "./cpmm-window-reconciliation.js";
+import {
+  CPMM_ACTIVE_WINDOW_CONSTANTS,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1,
+  checkCpmmActiveWindowProfile,
+  isCpmmActiveWindowDecisionState,
+  runCpmmActiveWindowComposition,
+  type CpmmActiveWindowCompositionOptions,
+  type CpmmActiveWindowCompositionResult,
+} from "./cpmm-active-window-composition.js";
+import {
+  CPMM_ACTIVE_WINDOW_RESULT_FILES,
+  checkCpmmActiveWindowDecisionState,
+  checkCpmmActiveWindowRoleTable,
+  computeCpmmActiveWindowVerification,
+  sealCpmmActiveWindowResult,
+  verifyCpmmActiveWindowResult,
+  type CpmmActiveWindowSourceRole,
+} from "./cpmm-active-window-result-evidence.js";
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures (ported from the accepted run test)
+// ---------------------------------------------------------------------------------------------
+
+/** Built at runtime: a synthetic credential value, never a real one. */
+const SECRET = ["synthetic", "window", "credential", "0123456789"].join("-");
+const HOST = "rpc.example.test";
+const RPC_URL = `https://${HOST}/?api-key=${SECRET}`;
+const STREAM_URL = `wss://${HOST}/ws?api-key=${SECRET}`;
+const ANALYSIS = [RPC_URL, SECRET];
+const VERSIONS = {
+  owner: "446eec4",
+  wrapper: "87b50b3",
+  collector: "1111111",
+  ledger: "2222222",
+  adapter: "2fd2f16",
+  decoder: "3333333",
+  session: "4444444",
+  recorder: "5de691f",
+  sanitizer: "573738f",
+};
+const HISTORY_VERSIONS = {
+  historyCollector: "1111111",
+  requestSession: "4444444",
+  acquisitionEvidence: "6666666",
+  sanitizer: "573738f",
+  historyEvidence: "7777777",
+};
+const PROFILE = PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1;
+const SUB_REQ = 1;
+const UNSUB_REQ = 2;
+const SUB = 4242;
+const OBSERVATION_MS = PROFILE.owner.observationMs;
+
+const flush = async (rounds = 8) => {
+  for (let i = 0; i < rounds; i++) await new Promise((r) => setImmediate(r));
+};
+
+const TMP = mkdtempSync(path.join(tmpdir(), "cpmm-active-window-test-"));
+afterAll(() => {
+  rmSync(TMP, { recursive: true, force: true });
+});
+let dirCounter = 0;
+const freshRoot = () => {
+  const d = path.join(TMP, `root-${++dirCounter}`);
+  mkdirSync(d);
+  return d;
+};
+
+type Cb = (err?: unknown) => void;
+class FakeClient implements CpmmWsClientLike {
+  public readonly listeners = new Map<string, ((...a: unknown[]) => void)[]>();
+  #rs = 0;
+  #binaryType = "nodebuffer";
+  constructor(
+    public readonly address: string,
+    public readonly options: CpmmWsClientOptions,
+  ) {}
+  get readyState(): number {
+    return this.#rs;
+  }
+  get binaryType(): string {
+    return this.#binaryType;
+  }
+  set binaryType(v: string) {
+    this.#binaryType = v;
+  }
+  on(event: CpmmWsClientEvent, listener: (...a: unknown[]) => void): this {
+    const ls = this.listeners.get(event) ?? [];
+    ls.push(listener);
+    this.listeners.set(event, ls);
+    return this;
+  }
+  emit(event: string, ...args: unknown[]): void {
+    const ls = this.listeners.get(event) ?? [];
+    if (event === "error" && ls.length === 0) throw args[0];
+    for (const l of [...ls]) l(...args);
+  }
+  send(_data: string, cb: Cb): void {
+    queueMicrotask(() => cb());
+  }
+  ping(data: Uint8Array, _mask: boolean, cb: Cb): void {
+    queueMicrotask(() => cb());
+    const echo = Buffer.from(data);
+    queueMicrotask(() => this.emit("pong", echo));
+  }
+  pong(_data: Uint8Array, _mask: boolean, cb: Cb): void {
+    queueMicrotask(() => cb());
+  }
+  close(): void {
+    this.#rs = 3;
+    this.emit("close", 1000, Buffer.from("bye"));
+  }
+  terminate(): void {
+    this.#rs = 2;
+  }
+  open(): void {
+    this.#rs = 1;
+    this.emit("open");
+  }
+  message(data: unknown): void {
+    this.emit("message", data, false);
+  }
+  /** An abnormal remote close (code 1006). */
+  drop(): void {
+    this.#rs = 3;
+    this.emit("close", 1006, Buffer.from(""));
+  }
+}
+
+const u64 = (v: bigint) => {
+  const b = Buffer.alloc(8);
+  b.writeBigUInt64LE(v);
+  return b;
+};
+const key = (n: number) => {
+  const b = new Uint8Array(32);
+  b[0] = 0xa0;
+  b[1] = n;
+  b[31] = 7;
+  return new PublicKey(b).toBase58();
+};
+const signatureOf = (n: number) => {
+  const b = new Uint8Array(64);
+  b[0] = 0x5a;
+  b[1] = n;
+  b[63] = 3;
+  return encodeBase58(b);
+};
+const PAYER = key(1);
+const USER_WSOL = key(4);
+const USER_TOKEN = key(5);
+const AMM_CONFIG = key(6);
+const OBSERVATION = key(7);
+const OTHER_PROGRAM = key(60);
+const CANDIDATE = "4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi";
+const ACCOUNT_SLOT = 300_000_000;
+const vault = (mint: string, raw: bigint) =>
+  createAuthoritativeCpmmSplVaultBuffer({
+    mintBase58: mint,
+    ownerBase58: RAYDIUM_CPMM_AUTHORITY,
+    rawAmount: raw,
+    state: 1,
+  });
+const ACCOUNTS = [
+  {
+    address: FIXTURE_CPMM_POOL_ADDRESS,
+    owner: RAYDIUM_CPMM_PROGRAM_ID,
+    data: createAuthoritativeRaydiumCpmmBuffer({
+      authBump: CANONICAL_CPMM_AUTH_BUMP,
+      token0MintBase58: CANDIDATE,
+      token1MintBase58: WSOL_MINT,
+      mint0Decimals: 6,
+      mint1Decimals: 9,
+      status: 0,
+      creatorFeeOn: 0,
+      enableCreatorFee: false,
+    }),
+  },
+  {
+    address: FIXTURE_CPMM_TOKEN_0_VAULT,
+    owner: SPL_TOKEN_PROGRAM_ID,
+    data: vault(CANDIDATE, 10_000_000_000n),
+  },
+  {
+    address: FIXTURE_CPMM_TOKEN_1_VAULT,
+    owner: SPL_TOKEN_PROGRAM_ID,
+    data: vault(WSOL_MINT, 50_000_000_000n),
+  },
+];
+const TARGET = { poolAddress: FIXTURE_CPMM_POOL_ADDRESS, candidateMint: CANDIDATE };
+const POOL = (() => {
+  const raw = (i: number) => ({
+    address: ACCOUNTS[i]!.address,
+    data: ACCOUNTS[i]!.data,
+    ownerProgramId: ACCOUNTS[i]!.owner,
+    slot: ACCOUNT_SLOT,
+  });
+  const r = adaptRaydiumCpmmPoolState({
+    target: TARGET,
+    poolAccount: raw(0),
+    vault0Account: raw(1),
+    vault1Account: raw(2),
+  });
+  if (!r.ok) throw new Error(`fixture refused: ${r.refusalCode}`);
+  return r;
+})();
+
+interface Ix {
+  program: string;
+  accounts: string[];
+  data: Uint8Array;
+  children?: Ix[];
+  logData?: string[];
+}
+function swapBuy(inAmount = 1_000_000_000n, outAmount = 2_500_000n): Ix {
+  const event = Buffer.concat([
+    Buffer.from(CPMM_SWAP_EVENT_DISCRIMINATOR),
+    Buffer.from(new PublicKey(POOL.poolAddress).toBytes()),
+    u64(123n),
+    u64(456n),
+    u64(inAmount),
+    u64(outAmount),
+    u64(0n),
+    u64(0n),
+    Buffer.from([1]),
+    Buffer.from(new PublicKey(WSOL_MINT).toBytes()),
+    Buffer.from(new PublicKey(POOL.candidateMint).toBytes()),
+    u64(7n),
+    u64(0n),
+    Buffer.from([0]),
+  ]);
+  const tc = (amount: bigint, decimals: number) =>
+    Buffer.concat([Buffer.from([12]), u64(amount), Buffer.from([decimals])]);
+  return {
+    program: RAYDIUM_CPMM_PROGRAM_ID,
+    accounts: [
+      PAYER,
+      RAYDIUM_CPMM_AUTHORITY,
+      AMM_CONFIG,
+      POOL.poolAddress,
+      USER_WSOL,
+      USER_TOKEN,
+      POOL.quoteVaultAddress,
+      POOL.baseVaultAddress,
+      SPL_TOKEN_PROGRAM_ID,
+      SPL_TOKEN_PROGRAM_ID,
+      WSOL_MINT,
+      POOL.candidateMint,
+      OBSERVATION,
+    ],
+    data: Buffer.concat([
+      Buffer.from(CPMM_SWAP_BASE_INPUT_DISCRIMINATOR),
+      u64(inAmount),
+      u64(outAmount - 1n),
+    ]),
+    logData: [event.toString("base64")],
+    children: [
+      {
+        program: SPL_TOKEN_PROGRAM_ID,
+        accounts: [USER_WSOL, WSOL_MINT, POOL.quoteVaultAddress, PAYER],
+        data: tc(inAmount, 9),
+      },
+      {
+        program: SPL_TOKEN_PROGRAM_ID,
+        accounts: [POOL.baseVaultAddress, POOL.candidateMint, USER_TOKEN, RAYDIUM_CPMM_AUTHORITY],
+        data: tc(outAmount, POOL.baseDecimals),
+      },
+    ],
+  };
+}
+const noTarget = (): Ix => ({ program: OTHER_PROGRAM, accounts: [PAYER], data: Buffer.from([1]) });
+const FAILED_ERR = { InstructionError: [0, { Custom: 1 }] };
+
+/** A v1 transaction result (slice 3's shape), with its own slot, block time and status. */
+function txResult(
+  sig: string,
+  slot: number,
+  blockTime: number,
+  top: Ix[] = [swapBuy()],
+  err: unknown = null,
+): unknown {
+  const keys: string[] = [PAYER];
+  const add = (k: string) => {
+    if (!keys.includes(k)) keys.push(k);
+  };
+  const collect = (ix: Ix) => {
+    add(ix.program);
+    ix.accounts.forEach(add);
+    ix.children?.forEach(collect);
+  };
+  top.forEach(collect);
+  const compile = (ix: Ix, stackHeight: number | null) => ({
+    programIdIndex: keys.indexOf(ix.program),
+    accounts: ix.accounts.map((a) => keys.indexOf(a)),
+    data: encodeBase58(ix.data),
+    stackHeight,
+  });
+  const logs: string[] = [];
+  const log = (ix: Ix, depth: number) => {
+    logs.push(`Program ${ix.program} invoke [${depth}]`);
+    for (const d of ix.logData ?? []) logs.push(`Program data: ${d}`);
+    for (const c of ix.children ?? []) log(c, depth + 1);
+    logs.push(`Program ${ix.program} consumed 1000 of 200000 compute units`);
+    logs.push(`Program ${ix.program} success`);
+  };
+  top.forEach((t) => log(t, 1));
+  return {
+    slot,
+    blockTime,
+    version: 1,
+    transaction: {
+      signatures: [sig],
+      message: {
+        header: {
+          numRequiredSignatures: 1,
+          numReadonlySignedAccounts: 0,
+          numReadonlyUnsignedAccounts: 0,
+        },
+        accountKeys: keys,
+        recentBlockhash: key(99),
+        instructions: top.map((t) => compile(t, null)),
+        transactionConfig: {
+          priorityFee: 5_000,
+          computeUnitLimit: 200_000,
+          loadedAccountsDataSizeLimit: null,
+          heapSize: null,
+        },
+      },
+    },
+    meta: {
+      err,
+      fee: 5000,
+      innerInstructions: top
+        .map((t, index) => ({
+          index,
+          instructions: (t.children ?? []).map((c) => compile(c, 2)),
+        }))
+        .filter((g) => g.instructions.length > 0),
+      loadedAddresses: { writable: [], readonly: [] },
+      logMessages: logs,
+    },
+  };
+}
+
+const enc = (v: unknown) => Buffer.from(JSON.stringify(v));
+const ackFrame = () => enc({ jsonrpc: "2.0", id: SUB_REQ, result: SUB });
+const unsubAck = () => enc({ jsonrpc: "2.0", id: UNSUB_REQ, result: true });
+const notif = (sig: string, slot: number) =>
+  enc({
+    jsonrpc: "2.0",
+    method: "logsNotification",
+    params: {
+      subscription: SUB,
+      result: {
+        context: { slot },
+        value: { signature: sig, err: null, logs: ["Program log: swap"] },
+      },
+    },
+  });
+function accountsResponse(req: RpcRequest, poolOwner?: string): Response {
+  const keys = req.params[0] as string[];
+  return Response.json({
+    jsonrpc: "2.0",
+    id: req.id,
+    result: {
+      context: { slot: ACCOUNT_SLOT, apiVersion: "2.0.0" },
+      value: keys.map((address) => {
+        const a = ACCOUNTS.find((entry) => entry.address === address)!;
+        return {
+          data: [a.data.toString("base64"), "base64"],
+          owner:
+            poolOwner !== undefined && address === FIXTURE_CPMM_POOL_ADDRESS ? poolOwner : a.owner,
+          lamports: 1,
+          executable: false,
+          rentEpoch: 0,
+          space: a.data.length,
+        };
+      }),
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scenarios and the virtual-clock driver
+// ---------------------------------------------------------------------------------------------
+
+const T0 = 1_794_829_400_000;
+const SLOT = 312_000_000;
+const S_C = SLOT + 100;
+const STEP = 250;
+const A: SyntheticHistoryRecord = {
+  signature: syntheticSignature(77),
+  slot: SLOT - 50,
+  blockTime: Math.floor(T0 / 1000) - 10,
+};
+const OLDER: SyntheticHistoryRecord = {
+  signature: syntheticSignature(78),
+  slot: SLOT - 80,
+  blockTime: Math.floor(T0 / 1000) - 40,
+};
+/** The enumeration start relative to the acknowledgement (warm-up 60 s + 5 s margin). */
+const E_REL = 65_000;
+
+interface Arrival {
+  n: number;
+  /** Notification receipt, ms after the acknowledgement. */
+  at: number;
+  /** On-chain time, ms after the acknowledgement (defaults to `at`). */
+  chainAt?: number;
+  /** Included in the enumeration page when before the cutoff (default true). */
+  inHistory?: boolean;
+  kind?: "BUY" | "NO_TARGET" | "FAILED";
+  /** Delay of its getTransaction response (virtual ms). */
+  txDelayMs?: number;
+  /** After the cutoff: a slot above S_c. */
+  late?: boolean;
+}
+interface RpcRequest {
+  readonly id: number;
+  readonly method: string;
+  readonly params: unknown[];
+}
+interface Scenario {
+  arrivals?: Arrival[];
+  /** Extra history-only records (in the page, never notified), ms after the acknowledgement. */
+  historyOnly?: { n: number; chainAt: number }[];
+  /** Drop notified signatures from the page. */
+  omitFromPage?: number[];
+  bootstrapPage?: SyntheticHistoryRecord[] | "ERROR";
+  /** Replaces the enumeration page records entirely. */
+  enumerationPage?: (h: Harness) => SyntheticHistoryRecord[];
+  pageDelayMs?: number;
+  slotStatus?: number;
+  /** getBlockTime result (seconds) from the harness. */
+  blockTime?: (h: Harness) => number;
+  /** Absolute-time events before the client exists (ms after T0). */
+  preEvents?: { at: number; fn: (h: Harness) => void }[];
+  /** Events after the acknowledgement (ms after the acknowledgement). */
+  events?: { at: number; fn: (h: Harness) => void }[];
+  noAck?: boolean;
+  acquisition?: (n: number, req: RpcRequest) => Response | undefined;
+  clock?: (h: Harness) => () => number;
+  over?: Partial<Record<keyof CpmmActiveWindowCompositionOptions, unknown>>;
+  runId?: string;
+  root?: string;
+}
+
+type Harness = ReturnType<typeof harness>;
+function harness(s: Scenario) {
+  const state = { now: T0 };
+  let nextTimer = 0;
+  const queue = new Map<number, { at: number; fn: () => void }>();
+  const calls: (RpcRequest & { at: number })[] = [];
+  const instances: FakeClient[] = [];
+  const controller = new AbortController();
+  let acquisitionCalls = 0;
+  const h = {
+    state,
+    queue,
+    calls,
+    instances,
+    root: s.root ?? freshRoot(),
+    controller,
+    clientAt: null as number | null,
+    ackAt: null as number | null,
+    cutoffBlockTime: null as number | null,
+    get client(): FakeClient {
+      return instances[0]!;
+    },
+    timers: undefined as unknown as PaperRequestSessionTimers,
+    to: async (_t: number) => {
+      void _t;
+    },
+    method: (m: string) => calls.filter((c) => c.method === m).length,
+    delay: (ms: number) =>
+      new Promise<void>((resolve) => {
+        h.timers.setTimeout(() => resolve(), ms);
+      }),
+  };
+  h.timers = {
+    setTimeout: (fn, ms) => {
+      const id = ++nextTimer;
+      queue.set(id, { at: state.now + Math.max(0, ms), fn });
+      return id;
+    },
+    clearTimeout: (handle) => {
+      queue.delete(handle as number);
+    },
+  };
+  h.to = async (t: number) => {
+    for (;;) {
+      await flush();
+      let best: [number, { at: number; fn: () => void }] | null = null;
+      for (const entry of queue) {
+        if (entry[1].at <= t && (!best || entry[1].at < best[1].at)) best = entry;
+      }
+      if (!best) break;
+      queue.delete(best[0]);
+      if (best[1].at > state.now) state.now = best[1].at;
+      best[1].fn();
+    }
+    if (t > state.now) state.now = t;
+    await flush();
+  };
+  const arrivals = s.arrivals ?? [];
+  const chainMs = (a: Arrival) => h.ackAt! + (a.chainAt ?? a.at);
+  const slotOf = (a: Arrival) => (a.late ? S_C + 50 + a.n : SLOT + a.n);
+  const btOf = (a: Arrival) => Math.floor(chainMs(a) / 1000) - 1;
+  const bySig = new Map(arrivals.map((a) => [signatureOf(a.n), a]));
+  const fetchFn = (async (_url: unknown, init?: RequestInit) => {
+    const req = JSON.parse(String(init?.body)) as RpcRequest;
+    calls.push({ ...req, at: state.now });
+    const reply = (text: string) => new Response(text, { status: 200 });
+    if (req.method === "getMultipleAccounts") {
+      const n = ++acquisitionCalls;
+      return s.acquisition?.(n, req) ?? accountsResponse(req);
+    }
+    if (req.method === "getSignaturesForAddress") {
+      const config = req.params[1] as Record<string, unknown>;
+      if (!("minContextSlot" in config)) {
+        if (s.bootstrapPage === "ERROR") {
+          return reply(
+            JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32000, message: "x" } }),
+          );
+        }
+        return reply(pageResponse(req.id, s.bootstrapPage ?? [A, OLDER]));
+      }
+      if (s.pageDelayMs !== undefined) await h.delay(s.pageDelayMs);
+      const page =
+        s.enumerationPage?.(h as Harness) ??
+        [
+          ...arrivals
+            .filter(
+              (a) =>
+                a.inHistory !== false &&
+                !a.late &&
+                !(s.omitFromPage ?? []).includes(a.n) &&
+                btOf(a) <= h.cutoffBlockTime!,
+            )
+            .map((a) => ({
+              signature: signatureOf(a.n),
+              slot: slotOf(a),
+              blockTime: btOf(a),
+              ...(a.kind === "FAILED" ? { err: FAILED_ERR } : {}),
+            })),
+          ...(s.historyOnly ?? []).map((x) => ({
+            signature: syntheticSignature(x.n),
+            slot: SLOT + x.n,
+            blockTime: Math.floor((h.ackAt! + x.chainAt) / 1000) - 1,
+          })),
+          A,
+          OLDER,
+        ].sort((x, y) => y.slot - x.slot);
+      return reply(pageResponse(req.id, page));
+    }
+    if (req.method === "getSlot") {
+      if (s.slotStatus !== undefined) return new Response("busy", { status: s.slotStatus });
+      return reply(scalarResponse(req.id, S_C));
+    }
+    if (req.method === "getBlockTime") {
+      const t = s.blockTime?.(h as Harness) ?? Math.floor(state.now / 1000) - 2;
+      h.cutoffBlockTime = t;
+      return reply(scalarResponse(req.id, t));
+    }
+    if (req.method === "getTransaction") {
+      const sig = req.params[0] as string;
+      const a = bySig.get(sig);
+      if (a === undefined) throw new Error("UNSCRIPTED_TRANSACTION");
+      if (a.txDelayMs !== undefined) await h.delay(a.txDelayMs);
+      const top = a.kind === "NO_TARGET" ? [noTarget()] : [swapBuy()];
+      const err = a.kind === "FAILED" ? FAILED_ERR : null;
+      return reply(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: txResult(sig, slotOf(a), btOf(a), top, err),
+        }),
+      );
+    }
+    throw new Error("UNSCRIPTED_REQUEST");
+  }) as unknown as typeof fetch;
+  const ctor = class extends FakeClient {
+    constructor(address: string, options: CpmmWsClientOptions) {
+      super(address, options);
+      instances.push(this);
+      h.clientAt = state.now;
+    }
+  } as unknown as CpmmWsClientConstructor;
+  const options = () =>
+    ({
+      projectRoot: h.root,
+      runId: s.runId ?? "aw-1",
+      target: { ...TARGET },
+      endpoints: { rpcUrl: RPC_URL, streamUrl: STREAM_URL },
+      secrets: [SECRET],
+      fetchFn,
+      webSocketClientConstructor: ctor,
+      clock: s.clock?.(h as Harness) ?? (() => state.now),
+      timers: h.timers,
+      signal: controller.signal,
+      componentVersions: { ...VERSIONS },
+      epoch: 1,
+      subscribeRequestId: SUB_REQ,
+      unsubscribeRequestId: UNSUB_REQ,
+      limits: PROFILE,
+      historyComponentVersions: { ...HISTORY_VERSIONS },
+      ...s.over,
+    }) as unknown as CpmmActiveWindowCompositionOptions;
+  return Object.assign(h, { options, fetchFn, ctor, arrivals, slotOf, btOf });
+}
+
+/** Drives the client side and the clock until `pending` settles. */
+async function drive<T>(h: Harness, s: Scenario, pending: Promise<T>): Promise<T> {
+  let settled = false;
+  void pending.then(
+    () => (settled = true),
+    () => (settled = true),
+  );
+  const pre = [...(s.preEvents ?? [])].sort((a, b) => a.at - b.at);
+  type Ev = { at: number; fn: () => void };
+  let timeline: Ev[] | null = null;
+  let t = h.state.now;
+  const limit = T0 + 2_000_000;
+  while (!settled && t < limit) {
+    t += STEP;
+    await h.to(t);
+    while (pre.length > 0 && T0 + pre[0]!.at <= h.state.now) pre.shift()!.fn(h);
+    if (h.instances.length > 0 && timeline === null) {
+      const c = h.client;
+      c.open();
+      await h.to(h.state.now + STEP);
+      timeline = [];
+      if (!s.noAck) {
+        c.message(ackFrame());
+        h.ackAt = h.state.now;
+        await flush();
+        for (const a of h.arrivals) {
+          timeline.push({
+            at: h.ackAt + a.at,
+            fn: () => c.message(notif(signatureOf(a.n), h.slotOf(a))),
+          });
+        }
+        for (const e of s.events ?? []) timeline.push({ at: h.ackAt + e.at, fn: () => e.fn(h) });
+      }
+      timeline.push({ at: h.clientAt! + OBSERVATION_MS, fn: () => c.message(unsubAck()) });
+      timeline.sort((x, y) => x.at - y.at);
+      t = h.state.now;
+    }
+    while (timeline !== null && timeline.length > 0 && timeline[0]!.at <= h.state.now) {
+      timeline.shift()!.fn();
+      await flush();
+    }
+  }
+  return pending;
+}
+
+const results: CpmmActiveWindowCompositionResult[] = [];
+async function compose(s: Scenario = {}) {
+  const h = harness(s);
+  const r = await drive(h, s, runCpmmActiveWindowComposition(h.options()));
+  results.push(r);
+  return { h, r };
+}
+
+const ACTIVE: Scenario = {
+  arrivals: [
+    { n: 1, at: 30_000 },
+    // After the decision and the cutoff: dispatches, completes and is received after D.
+    { n: 2, at: E_REL + 25_000, late: true },
+  ],
+};
+
+const sha = (b: string | Buffer) => createHash("sha256").update(b).digest("hex");
+const resultDir = (r: CpmmActiveWindowCompositionResult) => {
+  const seal = r.resultBundle!.seal;
+  if (!seal.ok) throw new Error("result not sealed");
+  return seal.outDir;
+};
+const abs = (h: Harness, role: CpmmActiveWindowSourceRole) =>
+  role.status === "PRESENT" ? path.join(h.root, ...role.relativeDir.split("/")) : undefined;
+const sourcesOf = (h: Harness, r: CpmmActiveWindowCompositionResult) => {
+  const out: Record<string, string> = {};
+  for (const role of r.sources) {
+    const d = abs(h, role);
+    if (d !== undefined) out[role.role.toLowerCase()] = d;
+  }
+  return out;
+};
+const verifyResult = (
+  h: Harness,
+  r: CpmmActiveWindowCompositionResult,
+  dir = resultDir(r),
+  sources = sourcesOf(h, r),
+) => verifyCpmmActiveWindowResult(dir, { sources, analysisSecrets: ANALYSIS });
+const copies: string[] = [];
+const copyDir = (dir: string) => {
+  const d = `${dir}-copy-${copies.length + 1}`;
+  cpSync(dir, d, { recursive: true });
+  copies.push(d);
+  return d;
+};
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Doc = Record<string, any>;
+const readJson = (dir: string, f: string) =>
+  JSON.parse(readFileSync(path.join(dir, f), "utf8")) as Doc;
+/** Rewrites one result file and reseals the result manifest's digests (a consistent forgery). */
+function tamper(dir: string, file: string, edit: (d: Doc) => void): string {
+  const copy = copyDir(dir);
+  const d = readJson(copy, file);
+  edit(d);
+  const text = `${JSON.stringify(d, null, 2)}\n`;
+  writeFileSync(path.join(copy, file), text);
+  if (file !== CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest) {
+    const m = readJson(copy, CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest);
+    for (const e of m.files as Doc[]) {
+      if (e.path === file) {
+        e.sha256 = sha(text);
+        e.bytes = Buffer.byteLength(text);
+      }
+    }
+    writeFileSync(
+      path.join(copy, CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest),
+      `${JSON.stringify(m, null, 2)}\n`,
+    );
+  }
+  return copy;
+}
+const editState = (dir: string, edit: (s: Doc) => void) =>
+  tamper(dir, CPMM_ACTIVE_WINDOW_RESULT_FILES.decisionState, (d) => edit(d.state as Doc));
+const callsAfter = (h: Harness, t: number) => h.calls.filter((c) => c.at > t);
+const historyCalls = (h: Harness) =>
+  h.calls.filter((c) => c.method !== "getMultipleAccounts" && c.method !== "getTransaction");
+const roleOf = (r: CpmmActiveWindowCompositionResult, role: string) =>
+  r.sources.find((x) => x.role === role)!;
+const checkOf = (r: CpmmActiveWindowCompositionResult, role: string) =>
+  r.verifiedAfterCapture!.roles.find((x) => x.role === role)!;
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+describe("Step 7 CPMM active-window composition (contract C01–C30)", () => {
+  let active: { h: Harness; r: CpmmActiveWindowCompositionResult };
+  beforeAll(async () => {
+    active = await compose(ACTIVE);
+  });
+  afterAll(() => {
+    for (const d of copies.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
+
+  it("C01: a genuine active window is decided, sealed, linked and paper-only flow eligible", () => {
+    const { h, r } = active;
+    expect(r.firstFailure).toBeNull();
+    expect(r.outcome).toBe("DECIDED_PAPER_FLOW_ELIGIBLE");
+    expect(r.paperOnlyFlowEligible).toBe(true);
+    expect(r.counts).toEqual({ buys: 1, sells: 0, flowRatio: 1, unit: "SWAP_EVENTS" });
+    expect(r.refusals).toEqual([]);
+    expect(r.run!.status).toBe("SUCCEEDED");
+    expect(r.sources.map((s) => [s.role, s.status])).toEqual([
+      ["ACQUISITION", "PRESENT"],
+      ["BOOTSTRAP", "PRESENT"],
+      ["ENUMERATION", "PRESENT"],
+      ["OBSERVATION", "PRESENT"],
+    ]);
+    expect(r.linkedHistoryRoles).toEqual(["BOOTSTRAP", "ENUMERATION"]);
+    const v = r.verifiedAfterCapture!;
+    expect(v.linkage.observation).toEqual([
+      { role: "BOOTSTRAP", status: "NO_OVERLAP" },
+      { role: "ENUMERATION", status: "LINKED" },
+    ]);
+    for (const c of v.roles) {
+      expect([c.role, c.integrity, c.replay]).toEqual([c.role, "VERIFIED", "REPRODUCED"]);
+    }
+    expect(v.decisionStateChecks!.status).toBe("CONSISTENT");
+    // Attempts: 2 acquisition, 1 bootstrap, 3 enumeration (anchor on the first page), 2 tx.
+    expect(h.method("getMultipleAccounts")).toBe(2);
+    expect(h.method("getSignaturesForAddress")).toBe(2);
+    expect(h.method("getSlot")).toBe(1);
+    expect(h.method("getBlockTime")).toBe(1);
+    expect(h.method("getTransaction")).toBe(2);
+    const verification = r.resultBundle!.verification!;
+    expect(verification.status).toBe("VERIFIED");
+    expect(verification.codes).toEqual([]);
+    // Each source binding equals that bundle's own manifest digest.
+    const m = readJson(resultDir(r), CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest);
+    expect(m.sources).toEqual(r.sources);
+    expect(r.run!.acquisitionEvidence.seal).toMatchObject({
+      manifestSha256: (roleOf(r, "ACQUISITION") as Doc).manifestSha256,
+    });
+    expect(r.run!.observationEvidence.seal).toMatchObject({
+      manifestSha256: (roleOf(r, "OBSERVATION") as Doc).manifestSha256,
+    });
+    // No credential anywhere in the written evidence or the result.
+    const scan = (dir: string): void => {
+      for (const name of readdirSync(dir)) {
+        const p = path.join(dir, name);
+        if (statSync(p).isDirectory()) scan(p);
+        else expect(readFileSync(p, "utf8").includes(SECRET), p).toBe(false);
+      }
+    };
+    scan(h.root);
+    expect(JSON.stringify(r).includes(SECRET)).toBe(false);
+  });
+
+  it("C02: D is read once, after the enumeration decided, before the freshness deadline, with the epoch open; both evaluators receive exactly D", () => {
+    const { r } = active;
+    const D = r.decision.decisionTimeMs!;
+    const state = (r.decision as Doc).state as Doc;
+    expect(r.decision.captured).toBe(true);
+    expect(state.decisionTimeMs).toBe(D);
+    expect(state.enumeration.decidedAtMs).toBeLessThanOrEqual(D);
+    expect(D - state.enumeration.cutoff.retrievedAtMs).toBeLessThanOrEqual(15_000);
+    expect(state.collectorEpoch).toMatchObject({ state: "OPEN", subscription: "ACKNOWLEDGED" });
+    expect(state.readiness).toEqual({ kind: "READY", polls: 1 });
+    const v = r.verifiedAfterCapture! as Doc;
+    expect(v.reconciliation.timing.decisionTimeMs).toBe(D);
+    expect(v.paperFlow.paperFlow.decisionTimeMs).toBe(D);
+    expect(v.decisionTimeMs).toBe(D);
+  });
+
+  it("C02b: the composition never opens, stops or listens on the session beyond what a run without it does", async () => {
+    const proto = PaperRequestSession.prototype;
+    const spies = [vi.spyOn(proto, "open"), vi.spyOn(proto, "stop"), vi.spyOn(proto, "onStop")];
+    try {
+      await compose({ arrivals: [{ n: 1, at: 30_000 }] });
+      const withComposition = spies.map((s) => s.mock.calls.length);
+      for (const s of spies) s.mockClear();
+      const h = harness({});
+      const { historyComponentVersions: _v, ...runOptions } = h.options() as Doc;
+      void _v;
+      await drive(h, {}, runCpmmPoolObservation(runOptions as CpmmObservationRunOptions));
+      expect(withComposition).toEqual(spies.map((s) => s.mock.calls.length));
+    } finally {
+      for (const s of spies) s.mockRestore();
+    }
+  });
+
+  it("C03: readiness waits for a pending in-window getTransaction, then decides and is eligible", async () => {
+    // Received during the enumeration; its retrieval queues behind the page.
+    const { r } = await compose({
+      arrivals: [
+        { n: 1, at: 30_000 },
+        { n: 2, at: E_REL + 4_000, chainAt: 60_000 },
+      ],
+    });
+    expect(r.outcome).toBe("DECIDED_PAPER_FLOW_ELIGIBLE");
+    expect(r.counts).toEqual({ buys: 2, sells: 0, flowRatio: 2, unit: "SWAP_EVENTS" });
+    const state = (r.decision as Doc).state as Doc;
+    expect(state.readiness.kind).toBe("READY");
+    expect(state.readiness.polls).toBeGreaterThan(1);
+    const tx = (state.sessionEntries as Doc[]).filter((e) => e.purpose === "CPMM_GET_TRANSACTION");
+    expect(
+      tx.every((e) => e.completedAtMs !== null && e.completedAtMs <= state.decisionTimeMs),
+    ).toBe(true);
+  });
+
+  it("C04/C28: at the freshness deadline with an in-flight in-window retrieval, D is exactly the deadline and refuses as completed after the decision", async () => {
+    const { h, r } = await compose({
+      // Both received during the enumeration; their retrievals queue behind the page, and the
+      // second is still in flight at the freshness deadline.
+      arrivals: [
+        { n: 1, at: 30_000 },
+        { n: 2, at: E_REL + 3_000, chainAt: 60_000 },
+        { n: 3, at: E_REL + 3_100, chainAt: 60_500, txDelayMs: 9_000 },
+      ],
+    });
+    const state = (r.decision as Doc).state as Doc;
+    expect(state.readiness.kind).toBe("FRESHNESS_DEADLINE");
+    expect(state.decisionTimeMs).toBe(state.enumeration.cutoff.retrievedAtMs + 15_000);
+    // The in-flight entry is captured incomplete and still passes the prefix checks (C28).
+    const inflight = (state.sessionEntries as Doc[]).filter((e) => e.completedAtMs === null);
+    expect(inflight).toHaveLength(1);
+    expect(r.verifiedAfterCapture!.decisionStateChecks!.status).toBe("CONSISTENT");
+    expect(r.outcome).toBe("DECIDED_REFUSED");
+    expect((r.verifiedAfterCapture! as Doc).reconciliation.blocking).toContain(
+      "FUTURE_DATED_EVIDENCE_TRANSACTION_COMPLETION",
+    );
+    expect(r.counts).toBeNull();
+    expect(h.method("getTransaction")).toBe(3);
+    expect(h.method("getSignaturesForAddress")).toBe(2);
+  });
+
+  it("C05: pages queued behind retrievals past the deadline: decided at the enumeration's completion, STALE_DATA, one enumeration", async () => {
+    const { h, r } = await compose({
+      arrivals: [
+        { n: 1, at: 30_000 },
+        { n: 3, at: E_REL + 2_000, chainAt: 61_000 },
+        { n: 4, at: E_REL + 2_000, chainAt: 61_500 },
+        { n: 5, at: E_REL + 2_000, chainAt: 62_000 },
+      ],
+      pageDelayMs: 6_000,
+    });
+    const state = (r.decision as Doc).state as Doc;
+    expect(state.decisionTimeMs).toBe(state.enumeration.decidedAtMs);
+    expect(state.decisionTimeMs - state.enumeration.cutoff.retrievedAtMs).toBeGreaterThan(15_000);
+    expect(r.outcome).toBe("DECIDED_REFUSED");
+    expect((r.verifiedAfterCapture! as Doc).reconciliation.blocking).toContain("STALE_DATA");
+    expect(h.method("getSlot")).toBe(1);
+    expect(h.method("getBlockTime")).toBe(1);
+  });
+
+  it("C06: a cutoff block time too early for the acknowledgement refuses as WARM_UP, with no re-enumeration", async () => {
+    const { h, r } = await compose({
+      arrivals: [{ n: 1, at: 30_000 }],
+      blockTime: (x) => Math.floor((x.ackAt! + 40_000) / 1000),
+    });
+    expect(r.outcome).toBe("DECIDED_REFUSED");
+    expect((r.verifiedAfterCapture! as Doc).reconciliation.blocking).toContain("WARM_UP");
+    expect(h.method("getSlot")).toBe(1);
+  });
+
+  it("C07: HISTORY_ONLY and NOTIFIED_NOT_IN_HISTORY refuse, with no retrieval for the history-only signature", async () => {
+    const { h, r } = await compose({
+      arrivals: [{ n: 1, at: 30_000 }],
+      historyOnly: [{ n: 80, chainAt: 31_000 }],
+      omitFromPage: [1],
+    });
+    expect(r.outcome).toBe("DECIDED_REFUSED");
+    const rec = (r.verifiedAfterCapture! as Doc).reconciliation;
+    expect(rec.blocking).toEqual(
+      expect.arrayContaining(["HISTORY_ONLY", "NOTIFIED_NOT_IN_HISTORY"]),
+    );
+    expect(
+      h.calls.filter(
+        (c) => c.method === "getTransaction" && c.params[0] === syntheticSignature(80),
+      ),
+    ).toEqual([]);
+  });
+
+  it("C08: a genuine quiet window, no-target transaction and failed transaction each refuse with their pending policy", async () => {
+    const quiet = await compose({});
+    expect(quiet.r.outcome).toBe("DECIDED_REFUSED");
+    expect((quiet.r.verifiedAfterCapture! as Doc).paperFlow.refusals).toContain(
+      "QUIET_WINDOW_POLICY_PENDING",
+    );
+    const noTarget = await compose({ arrivals: [{ n: 1, at: 30_000, kind: "NO_TARGET" }] });
+    expect(noTarget.r.outcome).toBe("DECIDED_REFUSED");
+    expect((noTarget.r.verifiedAfterCapture! as Doc).paperFlow.refusals).toContain(
+      "POLICY_PENDING_NO_TARGET_SWAP",
+    );
+    const failed = await compose({ arrivals: [{ n: 1, at: 30_000, kind: "FAILED" }] });
+    expect(failed.r.outcome).toBe("DECIDED_REFUSED");
+    expect((failed.r.verifiedAfterCapture! as Doc).paperFlow.refusals).toContain(
+      "POLICY_PENDING_FAILED_TRANSACTION",
+    );
+  });
+
+  it("C09: an empty or failed bootstrap stops before the observation; acquisition and bootstrap are present and verify alone", async () => {
+    for (const bootstrapPage of [[], "ERROR"] as ([] | "ERROR")[]) {
+      const { h, r } = await compose({ bootstrapPage });
+      expect(r.outcome).toBe("BOOTSTRAP_NOT_ANCHORED");
+      expect(h.instances).toHaveLength(0);
+      expect(h.calls.length).toBe(3);
+      expect(r.sources.map((s) => [s.role, s.status === "PRESENT" ? "PRESENT" : s.reason])).toEqual(
+        [
+          ["ACQUISITION", "PRESENT"],
+          ["BOOTSTRAP", "PRESENT"],
+          ["ENUMERATION", "NOT_REACHED"],
+          ["OBSERVATION", "NOT_REACHED"],
+        ],
+      );
+      const b = checkOf(r, "BOOTSTRAP");
+      expect([b.integrity, b.replay, b.recorded.class]).toEqual([
+        "VERIFIED",
+        "REPRODUCED",
+        "REPLAYABLE",
+      ]);
+      expect(r.verifiedAfterCapture!.refusals).toContain("NOT_EVALUATED:SOURCE_ABSENT");
+      const sources = sourcesOf(h, r);
+      expect(Object.keys(sources).sort()).toEqual(["acquisition", "bootstrap"]);
+      expect(verifyResult(h, r).status).toBe("VERIFIED");
+      // An observation directory supplied for an absent role is never read.
+      const wrong = verifyResult(h, r, resultDir(r), {
+        ...sources,
+        observation: path.join(h.root, "does-not-exist"),
+      });
+      expect(wrong.codes).toContain("SOURCE_ROLE_UNEXPECTED:OBSERVATION");
+    }
+  });
+
+  it("C10: an enumeration without the anchor is ENUMERATION_NOT_USABLE with every role present; a 429 stops the shared session; no retry", async () => {
+    const notFound = await compose({
+      arrivals: [{ n: 1, at: 30_000 }],
+      enumerationPage: () => [OLDER],
+    });
+    expect(notFound.r.outcome).toBe("ENUMERATION_NOT_USABLE");
+    expect(notFound.r.sources.every((s) => s.status === "PRESENT")).toBe(true);
+    const en = checkOf(notFound.r, "ENUMERATION");
+    expect([en.integrity, en.replay, en.recorded.class]).toEqual([
+      "VERIFIED",
+      "REPRODUCED",
+      "REPLAYABLE",
+    ]);
+    expect(notFound.r.decision.captured).toBe(false);
+    expect(notFound.h.method("getSignaturesForAddress")).toBe(2);
+    // A 429 stops the shared session (the accepted session's rule), so the observation ends too.
+    const busy = await compose({ arrivals: [{ n: 1, at: 30_000 }], slotStatus: 429 });
+    expect(busy.r.outcome).toBe("OBSERVATION_ENDED_BEFORE_DECISION");
+    expect(roleOf(busy.r, "ENUMERATION").status).toBe("PRESENT");
+    expect(busy.r.run!.session.stopReason).not.toBeNull();
+    expect(busy.h.method("getSlot")).toBe(1);
+    expect(busy.h.method("getBlockTime")).toBe(0);
+    expect(busy.r.resultBundle!.verification!.status).toBe("VERIFIED");
+  });
+
+  it("C11: cancellation in each phase gives its outcome and no dispatch after it", async () => {
+    const at = async (when: "acquisition" | "warm-up" | "enumeration" | "after-d") => {
+      const s: Scenario = { arrivals: [{ n: 1, at: 30_000 }] };
+      if (when === "acquisition") s.preEvents = [{ at: 1_000, fn: (x) => x.controller.abort() }];
+      else {
+        const rel =
+          when === "warm-up" ? 40_000 : when === "enumeration" ? E_REL + 3_000 : E_REL + 15_000;
+        s.events = [{ at: rel, fn: (x) => x.controller.abort() }];
+      }
+      const out = await compose(s);
+      const abortedAt =
+        when === "acquisition" ? T0 + 1_000 : out.h.ackAt! + (s.events![0]!.at as number);
+      return { ...out, abortedAt };
+    };
+    const acq = await at("acquisition");
+    expect(acq.r.outcome).toBe("CANCELLED_BEFORE_DECISION");
+    expect(callsAfter(acq.h, acq.abortedAt)).toEqual([]);
+    expect(roleOf(acq.r, "ACQUISITION").status).toBe("PRESENT");
+    const warm = await at("warm-up");
+    expect(warm.r.outcome).toBe("CANCELLED_BEFORE_DECISION");
+    expect(historyCalls(warm.h).filter((c) => c.at > warm.abortedAt)).toEqual([]);
+    expect(roleOf(warm.r, "ENUMERATION")).toMatchObject({
+      status: "ABSENT",
+      reason: "NOT_REACHED",
+    });
+    const en = await at("enumeration");
+    expect(en.r.outcome).toBe("CANCELLED_BEFORE_DECISION");
+    expect(callsAfter(en.h, en.abortedAt)).toEqual([]);
+    expect(roleOf(en.r, "ENUMERATION").status).toBe("PRESENT");
+    const after = await at("after-d");
+    expect(after.r.decision.captured).toBe(true);
+    expect(after.r.outcome).toBe("DECIDED_REFUSED");
+    expect(after.r.refusals).toContain("RUN_NOT_SUCCEEDED");
+    for (const x of [acq, warm, en, after]) {
+      expect(x.r.resultBundle!.verification!.status).toBe("VERIFIED");
+      expect(
+        checkCpmmActiveWindowRoleTable(x.r.outcome, x.r.sources, x.r.linkedHistoryRoles),
+      ).toEqual([]);
+    }
+    // Setup: an already-aborted signal constructs and writes nothing.
+    const h = harness({});
+    h.controller.abort();
+    const setup = await drive(h, {}, runCpmmActiveWindowComposition(h.options()));
+    expect(setup.outcome).toBe("SETUP_REFUSED");
+    expect(h.calls).toEqual([]);
+    expect(readdirSync(h.root)).toEqual([]);
+  });
+
+  it("C12: an owner failure before D ends the observation without a decision; after D the decision is refused", async () => {
+    const noAck = await compose({ noAck: true });
+    expect(noAck.r.outcome).toBe("OBSERVATION_ENDED_BEFORE_DECISION");
+    expect(roleOf(noAck.r, "ENUMERATION")).toMatchObject({
+      status: "ABSENT",
+      reason: "NOT_REACHED",
+    });
+    const dropped = await compose({
+      arrivals: [{ n: 1, at: 30_000 }],
+      events: [{ at: 40_000, fn: (x) => x.client.drop() }],
+    });
+    expect(dropped.r.outcome).toBe("OBSERVATION_ENDED_BEFORE_DECISION");
+    const late = await compose({
+      arrivals: [{ n: 1, at: 30_000 }],
+      events: [{ at: E_REL + 20_000, fn: (x) => x.client.drop() }],
+    });
+    expect(late.r.decision.captured).toBe(true);
+    expect(late.r.outcome).toBe("DECIDED_REFUSED");
+    expect(late.r.refusals).toContain("RUN_NOT_SUCCEEDED");
+    for (const x of [noAck, dropped, late]) {
+      expect(x.r.resultBundle!.verification!.status).toBe("VERIFIED");
+    }
+  });
+
+  it("C12b: a socket dropped during the readiness wait ends the hook before any capture; no decision", async () => {
+    // Two swaps received during the enumeration keep readiness waiting; the drop settles the
+    // owner, whose settlement aborts the hook signal before the freshness deadline.
+    const { r } = await compose({
+      arrivals: [
+        { n: 1, at: 30_000 },
+        { n: 2, at: E_REL + 3_000, chainAt: 60_000 },
+        { n: 3, at: E_REL + 3_100, chainAt: 60_500, txDelayMs: 9_000 },
+      ],
+      events: [{ at: E_REL + 5_500, fn: (x) => x.client.drop() }],
+    });
+    expect(r.decision.captured).toBe(false);
+    const lifecycle = readJson(resultDir(r), CPMM_ACTIVE_WINDOW_RESULT_FILES.lifecycle);
+    expect(lifecycle.phases.captureRefusal).toBeNull();
+    expect(lifecycle.phases.duringEnd).toBe("SIGNAL_ABORTED");
+    expect(r.outcome).toBe("OBSERVATION_ENDED_BEFORE_DECISION");
+    expect(r.resultBundle!.verification!.status).toBe("VERIFIED");
+  });
+
+  it("C13: the joint budget holds; existing profiles are refused unchanged before anything is constructed", async () => {
+    // The proposed profile is the extended one with exactly two changes.
+    const ext = JSON.parse(JSON.stringify(CPMM_EXTENDED_OBSERVATION_PROFILE_LIMITS)) as Doc;
+    ext.session.lifetimeMs = 365_000;
+    ext.adapter.maxTrackedSignatures = 22;
+    expect(JSON.parse(JSON.stringify(PROFILE))).toEqual(ext);
+    expect(CPMM_EXTENDED_OBSERVATION_PROFILE_LIMITS.session.lifetimeMs).toBe(350_000);
+    expect(CPMM_EXTENDED_OBSERVATION_PROFILE_LIMITS.adapter.maxTrackedSignatures).toBe(256);
+    expect(checkCpmmActiveWindowProfile(PROFILE)).toEqual([]);
+    expect(checkCpmmActiveWindowProfile(CPMM_OBSERVATION_PROFILE_LIMITS)).toEqual(
+      expect.arrayContaining(["PROFILE_INSUFFICIENT:OBSERVATION"]),
+    );
+    expect(checkCpmmActiveWindowProfile(CPMM_EXTENDED_OBSERVATION_PROFILE_LIMITS)).toEqual([
+      "PROFILE_INSUFFICIENT:LIFETIME",
+      "PROFILE_INSUFFICIENT:ALLOCATION",
+    ]);
+    for (const limits of [
+      CPMM_OBSERVATION_PROFILE_LIMITS,
+      CPMM_EXTENDED_OBSERVATION_PROFILE_LIMITS,
+    ]) {
+      const h = harness({ over: { limits } });
+      const r = await drive(h, {}, runCpmmActiveWindowComposition(h.options()));
+      expect(r.outcome).toBe("SETUP_REFUSED");
+      expect(h.calls).toEqual([]);
+      expect(h.instances).toEqual([]);
+      expect(readdirSync(h.root)).toEqual([]);
+    }
+    // 23 distinct signatures before the enumeration: the 23rd is refused for capacity, and the
+    // enumeration still has its attempts (2 + 1 + 22 + 3 = 28 of 30).
+    const arrivals: Arrival[] = Array.from({ length: 23 }, (_, i) => ({
+      n: i + 1,
+      at: 6_000 + i * 2_600,
+      inHistory: false,
+    }));
+    const { h, r } = await compose({ arrivals });
+    expect(h.method("getTransaction")).toBe(22);
+    expect(h.method("getSlot")).toBe(1);
+    expect(h.method("getBlockTime")).toBe(1);
+    expect(r.run!.session.httpAttempts).toBeLessThanOrEqual(30);
+    expect(r.outcome).toBe("DECIDED_REFUSED");
+    expect(r.paperOnlyFlowEligible).toBe(false);
+  });
+
+  it("C14: a clock fault at the decision read leaves no decision", async () => {
+    let faulted = false;
+    const { r } = await compose({
+      arrivals: [{ n: 1, at: 30_000 }],
+      clock: (x) => () => {
+        if (!faulted && (new Error().stack ?? "").includes("capture")) {
+          faulted = true;
+          throw new Error("synthetic clock fault");
+        }
+        return x.state.now;
+      },
+    });
+    expect(faulted).toBe(true);
+    expect(r.decision.captured).toBe(false);
+    expect(r.outcome).toBe("DECISION_NOT_CAPTURED");
+    expect(r.firstFailure).toEqual({ phase: "DECISION", code: "CLOCK_FAILURE" });
+  });
+
+  it("C15: only the genuine snapshot is accepted by the result sealer", () => {
+    const genuine = (active.r.decision as Doc).state as object;
+    expect(isCpmmActiveWindowDecisionState(genuine)).toBe(true);
+    const copiesOf = [
+      { ...genuine },
+      JSON.parse(JSON.stringify(genuine)) as object,
+      structuredClone(genuine),
+      Object.freeze(JSON.parse(JSON.stringify(genuine)) as object),
+      Object.assign(Object.create(Object.getPrototypeOf(genuine) as object) as object, genuine),
+    ];
+    for (const c of copiesOf) {
+      expect(isCpmmActiveWindowDecisionState(c)).toBe(false);
+      const seal = sealCpmmActiveWindowResult({
+        projectRoot: freshRoot(),
+        runId: "forged",
+        outcome: "DECIDED_REFUSED",
+        firstFailure: null,
+        roles: active.r.sources,
+        linkedHistoryRoles: active.r.linkedHistoryRoles,
+        lifecycle: {},
+        decisionState: c,
+        verified: active.r.verifiedAfterCapture!,
+        paperOnlyFlowEligible: false,
+        counts: null,
+        componentVersions: {},
+        credentials: { urls: [RPC_URL, STREAM_URL], additional: [SECRET] },
+      });
+      expect(seal).toEqual({
+        ok: false,
+        code: "DECISION_STATE_PROVENANCE_UNVERIFIED",
+        outDir: null,
+      });
+    }
+  });
+
+  it("C16: boundary-crossing changes to D or the snapshot are detected; a move inside the consistent interval is not", () => {
+    const { h, r } = active;
+    const dir = resultDir(r);
+    const state = (r.decision as Doc).state as Doc;
+    const D = state.decisionTimeMs as number;
+    const L = state.sessionLedgerLength as number;
+    const loaded = loadCpmmWindowReconciliationEvidence({
+      observationDir: sourcesOf(h, r).observation!,
+      acquisitionDir: sourcesOf(h, r).acquisition!,
+      historyDirs: {
+        bootstrap: sourcesOf(h, r).bootstrap!,
+        enumeration: sourcesOf(h, r).enumeration!,
+      },
+      analysisSecrets: ANALYSIS,
+    });
+    const sealedWindow = loaded.observation.sessionWindow as Doc[];
+    const next = sealedWindow.find((e) => e.seq === L + 1)!;
+    const lastCaptured = sealedWindow.find((e) => e.seq === L)!;
+    const receiptLate =
+      r.verifiedAfterCapture!.decisionStateChecks!.consistentDecisionInterval.upperMs!;
+    const failuresFor = (copy: string) =>
+      verifyResult(h, r, copy).recomputed!.decisionStateChecks!.failures;
+    const moved = (t: number) => failuresFor(editState(dir, (s) => (s.decisionTimeMs = t)));
+    expect(moved(next.dispatchedAtMs + 1)).toContain("DECISION_STATE_INCONSISTENT:SESSION_BRACKET");
+    expect(moved(next.completedAtMs + 1)).toContain(
+      "DECISION_STATE_INCONSISTENT:SESSION_COMPLETION",
+    );
+    expect(moved(receiptLate + 1)).toContain("DECISION_STATE_INCONSISTENT:LEDGER_FRONTIER");
+    expect(moved(lastCaptured.dispatchedAtMs - 1)).toContain(
+      "DECISION_STATE_INCONSISTENT:SESSION_BRACKET",
+    );
+    expect(moved(state.enumeration.decidedAtMs - 1)).toContain(
+      "DECISION_STATE_INCONSISTENT:ENUMERATION",
+    );
+    const receipt1 = (state.ledgerRecords as Doc[])[0]!.hostReceivedAtMs as number;
+    expect(moved(receipt1 - 1)).toContain("DECISION_STATE_INCONSISTENT:LEDGER_FRONTIER");
+    const closedAt = (loaded.observation.epochReport as Doc).closedAtMs as number;
+    expect(closedAt).toBeGreaterThan(D);
+    expect(moved(closedAt + 1)).toContain("DECISION_STATE_INCONSISTENT:COLLECTOR_EPOCH");
+    const prefix = (edit: (s: Doc) => void) => failuresFor(editState(dir, edit));
+    expect(prefix((s) => (s.sessionLedgerLength = L + 1))).toContain(
+      "DECISION_STATE_INCONSISTENT:SESSION_PREFIX",
+    );
+    expect(prefix((s) => (s.sessionLedgerLength = L - 1))).toContain(
+      "DECISION_STATE_INCONSISTENT:SESSION_PREFIX",
+    );
+    expect(prefix((s) => (s.sessionEntries as Doc[]).pop())).toContain(
+      "DECISION_STATE_INCONSISTENT:SESSION_PREFIX",
+    );
+    expect(
+      prefix((s) => (s.sessionEntries as Doc[]).push({ ...(s.sessionEntries as Doc[]).at(-1) })),
+    ).toContain("DECISION_STATE_INCONSISTENT:SESSION_PREFIX");
+    expect(prefix((s) => ((s.sessionEntries as Doc[]).at(-1)!.httpStatus = 500))).toContain(
+      "DECISION_STATE_INCONSISTENT:SESSION_COMPLETION",
+    );
+    expect(prefix((s) => (s.ledgerRecords as Doc[]).splice(0, 1))).toEqual(
+      expect.arrayContaining([
+        "DECISION_STATE_INCONSISTENT:LEDGER_FRONTIER",
+        "INGESTION_NOT_OBSERVED_AT_DECISION",
+      ]),
+    );
+    // Each forgery above is reported as a decision-state inconsistency.
+    const forged = verifyResult(
+      h,
+      r,
+      editState(dir, (s) => (s.decisionTimeMs = next.dispatchedAtMs + 1)),
+    );
+    expect(forged.status).toBe("DECISION_STATE_INCONSISTENT");
+    // Documented limitation: D moved inside the consistent interval (by far more than 1 ms)
+    // passes every check, and with the verified section rewritten too, the bundle verifies.
+    const interval = r.verifiedAfterCapture!.decisionStateChecks!.consistentDecisionInterval;
+    expect(interval.lowerMs).toBe(D);
+    expect(interval.upperMs! - D).toBeGreaterThan(1_000);
+    const inside = editState(dir, (s) => (s.decisionTimeMs = D + 1_000));
+    const rv = verifyResult(h, r, inside);
+    expect(rv.recomputed!.decisionStateChecks!.status).toBe("CONSISTENT");
+    expect(rv.recomputed!.decisionStateChecks!.consistentDecisionInterval).toEqual(interval);
+    // Not rewritten, the sealed verified section no longer matches the recomputation.
+    expect(rv.status).toBe("RECOMPUTATION_MISMATCH");
+    const rewritten = tamper(inside, CPMM_ACTIVE_WINDOW_RESULT_FILES.verified, (d) => {
+      for (const k of Object.keys(d)) delete d[k];
+      Object.assign(d, JSON.parse(JSON.stringify(rv.recomputed)));
+    });
+    expect(verifyResult(h, r, rewritten).status).toBe("VERIFIED");
+  });
+
+  it("C17: runtime files carry no eligibility, the verified file no runtime field, and re-verification is byte-identical", () => {
+    const { h, r } = active;
+    const dir = resultDir(r);
+    const lifecycle = readFileSync(
+      path.join(dir, CPMM_ACTIVE_WINDOW_RESULT_FILES.lifecycle),
+      "utf8",
+    );
+    const state = readFileSync(
+      path.join(dir, CPMM_ACTIVE_WINDOW_RESULT_FILES.decisionState),
+      "utf8",
+    );
+    for (const text of [lifecycle, state]) {
+      expect(text).not.toMatch(
+        /paperOnlyFlowEligible|paperFlowEligibleAsOfDecision|"counts"|"buys"/,
+      );
+      expect(text).toContain('"provenance": "RUNTIME_OBSERVATION"');
+    }
+    const verified = readFileSync(path.join(dir, CPMM_ACTIVE_WINDOW_RESULT_FILES.verified), "utf8");
+    expect(verified).not.toMatch(
+      /attemptsByPurpose|"phases"|"httpAttempts"|verifiedAt|evaluatedAt/,
+    );
+    const a = verifyResult(h, r);
+    const b = verifyResult(h, r);
+    expect(JSON.stringify(a.recomputed)).toBe(JSON.stringify(b.recomputed));
+    expect(`${JSON.stringify(a.recomputed, null, 2)}\n`).toBe(verified);
+  });
+
+  it("C18: with no composition, or composition: undefined, the run's bundles are byte-identical", async () => {
+    const files = async (over: Doc) => {
+      const h = harness({});
+      const { historyComponentVersions: _v, ...runOptions } = h.options() as Doc;
+      void _v;
+      const r = await drive(
+        h,
+        { arrivals: [] },
+        runCpmmPoolObservation({ ...(runOptions as CpmmObservationRunOptions), ...over }),
+      );
+      expect(r.status).toBe("SUCCEEDED");
+      const out: Record<string, string> = {};
+      const walk = (dir: string, rel: string): void => {
+        for (const name of readdirSync(dir).sort()) {
+          const p = path.join(dir, name);
+          if (statSync(p).isDirectory()) walk(p, `${rel}${name}/`);
+          else out[`${rel}${name}`] = sha(readFileSync(p));
+        }
+      };
+      walk(h.root, "");
+      return { out, r };
+    };
+    const absent = await files({});
+    const undef = await files({ composition: undefined });
+    expect(Object.keys(absent.out).length).toBeGreaterThan(10);
+    expect(undef.out).toEqual(absent.out);
+    expect(Object.keys(absent.out).some((f) => f.includes("cpmm-history"))).toBe(false);
+    // Anything other than the three functions is refused before construction.
+    const h = harness({});
+    const { historyComponentVersions: _v, ...runOptions } = h.options() as Doc;
+    void _v;
+    const bad = await runCpmmPoolObservation({
+      ...(runOptions as CpmmObservationRunOptions),
+      composition: {
+        beforeObservation: async () => "OBSERVE",
+      } as unknown as CpmmObservationRunComposition,
+    });
+    expect(bad.firstFailure).toEqual({ stage: "SETUP", code: "OPTIONS_INVALID:COMPOSITION" });
+    expect(h.calls).toEqual([]);
+  });
+
+  it("C19: static: the new modules read no environment, real clock, network or socket", () => {
+    for (const file of [
+      "./cpmm-active-window-composition.ts",
+      "./cpmm-active-window-result-evidence.ts",
+    ]) {
+      const src = readFileSync(fileURLToPath(new URL(file, import.meta.url)), "utf8");
+      const code = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`])\/\/.*$/gm, "$1");
+      for (const banned of [
+        /\bprocess\b/,
+        /\bDate\b/,
+        /\bperformance\b/,
+        /(?<![.\w])(setTimeout|setInterval|setImmediate)\s*\(/,
+        /(?<![.\w])fetch\s*\(/,
+        /\bconsole\b/,
+        /\brequire\(/,
+        /\bimport\(/,
+        /node:(net|http|https|tls|dns|child_process|os|worker_threads)/,
+        /from\s+"ws"/,
+        /\bnew\s+WebSocket\b/,
+        /RaydiumAmmV4|ExactPoolWindowReconciliationEvaluator/,
+        /\bargv\b/,
+      ]) {
+        expect(code, `${file} ${String(banned)}`).not.toMatch(banned);
+      }
+    }
+  });
+
+  it("C20: every non-certification is literal false; only paperOnlyFlowEligible may be true; no entry, order, position or wallet", () => {
+    expect(results.length).toBeGreaterThan(5);
+    for (const r of results) {
+      for (const v of Object.values(r.nonCertifications)) expect(v).toBe(false);
+      const text = JSON.stringify(r, (_k, v: unknown) => (typeof v === "bigint" ? String(v) : v));
+      expect(text).not.toMatch(
+        /"(order|orders|positions|wallet|fills|trade|trades|simulatedEntry)"\s*:/i,
+      );
+      if (r.paperOnlyFlowEligible) expect(r.outcome).toBe("DECIDED_PAPER_FLOW_ELIGIBLE");
+    }
+  });
+
+  // --- the run's bounded hooks (contract §8.3) ---------------------------------------------
+
+  const hookRun = async (composition: CpmmObservationRunComposition, s: Scenario = {}) => {
+    const h = harness(s);
+    const { historyComponentVersions: _v, ...runOptions } = h.options() as Doc;
+    void _v;
+    const r = await drive(
+      h,
+      s,
+      runCpmmPoolObservation({ ...(runOptions as CpmmObservationRunOptions), composition }),
+    );
+    return { h, r };
+  };
+  const inert = {
+    duringObservation: async () => undefined,
+    beforeObservationSeal: () => null,
+  };
+
+  it("C21: a stalled beforeObservation times out at its bound; a late settlement changes nothing and allows nothing", async () => {
+    let release: (v: "OBSERVE") => void = () => undefined;
+    let register: ((f: () => void) => void) | null = null;
+    let startedAt = 0;
+    const { h, r } = await hookRun({
+      ...inert,
+      beforeObservation: (ctx) => {
+        register = ctx.registerExchangeObserver as never;
+        startedAt = ctx.session.now();
+        return new Promise((resolve) => (release = resolve));
+      },
+    });
+    expect(r.firstFailure).toEqual({
+      stage: "STAGE_BOUNDARY",
+      code: "COMPOSITION_HOOK_TIMEOUT:BEFORE_OBSERVATION",
+    });
+    expect(h.instances).toHaveLength(0);
+    expect(r.observation.started).toBe(false);
+    expect(h.state.now - startedAt).toBeGreaterThanOrEqual(
+      CPMM_RUN_COMPOSITION_LIMITS.beforeObservationMs,
+    );
+    const before = JSON.stringify(r);
+    const calls = h.calls.length;
+    release("OBSERVE");
+    await h.to(h.state.now + 60_000);
+    expect(JSON.stringify(r)).toBe(before);
+    expect(h.calls.length).toBe(calls);
+    expect(() => register!(() => undefined)).toThrow("COMPOSITION_REGISTRATION_REFUSED");
+  });
+
+  it("C22: rejecting, throwing, invalid, double-registering and cancelled beforeObservation hooks", async () => {
+    const failed = { stage: "STAGE_BOUNDARY", code: "COMPOSITION_HOOK_FAILED:BEFORE_OBSERVATION" };
+    const cases: CpmmObservationRunComposition["beforeObservation"][] = [
+      () => Promise.reject(new Error("x")),
+      () => {
+        throw new Error("sync");
+      },
+      async () => "MAYBE" as never,
+      async (ctx) => {
+        ctx.registerExchangeObserver(() => undefined);
+        ctx.registerExchangeObserver(() => undefined);
+        return "OBSERVE";
+      },
+    ];
+    for (const beforeObservation of cases) {
+      const { r, h } = await hookRun({ ...inert, beforeObservation });
+      expect(r.firstFailure).toEqual(failed);
+      expect(h.instances).toHaveLength(0);
+    }
+    const stop = await hookRun({ ...inert, beforeObservation: async () => "STOP" });
+    expect(stop.r.firstFailure).toEqual({ stage: "STAGE_BOUNDARY", code: "COMPOSITION_STOPPED" });
+    const cancelled = await hookRun(
+      { ...inert, beforeObservation: () => new Promise(() => undefined) },
+      { preEvents: [{ at: 8_000, fn: (x) => x.controller.abort() }] },
+    );
+    expect(cancelled.r.firstFailure).toEqual({ stage: "STAGE_BOUNDARY", code: "CANCELLED" });
+  });
+
+  it("C23: a stalled duringObservation is bounded after the owner settles; late work adds no request", async () => {
+    let collector: CpmmWitnessedHistoryCollector | null = null;
+    let session: PaperRequestSession | null = null;
+    const { h, r } = await hookRun({
+      beforeObservation: async (ctx) => {
+        session = ctx.session;
+        collector = new CpmmWitnessedHistoryCollector({
+          session: ctx.session,
+          rpcUrl: RPC_URL,
+          binding: { ...TARGET },
+          pool: ctx.acquisition.adapted,
+          acquisitionContextSlot: ctx.acquisition.poolAccountSlot,
+          timers: ctx.timers,
+        });
+        ctx.registerExchangeObserver(collector.onExchangeComplete);
+        return "OBSERVE";
+      },
+      duringObservation: () => new Promise(() => undefined),
+      beforeObservationSeal: () => null,
+    });
+    expect(r.firstFailure).toEqual({
+      stage: "OBSERVATION",
+      code: "COMPOSITION_HOOK_TIMEOUT:DURING_OBSERVATION",
+    });
+    expect(r.observationEvidence.seal).toMatchObject({ ok: true });
+    const length = session!.getLedgerLength();
+    const late = await collector!.bootstrap();
+    expect(late.requests.filter((q) => q.dispatchedSeq !== null)).toEqual([]);
+    expect(session!.getLedgerLength()).toBe(length);
+    expect(h.method("getSignaturesForAddress")).toBe(0);
+    // The settle wait is bounded by the remaining lifetime when that is shorter.
+    const short = await hookRun(
+      {
+        ...inert,
+        beforeObservation: async () => "OBSERVE",
+        duringObservation: () => new Promise(() => undefined),
+      },
+      {
+        over: {
+          limits: {
+            ...PROFILE,
+            session: {
+              ...PROFILE.session,
+              lifetimeMs: PROFILE.acquisition.durationMs + 330_000 + 1_000,
+            },
+          },
+        },
+      },
+    );
+    expect(short.r.firstFailure).toEqual({
+      stage: "OBSERVATION",
+      code: "COMPOSITION_HOOK_TIMEOUT:DURING_OBSERVATION",
+    });
+    // The wait ended no later than the session's own deadline: the bound was the remaining lifetime.
+    const deadline = T0 + PROFILE.acquisition.durationMs + 330_000 + 1_000;
+    expect(short.r.session.stopReason).not.toBeNull();
+    expect(short.h.calls.every((c) => c.at <= deadline)).toBe(true);
+  });
+
+  it("C24: rejecting duringObservation, a throwing seal hook and a refused returned directory", async () => {
+    const rejecting = await hookRun({
+      ...inert,
+      beforeObservation: async () => "OBSERVE",
+      duringObservation: () => Promise.reject(new Error("x")),
+    });
+    expect(rejecting.r.firstFailure).toEqual({
+      stage: "OBSERVATION",
+      code: "COMPOSITION_HOOK_FAILED:DURING_OBSERVATION",
+    });
+    const throwing = await hookRun({
+      ...inert,
+      beforeObservation: async () => "OBSERVE",
+      beforeObservationSeal: () => {
+        throw new Error("seal hook");
+      },
+    });
+    expect(throwing.r.firstFailure).toEqual({
+      stage: "OBSERVATION_EVIDENCE",
+      code: "COMPOSITION_HOOK_FAILED:BEFORE_OBSERVATION_SEAL",
+    });
+    expect(throwing.r.observationEvidence.seal).toMatchObject({ ok: true });
+    expect(throwing.r.observationEvidence.verification!.historyLinkage).toBeUndefined();
+    const refused = await hookRun({
+      ...inert,
+      beforeObservation: async () => "OBSERVE",
+      beforeObservationSeal: () => ({ bootstrap: path.join(TMP, "no-such-history") }),
+    });
+    expect(refused.r.firstFailure?.code).toMatch(/^SEAL_FAILED:/);
+    expect(refused.r.observationEvidence.seal).toMatchObject({ ok: false });
+  });
+
+  it("C25: the owner terminating during the enumeration cancels it; nothing is dispatched afterwards", async () => {
+    const { h, r } = await compose({
+      arrivals: [{ n: 1, at: 30_000 }],
+      events: [{ at: E_REL + 3_000, fn: (x) => x.client.drop() }],
+    });
+    expect(r.outcome).toBe("OBSERVATION_ENDED_BEFORE_DECISION");
+    expect(r.decision.captured).toBe(false);
+    expect(roleOf(r, "ENUMERATION").status).toBe("PRESENT");
+    expect(r.linkedHistoryRoles).toEqual(["BOOTSTRAP", "ENUMERATION"]);
+    expect(h.method("getSignaturesForAddress")).toBe(1);
+    expect(callsAfter(h, h.ackAt! + E_REL + 3_000)).toEqual([]);
+    expect(r.resultBundle!.verification!.status).toBe("VERIFIED");
+  });
+
+  it("C26: missing, altered or swapped sources, an inconsistent role table and a contradicted absence", async () => {
+    const { h, r } = active;
+    const dir = resultDir(r);
+    const sources = sourcesOf(h, r);
+    const missing = verifyResult(h, r, dir, { ...sources, enumeration: undefined as never });
+    expect(missing.codes).toContain("SOURCE_MISSING:ENUMERATION");
+    expect(missing.status).toBe("SOURCE_FAILED");
+    const gone = verifyResult(h, r, dir, { ...sources, bootstrap: path.join(h.root, "gone") });
+    expect(gone.codes).toContain("SOURCE_MISSING:BOOTSTRAP");
+    const quiet = results.find(
+      (x) => x !== r && x.outcome === "DECIDED_REFUSED" && x.counts === null,
+    )!;
+    const other = path.join(
+      path.dirname(path.dirname(path.dirname(path.dirname(resultDir(quiet))))),
+      ...(roleOf(quiet, "OBSERVATION") as Doc).relativeDir.split("/"),
+    );
+    const swapped = verifyResult(h, r, dir, { ...sources, observation: other });
+    expect(swapped.codes).toContain("SOURCE_BINDING_MISMATCH:OBSERVATION");
+    const absent = tamper(dir, CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest, (m) => {
+      m.sources[2] = { role: "ENUMERATION", status: "ABSENT", reason: "NOT_REACHED" };
+      m.linkedHistoryRoles = [];
+      m.outcome = "OBSERVATION_ENDED_BEFORE_DECISION";
+      m.paperOnlyFlowEligible = false;
+    });
+    const { enumeration: _e, ...withoutEnumeration } = sources;
+    void _e;
+    const contradicted = verifyResult(h, r, absent, withoutEnumeration);
+    expect(contradicted.codes).toContain("ROLE_ABSENCE_CONTRADICTED:ENUMERATION");
+    const required = tamper(dir, CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest, (m) => {
+      m.sources[2] = { role: "ENUMERATION", status: "ABSENT", reason: "NOT_REACHED" };
+    });
+    expect(verifyResult(h, r, required, withoutEnumeration).codes).toContain(
+      "ROLE_TABLE_INCONSISTENT",
+    );
+  });
+
+  it("C27: integrity, replay and recorded lifecycle are classified apart", async () => {
+    // A deterministic acquisition refusal (wrong pool owner) is re-derived and reproduced.
+    const refused = await compose({
+      acquisition: (n, req) => (n === 2 ? accountsResponse(req, OTHER_PROGRAM) : undefined),
+    });
+    expect(refused.r.outcome).toBe("ACQUISITION_NOT_REPRODUCED");
+    const acq = checkOf(refused.r, "ACQUISITION");
+    expect([acq.integrity, acq.replay, acq.recorded.class]).toEqual([
+      "VERIFIED",
+      "REPRODUCED",
+      "REPLAYABLE",
+    ]);
+    // A cancellation during acquisition is recorded only, unavailable to replay, and still verifies.
+    const cancelled = await compose({
+      preEvents: [{ at: 1_000, fn: (x) => x.controller.abort() }],
+    });
+    const c = checkOf(cancelled.r, "ACQUISITION");
+    expect([c.integrity, c.replay, c.recorded.class]).toEqual([
+      "VERIFIED",
+      "UNAVAILABLE",
+      "RECORDED_ONLY",
+    ]);
+    expect(cancelled.r.resultBundle!.verification!.status).toBe("VERIFIED");
+    // An observation without analysis credentials is unavailable, never eligible.
+    const { h, r } = active;
+    const noCreds = computeCpmmActiveWindowVerification({
+      roles: r.sources,
+      linkedHistoryRoles: r.linkedHistoryRoles,
+      dirs: Object.fromEntries(r.sources.map((s) => [s.role, abs(h, s)!])),
+      decisionState: (r.decision as Doc).state,
+      analysisSecrets: [],
+    });
+    const obs = noCreds.section.roles.find((x) => x.role === "OBSERVATION")!;
+    expect(obs.replay).toBe("UNAVAILABLE");
+    expect(noCreds.section.paperFlowEligibleAsOfDecision).toBe(false);
+    expect(verifyCpmmActiveWindowResult(resultDir(r), { sources: sourcesOf(h, r) }).status).toBe(
+      "ANALYSIS_UNAVAILABLE",
+    );
+  });
+
+  it("C28: a reordered or truncated sealed session window is refused by the prefix check", () => {
+    const { h, r } = active;
+    const s = sourcesOf(h, r);
+    const loaded = JSON.parse(
+      JSON.stringify(
+        loadCpmmWindowReconciliationEvidence({
+          observationDir: s.observation!,
+          acquisitionDir: s.acquisition!,
+          historyDirs: { bootstrap: s.bootstrap!, enumeration: s.enumeration! },
+          analysisSecrets: ANALYSIS,
+        }),
+      ),
+    ) as Doc;
+    const state = (r.decision as Doc).state;
+    const matched = (r.verifiedAfterCapture! as Doc).reconciliation.comparison.matched as string[];
+    expect(checkCpmmActiveWindowDecisionState(state, loaded, matched).status).toBe("CONSISTENT");
+    const reordered = JSON.parse(JSON.stringify(loaded)) as Doc;
+    (reordered.observation.sessionWindow as Doc[]).reverse();
+    expect(checkCpmmActiveWindowDecisionState(state, reordered, matched).failures).toContain(
+      "DECISION_STATE_INCONSISTENT:SESSION_PREFIX",
+    );
+    const truncated = JSON.parse(JSON.stringify(loaded)) as Doc;
+    (truncated.observation.sessionWindow as Doc[]).splice(1);
+    expect(checkCpmmActiveWindowDecisionState(state, truncated, matched).failures).toContain(
+      "DECISION_STATE_INCONSISTENT:SESSION_PREFIX",
+    );
+  });
+
+  it("C29: a started bootstrap with zero requests is sealed and present; a usage refusal is not started", async () => {
+    // Cancelled during the lane's pacing wait before the bootstrap page.
+    const { h, r } = await compose({ preEvents: [{ at: 3_500, fn: (x) => x.controller.abort() }] });
+    expect(r.outcome).toBe("CANCELLED_BEFORE_DECISION");
+    expect(h.method("getSignaturesForAddress")).toBe(0);
+    expect(roleOf(r, "BOOTSTRAP").status).toBe("PRESENT");
+    const b = checkOf(r, "BOOTSTRAP");
+    expect(b.integrity).toBe("VERIFIED");
+    expect(b.recorded.class).toBe("RECORDED_ONLY");
+    // Nothing replayable was recorded: unavailable, never a contradiction.
+    expect(b.replay).toBe("UNAVAILABLE");
+    expect(r.resultBundle!.verification!.status).toBe("VERIFIED");
+    // A usage refusal (the second bootstrap call) has no inputs or ledger and cannot be sealed.
+    const session = new PaperRequestSession({
+      executionContext: "PAPER_SIMULATION",
+      fetchFn: (() => Promise.reject(new Error("offline"))) as unknown as typeof fetch,
+      limits: {
+        lifetimeMs: 60_000,
+        maxHttpAttempts: 30,
+        requestTimeoutMs: 1_000,
+        lanes: { ...PROFILE.session.lanes },
+      },
+      clock: () => T0,
+      timers: h.timers,
+      onExchangeComplete: () => undefined,
+    });
+    const collector = new CpmmWitnessedHistoryCollector({
+      session,
+      rpcUrl: RPC_URL,
+      binding: { ...TARGET },
+      pool: POOL,
+      acquisitionContextSlot: ACCOUNT_SLOT,
+      timers: h.timers,
+    });
+    void collector.bootstrap();
+    const usage = await collector.bootstrap();
+    expect(usage.outcome).toBe("OPERATION_IN_PROGRESS");
+    expect([usage.inputs, usage.ledger]).toEqual([null, null]);
+    const seal = sealCpmmHistoryEvidence({
+      projectRoot: freshRoot(),
+      bundleId: "usage",
+      operation: "BOOTSTRAP",
+      result: usage,
+      acquisitionDir: sourcesOf(active.h, active.r).acquisition!,
+      sessionLimits: {
+        lifetimeMs: 60_000,
+        maxHttpAttempts: 2,
+        requestTimeoutMs: 1_000,
+        solanaRpc: { ...PROFILE.session.lanes.SOLANA_RPC },
+      },
+      componentVersions: { ...HISTORY_VERSIONS },
+      stopReasonAfterDecision: null,
+      credentials: { urls: [RPC_URL], additional: [SECRET] },
+    });
+    expect(seal).toMatchObject({ ok: false, code: "USAGE_REFUSAL" });
+    session.stop("TEST_DONE");
+  });
+
+  it("C30: a throwing seal hook after a decision leaves a truthful, verified, unlinked refusal that cannot be upgraded", async () => {
+    const { h, r } = await compose({
+      ...ACTIVE,
+      over: {
+        testSeams: {
+          beforeObservationSeal: () => {
+            throw new Error("seal hook");
+          },
+        },
+      },
+    });
+    expect(r.decision.captured).toBe(true);
+    expect(r.sources.every((s) => s.status === "PRESENT")).toBe(true);
+    expect(r.linkedHistoryRoles).toEqual([]);
+    expect(r.run!.observationEvidence.verification!.historyLinkage).toBeUndefined();
+    expect(r.outcome).toBe("DECIDED_REFUSED");
+    expect(r.refusals).toContain("NOT_EVALUATED:OBSERVATION_NOT_LINKED");
+    expect(r.paperOnlyFlowEligible).toBe(false);
+    expect(r.counts).toBeNull();
+    expect(verifyResult(h, r).status).toBe("VERIFIED");
+    const upgraded = tamper(resultDir(r), CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest, (m) => {
+      m.outcome = "DECIDED_PAPER_FLOW_ELIGIBLE";
+      m.paperOnlyFlowEligible = true;
+    });
+    expect(verifyResult(h, r, upgraded).codes).toContain("ROLE_TABLE_INCONSISTENT");
+    expect(existsSync(resultDir(r))).toBe(true);
+    expect(CPMM_ACTIVE_WINDOW_CONSTANTS.decisionPollMs).toBe(100);
+  });
+});

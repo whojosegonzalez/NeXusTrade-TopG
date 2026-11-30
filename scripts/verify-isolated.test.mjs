@@ -44,6 +44,8 @@ test("the CPMM script suites are an explicit, guarded offline selection with env
   const { default: config } = await import("./vitest.cpmm-scripts.config.ts");
   assert.equal(config.envDir, false);
   assert.deepEqual(config.test.include, [
+    "src/scripts/cpmm-active-window-composition.test.ts",
+    "src/scripts/cpmm-active-window-result-evidence.test.ts",
     "src/scripts/cpmm-pool-acquisition-evidence.test.ts",
     "src/scripts/cpmm-history-evidence.test.ts",
     "src/scripts/cpmm-paper-flow-policy.test.ts",

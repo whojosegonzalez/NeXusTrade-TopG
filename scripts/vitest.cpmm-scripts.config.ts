@@ -3,8 +3,8 @@ import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
 /**
- * Explicit offline selection for isolated verification: the CPMM evidence, acquisition, history
- * evidence, paper-flow policy, activity check, observation, retrospective, window reconciliation
+ * Explicit offline selection for isolated verification: the CPMM active-window composition, evidence,
+ * acquisition, history evidence, paper-flow policy, activity check, observation, retrospective, window reconciliation
  * and credential-sanitizer script suites. No glob widens the selection, no environment file is loaded
  * (envDir: false), and the offline guard refuses external requests and real credential-file reads
  * (loopback only).
@@ -16,6 +16,8 @@ export default defineConfig({
   cacheDir: "../node_modules/.cache/cpmm-scripts",
   test: {
     include: [
+      "src/scripts/cpmm-active-window-composition.test.ts",
+      "src/scripts/cpmm-active-window-result-evidence.test.ts",
       "src/scripts/cpmm-pool-acquisition-evidence.test.ts",
       "src/scripts/cpmm-history-evidence.test.ts",
       "src/scripts/cpmm-paper-flow-policy.test.ts",

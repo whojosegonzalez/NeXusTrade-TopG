@@ -26,6 +26,7 @@ import {
 } from "../candidate-scanner/CpmmPoolConnectionOwner.js";
 import {
   CpmmPoolNotificationCollector,
+  type CpmmCollectionEpochReport,
   type CpmmCollectorLimits,
 } from "../candidate-scanner/CpmmPoolNotificationCollector.js";
 import {
@@ -42,13 +43,17 @@ import {
 } from "../candidate-scanner/CpmmPoolWebSocketTransport.js";
 import {
   CpmmResolutionAccountingLedger,
+  type CpmmEpochAccounting,
+  type CpmmLedgerCounters,
   type CpmmLedgerLimits,
+  type CpmmSignatureAccountingRecord,
 } from "../candidate-scanner/CpmmResolutionAccountingLedger.js";
 import {
   MIN_SOLANA_RPC_PACING_MS,
   PAPER_REQUEST_LANES,
   PaperRequestSession,
   validatePaperRequestSessionLimits,
+  type PaperRequestExchangeEvidence,
   type PaperRequestLane,
   type PaperRequestSessionLimits,
   type PaperRequestSessionTimers,
@@ -149,6 +154,80 @@ export interface CpmmObservationRunOptions {
   readonly subscribeRequestId: number;
   readonly unsubscribeRequestId: number;
   readonly limits: CpmmObservationRunLimits;
+  /**
+   * Step 7 composition (docs/research-planning/cpmm-active-window-composition-step7-contract.md
+   * §8): additive and default-absent. When absent, the run, its fan-out and its bundles are
+   * byte-identical to a run without this field.
+   */
+  readonly composition?: CpmmObservationRunComposition;
+}
+
+/** Bounds the run imposes on the composition hooks (contract §8.3). */
+export const CPMM_RUN_COMPOSITION_LIMITS = Object.freeze({
+  /** The history bootstrap's 10,000 ms deadline plus its 5,000 ms cleanup bound. */
+  beforeObservationMs: 15_000,
+  /** After the owner settles; further bounded by the remaining session lifetime. */
+  settleAfterOwnerMs: 5_000,
+});
+/** The reserved fan-out slot's label (the witnessed-history observer, slice 1 §1). */
+export const CPMM_RUN_COMPOSITION_OBSERVER_LABEL = "witnessed-history" as const;
+
+export interface CpmmObservationRunComposition {
+  /** Awaited once, after the acquisition verifies as ACQUIRED_REPRODUCED, before the stage boundary. */
+  readonly beforeObservation: (ctx: CpmmRunBeforeObservationContext) => Promise<"OBSERVE" | "STOP">;
+  /** Started once, in the same turn as the owner's run; raced against the settle bound. */
+  readonly duringObservation: (ctx: CpmmRunDuringObservationContext) => Promise<void>;
+  /** Called once, synchronously, after session finalization and before the observation seal. */
+  readonly beforeObservationSeal: (ctx: CpmmRunBeforeSealContext) => CpmmRunHistoryDirs | null;
+}
+
+export interface CpmmRunBeforeObservationContext {
+  /** The real shared instance: the accepted history collector requires it. */
+  readonly session: PaperRequestSession;
+  /** Registers the one observer of the reserved fan-out slot; callable once, only during this hook. */
+  readonly registerExchangeObserver: (observe: (e: PaperRequestExchangeEvidence) => void) => void;
+  readonly acquisition: {
+    readonly adapted: Extract<CpmmPoolAccountAcquisitionResult, { outcome: "ACQUIRED" }>["adapted"];
+    readonly poolAccountSlot: number;
+    readonly outDir: string;
+    readonly manifestSha256: string;
+  };
+  readonly timers: PaperRequestSessionTimers;
+  /** Aborts at the hook bound, on caller cancellation, or once the hook has settled. */
+  readonly signal: AbortSignal;
+  readonly deadlineMs: number;
+}
+
+export interface CpmmRunDuringObservationContext {
+  readonly session: PaperRequestSession;
+  readonly ledger: {
+    readonly records: () => readonly CpmmSignatureAccountingRecord[];
+    readonly epochs: () => readonly CpmmEpochAccounting[];
+    readonly counters: () => CpmmLedgerCounters;
+  };
+  readonly collector: {
+    readonly epochReport: (epoch: number) => CpmmCollectionEpochReport | null;
+  };
+  readonly epoch: number;
+  readonly observationLedgerStart: number;
+  readonly observationStartMs: number;
+  /** observationStartMs + observationMs. */
+  readonly nominalEndMs: number;
+  readonly timers: PaperRequestSessionTimers;
+  /** Aborts when the owner's run settles, or on caller cancellation. */
+  readonly signal: AbortSignal;
+  /** True once the run's guarded clock has latched a fault. */
+  readonly clockFailed: () => boolean;
+}
+
+export interface CpmmRunBeforeSealContext {
+  /** The session's stop reason, read once after finalization. */
+  readonly sessionStopReason: string | null;
+}
+
+export interface CpmmRunHistoryDirs {
+  readonly bootstrap?: string;
+  readonly enumeration?: string;
 }
 
 export type CpmmObservationRunStage =
@@ -360,6 +439,25 @@ interface Validated {
   readonly subscribeRequestId: number;
   readonly unsubscribeRequestId: number;
   readonly limits: CpmmObservationRunLimits;
+  /** Null when the option is absent (the accepted, unchanged path). */
+  readonly composition: CpmmObservationRunComposition | null;
+}
+
+function readComposition(value: unknown): CpmmObservationRunComposition {
+  const c = data(
+    value,
+    ["beforeObservation", "duringObservation", "beforeObservationSeal"],
+    "OPTIONS_INVALID:COMPOSITION",
+  );
+  fn(c.beforeObservation, "OPTIONS_INVALID:COMPOSITION");
+  fn(c.duringObservation, "OPTIONS_INVALID:COMPOSITION");
+  fn(c.beforeObservationSeal, "OPTIONS_INVALID:COMPOSITION");
+  return Object.freeze({
+    beforeObservation: c.beforeObservation as CpmmObservationRunComposition["beforeObservation"],
+    duringObservation: c.duringObservation as CpmmObservationRunComposition["duringObservation"],
+    beforeObservationSeal:
+      c.beforeObservationSeal as CpmmObservationRunComposition["beforeObservationSeal"],
+  });
 }
 
 function validate(options: unknown): Validated {
@@ -382,8 +480,10 @@ function validate(options: unknown): Validated {
       "limits",
     ],
     "OPTIONS_INVALID",
-    ["signal"],
+    ["signal", "composition"],
   );
+  // Present only as an own data property; an explicit `undefined` is the absent path.
+  const composition = o.composition === undefined ? null : readComposition(o.composition);
   if (typeof o.projectRoot !== "string" || !path.isAbsolute(o.projectRoot))
     refuse("PROJECT_ROOT_INVALID");
   if (typeof o.runId !== "string" || !RUN_ID.test(o.runId)) refuse("RUN_ID_INVALID");
@@ -464,6 +564,7 @@ function validate(options: unknown): Validated {
     subscribeRequestId: o.subscribeRequestId as number,
     unsubscribeRequestId: o.unsubscribeRequestId as number,
     limits,
+    composition,
   });
 }
 
@@ -652,6 +753,10 @@ export async function runCpmmPoolObservation(
   let finished = false;
   let acquisitionWindow: { start: number; end: number } | null = null;
   let observationWindow: { start: number; end: number } | null = null;
+  // Composition only (contract §8.1): the reserved fan-out slot's registered observer.
+  let compositionObserver: ((e: PaperRequestExchangeEvidence) => void) | null = null;
+  // Always true without a composition (the accepted path); with one, set at the window start.
+  let recorderObservesExchanges = true;
 
   const stopSession = (reason: string): void => {
     if (session === null) return;
@@ -701,6 +806,7 @@ export async function runCpmmPoolObservation(
     return result();
   }
   const L = o.limits;
+  recorderObservesExchanges = o.composition === null;
   if (aborted(o.signal)) {
     fail("SETUP", "CANCELLED_BEFORE_START");
     return result();
@@ -829,15 +935,29 @@ export async function runCpmmPoolObservation(
       const evidenceRecorder = evidence;
       const observationRecorder = recorder;
       // The adapter's evidence recorder first, by the accepted fan-out contract.
-      fanOut = createExchangeObserverFanOut({
-        observers: [
-          { label: "adapter-evidence", observe: (ev) => evidenceRecorder.observe(ev) },
-          { label: "acquisition", observe: (ev) => acquirer.onExchangeComplete(ev) },
-          {
-            label: "observation-recorder",
-            observe: (ev) => observationRecorder.observeExchange(ev),
+      const observers = [
+        { label: "adapter-evidence", observe: (ev) => evidenceRecorder.observe(ev) },
+        { label: "acquisition", observe: (ev) => acquirer.onExchangeComplete(ev) },
+        {
+          label: "observation-recorder",
+          // Composition only: the recorder and the observation window start together (slice 2's
+          // stated linkage assumption), so the bootstrap is never an in-window other exchange.
+          observe: (ev) => {
+            if (recorderObservesExchanges) observationRecorder.observeExchange(ev);
           },
-        ],
+        },
+      ] as { label: string; observe: (ev: PaperRequestExchangeEvidence) => void }[];
+      // Composition only: one reserved slot that forwards to the registered observer, if any.
+      if (o.composition !== null) {
+        observers.push({
+          label: CPMM_RUN_COMPOSITION_OBSERVER_LABEL,
+          observe: (ev) => {
+            if (compositionObserver !== null) compositionObserver(ev);
+          },
+        });
+      }
+      fanOut = createExchangeObserverFanOut({
+        observers,
         maxRetainedFailures: L.fanOut.maxRetainedFailures,
       });
       opened = session = new PaperRequestSession({
@@ -941,6 +1061,18 @@ export async function runCpmmPoolObservation(
 
     // 5. Stage boundary: one wait through the injected timers, then every stop condition.
     stage = "STAGE_BOUNDARY";
+    // Composition only (contract §8.3): the bounded hook runs before the boundary's checks, so
+    // its time counts against the lifetime the owner still needs.
+    if (o.composition !== null) {
+      await beforeObservationHook(
+        o.composition,
+        opened,
+        acquired,
+        acquisitionDir,
+        acquisitionManifest,
+      );
+      if (failed()) return;
+    }
     try {
       await new Promise<void>((resolve) => {
         o.timers.setTimeout(resolve, 0);
@@ -1013,9 +1145,19 @@ export async function runCpmmPoolObservation(
       fail("OBSERVATION", "COMPOSITION_FAILED");
       return;
     }
+    recorderObservesExchanges = true;
     const sessionLedgerStart = opened.getLedgerLength();
     started = true;
-    report = await owner.run();
+    const ownerRun = owner.run();
+    // Composition only: started in the same turn as the owner's run (contract §8.1).
+    const during =
+      o.composition === null
+        ? null
+        : startDuringObservation(o.composition, opened, ledger, collector, {
+            observationLedgerStart: sessionLedgerStart,
+            observationStartMs: observationStart,
+          });
+    report = await ownerRun;
     if (report.terminal.cause !== "OBSERVATION_COMPLETED") {
       fail(
         "OBSERVATION",
@@ -1028,6 +1170,7 @@ export async function runCpmmPoolObservation(
     if (ownerCleanup === "FAILED_STILL_OPEN" || ownerCleanup === "DISPOSE_FAILED")
       cleanupFailures.push(`OWNER_CLEANUP:${ownerCleanup}`);
     else if (!report.connectionRunClean) fail("OBSERVATION", "CONNECTION_RUN_NOT_CLEAN");
+    if (during !== null) await settleDuringObservation(opened, during);
 
     // 7. Settled: finish the recorder here (a continuation, outside every callback), then stop.
     stage = "RECORDING";
@@ -1052,6 +1195,7 @@ export async function runCpmmPoolObservation(
 
     // 8. Seal the observation with its exact dependency, then verify both offline.
     stage = "OBSERVATION_EVIDENCE";
+    const historyDirs = o.composition === null ? null : beforeSealHook(o.composition, opened);
     const plan = {
       kinds: {
         run: "CPMM_POOL_OBSERVATION_RUN",
@@ -1104,6 +1248,7 @@ export async function runCpmmPoolObservation(
         acquisition: "SUPPLIED_UNVERIFIED",
       },
       acquisitionDir,
+      ...(historyDirs === null ? {} : { historyDirs }),
       credentials: { urls: [...o.credentials.urls], additional: [...o.credentials.additional] },
       lateActivity: { ...recorder.lateActivity() },
     });
@@ -1114,6 +1259,7 @@ export async function runCpmmPoolObservation(
     observationVerification = verifyCpmmObservationEvidence(observationSeal.outDir, {
       analysisSecrets: [...o.analysisSecrets],
       acquisitionDir,
+      ...(historyDirs === null ? {} : { historyDirs }),
     });
     const binding = observationVerification.acquisitionBinding;
     if (!observationVerification.integrity.ok) fail("OBSERVATION_EVIDENCE", "INTEGRITY_FAILED");
@@ -1128,4 +1274,206 @@ export async function runCpmmPoolObservation(
     )
       fail("OBSERVATION_EVIDENCE", "ACQUISITION_DEPENDENCY_MISMATCH");
   }
+
+  // -------------------------------------------------------------------------------------------
+  // Composition hooks (contract §8): bounded, never awaited past their bounds
+  // -------------------------------------------------------------------------------------------
+
+  /**
+   * Settles with the first of: the promise's settlement, the bound's timer, or the caller's
+   * cancellation. Handlers are attached to the promise at once, so a late rejection is never
+   * unhandled, and a late settlement changes nothing.
+   */
+  function raceHook<T>(
+    promise: Promise<T>,
+    ms: number,
+    cancel: AbortSignal | undefined,
+  ): Promise<HookRace<T>> {
+    return new Promise((resolve) => {
+      let done = false;
+      let handle: unknown = null;
+      const finish = (r: HookRace<T>): void => {
+        if (done) return;
+        done = true;
+        if (handle !== null) {
+          try {
+            o.timers.clearTimeout(handle);
+          } catch {
+            cleanupFailures.push("COMPOSITION_TIMER_CLEAR_FAILED");
+          }
+        }
+        cancel?.removeEventListener("abort", onAbort);
+        resolve(r);
+      };
+      const onAbort = (): void => finish({ kind: "CANCELLED" });
+      promise.then(
+        (value) => finish({ kind: "VALUE", value }),
+        () => finish({ kind: "REJECTED" }),
+      );
+      try {
+        handle = o.timers.setTimeout(() => finish({ kind: "TIMEOUT" }), Math.max(0, ms));
+      } catch {
+        finish({ kind: "TIMEOUT" });
+        return;
+      }
+      if (cancel !== undefined) {
+        if (aborted(cancel)) onAbort();
+        else cancel.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+  }
+
+  /** Calls a hook; a synchronous throw becomes a rejection. */
+  function call<T>(hook: () => Promise<T>): Promise<T> {
+    try {
+      return Promise.resolve(hook());
+    } catch {
+      return Promise.reject(new Error("COMPOSITION_HOOK_THREW"));
+    }
+  }
+
+  /** Links the caller's signal into a hook controller; returns the unlink. */
+  function link(controller: AbortController): () => void {
+    const signal = o.signal;
+    if (signal === undefined) return () => undefined;
+    const onAbort = (): void => controller.abort();
+    if (aborted(signal)) controller.abort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+    return () => signal.removeEventListener("abort", onAbort);
+  }
+
+  async function beforeObservationHook(
+    c: CpmmObservationRunComposition,
+    session: PaperRequestSession,
+    acquired: Extract<CpmmPoolAccountAcquisitionResult, { outcome: "ACQUIRED" }>,
+    outDir: string,
+    manifestSha256: string,
+  ): Promise<void> {
+    const controller = new AbortController();
+    const unlink = link(controller);
+    let open = true;
+    const registerExchangeObserver = (observe: (e: PaperRequestExchangeEvidence) => void): void => {
+      if (!open || compositionObserver !== null || typeof observe !== "function")
+        throw new Error("[CPMM_RUN] COMPOSITION_REGISTRATION_REFUSED");
+      compositionObserver = observe;
+    };
+    const ctx: CpmmRunBeforeObservationContext = Object.freeze({
+      session,
+      registerExchangeObserver,
+      acquisition: Object.freeze({
+        adapted: acquired.adapted,
+        poolAccountSlot: acquired.input.poolAccount.slot,
+        outDir,
+        manifestSha256,
+      }),
+      timers: o.timers,
+      signal: controller.signal,
+      deadlineMs: session.now() + CPMM_RUN_COMPOSITION_LIMITS.beforeObservationMs,
+    });
+    const r = await raceHook(
+      call(() => c.beforeObservation(ctx)),
+      CPMM_RUN_COMPOSITION_LIMITS.beforeObservationMs,
+      o.signal,
+    );
+    open = false;
+    controller.abort();
+    unlink();
+    if (r.kind === "CANCELLED") fail("STAGE_BOUNDARY", "CANCELLED");
+    else if (r.kind === "TIMEOUT")
+      fail("STAGE_BOUNDARY", "COMPOSITION_HOOK_TIMEOUT:BEFORE_OBSERVATION");
+    else if (r.kind === "REJECTED" || (r.value !== "OBSERVE" && r.value !== "STOP"))
+      fail("STAGE_BOUNDARY", "COMPOSITION_HOOK_FAILED:BEFORE_OBSERVATION");
+    else if (r.value === "STOP") fail("STAGE_BOUNDARY", "COMPOSITION_STOPPED");
+  }
+
+  function startDuringObservation(
+    c: CpmmObservationRunComposition,
+    session: PaperRequestSession,
+    ledger: CpmmResolutionAccountingLedger,
+    collector: CpmmPoolNotificationCollector,
+    at: { observationLedgerStart: number; observationStartMs: number },
+  ): DuringHook {
+    const controller = new AbortController();
+    const unlink = link(controller);
+    const ctx: CpmmRunDuringObservationContext = Object.freeze({
+      session,
+      ledger: Object.freeze({
+        records: () => ledger.records(),
+        epochs: () => ledger.epochs(),
+        counters: () => ledger.counters(),
+      }),
+      collector: Object.freeze({
+        epochReport: (epoch: number) => collector.epochReport(epoch),
+      }),
+      epoch: o.epoch,
+      observationLedgerStart: at.observationLedgerStart,
+      observationStartMs: at.observationStartMs,
+      nominalEndMs: at.observationStartMs + o.limits.owner.observationMs,
+      timers: o.timers,
+      signal: controller.signal,
+      clockFailed: () => clockFailure !== null,
+    });
+    const promise = call(() => c.duringObservation(ctx));
+    // Handled at once: a rejection before or after the settle bound is never unhandled.
+    promise.catch(() => undefined);
+    return { promise, controller, unlink };
+  }
+
+  async function settleDuringObservation(
+    session: PaperRequestSession,
+    during: DuringHook,
+  ): Promise<void> {
+    during.controller.abort();
+    during.unlink();
+    const deadline = session.getDeadlineMs();
+    const remaining = deadline === null ? 0 : deadline - session.now();
+    const bound = Math.max(0, Math.min(CPMM_RUN_COMPOSITION_LIMITS.settleAfterOwnerMs, remaining));
+    const r = await raceHook(during.promise, bound, undefined);
+    if (r.kind === "REJECTED") fail("OBSERVATION", "COMPOSITION_HOOK_FAILED:DURING_OBSERVATION");
+    else if (r.kind === "TIMEOUT")
+      fail("OBSERVATION", "COMPOSITION_HOOK_TIMEOUT:DURING_OBSERVATION");
+  }
+
+  function beforeSealHook(
+    c: CpmmObservationRunComposition,
+    session: PaperRequestSession,
+  ): CpmmRunHistoryDirs | null {
+    let value: unknown;
+    try {
+      value = c.beforeObservationSeal(
+        Object.freeze({ sessionStopReason: session.getStopReason() }),
+      );
+    } catch {
+      fail("OBSERVATION_EVIDENCE", "COMPOSITION_HOOK_FAILED:BEFORE_OBSERVATION_SEAL");
+      return null;
+    }
+    if (value === null) return null;
+    try {
+      const d = data(value, [], "HOOK", ["bootstrap", "enumeration"]);
+      const out: { bootstrap?: string; enumeration?: string } = {};
+      for (const k of ["bootstrap", "enumeration"] as const) {
+        const v = d[k];
+        if (v === undefined) continue;
+        if (typeof v !== "string") refuse("HOOK");
+        out[k] = v;
+      }
+      if (out.bootstrap === undefined && out.enumeration === undefined) return null;
+      return Object.freeze(out);
+    } catch {
+      fail("OBSERVATION_EVIDENCE", "COMPOSITION_HOOK_FAILED:BEFORE_OBSERVATION_SEAL");
+      return null;
+    }
+  }
+}
+
+type HookRace<T> =
+  | { readonly kind: "VALUE"; readonly value: T }
+  | { readonly kind: "REJECTED" }
+  | { readonly kind: "TIMEOUT" }
+  | { readonly kind: "CANCELLED" };
+
+interface DuringHook {
+  readonly promise: Promise<void>;
+  readonly controller: AbortController;
+  readonly unlink: () => void;
 }

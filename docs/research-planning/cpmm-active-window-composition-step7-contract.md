@@ -1,8 +1,19 @@
 # CPMM Active-Window Paper-Flow Composition: Step 7 Implementation Contract
 
-**Status**: Draft for independent review, revision 1, on `codex/step7-paper-flow-composition-contract`. Documentation only: nothing here is implemented.
+**Status**: Revision 2, implemented offline for independent review (§13), on `codex/step7-paper-flow-composition-contract`. It is committed locally only, not pushed or merged.
 
-Review of `68259e6` found four issues, each addressed here:
+Review of `23304e8` asked for three contract corrections before implementation, each made here:
+
+- integrity, analysis replay and the recorded lifecycle are classified apart (§7.4);
+- `OPERATION_NOT_STARTED` follows the collector's own usage-refusal semantics (§7.2);
+- a decided run whose observation is valid but unlinked has a truthful refused outcome (§7.2).
+
+Implementation showed two more facts, recorded in §13 and reflected where they apply:
+
+- With a composition, the run's recorder must observe exchanges from the window start (§8.1 item 6).
+- A 429 stops the shared session (C10).
+
+Review of `68259e6` had found four issues, each addressed in revision 1:
 
 1. **Session sequence bracket**: corrected (§4.4).
 2. **Detection claim**: corrected; the test is now boundary-crossing (§2.3, C16).
@@ -288,12 +299,12 @@ Otherwise counts are `null` and every refusal code is listed.
 The first applicable outcome, in lifecycle order:
 
 1. `SETUP_REFUSED`
-2. `ACQUISITION_NOT_REPRODUCED`
-3. `BOOTSTRAP_NOT_ANCHORED`
-4. `CANCELLED_BEFORE_DECISION`
-5. `OBSERVATION_ENDED_BEFORE_DECISION`
+2. `CANCELLED_BEFORE_DECISION`: the caller's signal aborted before a decision was captured, in whatever phase. Revision 2 moved it ahead of the phase outcomes, so a cancellation is never reported as an acquisition, bootstrap or enumeration result.
+3. `ACQUISITION_NOT_REPRODUCED`
+4. `BOOTSTRAP_NOT_ANCHORED`
+5. `OBSERVATION_ENDED_BEFORE_DECISION`: the owner settled, or the observation never started, before a decision. This includes a `beforeObservation` hook failure or timeout after an anchored bootstrap.
 6. `ENUMERATION_NOT_USABLE`
-7. `DECISION_NOT_CAPTURED`
+7. `DECISION_NOT_CAPTURED`. When the decision read itself fails (`CLOCK_FAILURE` at capture), this outcome precedes `OBSERVATION_ENDED_BEFORE_DECISION`, even though the latched clock fault also stops the session and ends the owner.
 
 Then these override, in this order:
 
@@ -332,8 +343,13 @@ There are four roles: `ACQUISITION`, `BOOTSTRAP`, `ENUMERATION` and `OBSERVATION
 A role is `PRESENT` exactly when its accepted sealer returned `ok`. The absence reasons form a closed set:
 
 - **`NOT_REACHED`**: the lifecycle ended before the phase that would produce the role.
-- **`OPERATION_NOT_STARTED`**: the history operation was refused before any dispatch (a usage refusal, which the history sealer refuses as `USAGE_REFUSAL`), or its hook failed before calling it.
-- **`NOT_PRODUCED`**: the phase ran, but produced nothing sealable (for example `recorder.finish` failed, so there is no snapshot).
+- **`OPERATION_NOT_STARTED`** (revision 2: defined by the collector's own result semantics, not by request counts):
+  - the composition never called the operation, because its hook failed or timed out first; or
+  - the call returned the collector's **usage refusal**: the result whose `inputs` and `ledger` are both `null` (`OPERATION_IN_PROGRESS`, `ALREADY_STARTED`, `BOOTSTRAP_AFTER_ENUMERATION`). The history sealer refuses it as `USAGE_REFUSAL`.
+
+  Any other result is a **started operation**, even with zero HTTP requests: for example, one cancelled or out of deadline during the lane's pacing wait, which keeps its inputs, ledger snapshot and `requests` but never dispatched. A started operation is always offered to the sealer, and is `PRESENT` when the seal succeeds (C29).
+
+- **`NOT_PRODUCED`**: the phase ran, but produced nothing sealable. For example, `recorder.finish` failed, so there is no snapshot; or a started history operation had not settled within the composition's bounded post-run wait (§8.3), so there is no result object to seal.
 - **`SEAL_FAILED`**: the sealer refused. Its code is in `runtime-lifecycle.json`.
 
 Sealing order and linkage:
@@ -344,15 +360,23 @@ Sealing order and linkage:
 
 **Role presence by terminal outcome** (✓ means required `PRESENT`; any other entry lists the only allowed absence reasons):
 
-| Outcome                                          | ACQUISITION        | BOOTSTRAP                                                              | ENUMERATION                                                            | OBSERVATION                                       |
-| ------------------------------------------------ | ------------------ | ---------------------------------------------------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------- |
-| `ACQUISITION_NOT_REPRODUCED`                     | ✓ or `SEAL_FAILED` | `NOT_REACHED`                                                          | `NOT_REACHED`                                                          | `NOT_REACHED`                                     |
-| `BOOTSTRAP_NOT_ANCHORED`                         | ✓                  | ✓, `OPERATION_NOT_STARTED` or `SEAL_FAILED`                            | `NOT_REACHED`                                                          | `NOT_REACHED`                                     |
-| `CANCELLED_BEFORE_DECISION`                      | ✓ or `SEAL_FAILED` | As reached: ✓, `NOT_REACHED`, `OPERATION_NOT_STARTED` or `SEAL_FAILED` | As reached: ✓, `NOT_REACHED`, `OPERATION_NOT_STARTED` or `SEAL_FAILED` | ✓, `NOT_REACHED`, `NOT_PRODUCED` or `SEAL_FAILED` |
-| `OBSERVATION_ENDED_BEFORE_DECISION`              | ✓                  | ✓                                                                      | ✓ if started; otherwise `NOT_REACHED` or `OPERATION_NOT_STARTED`       | ✓, `NOT_PRODUCED` or `SEAL_FAILED`                |
-| `ENUMERATION_NOT_USABLE`                         | ✓                  | ✓                                                                      | ✓, or `OPERATION_NOT_STARTED`                                          | ✓, `NOT_PRODUCED` or `SEAL_FAILED`                |
-| `DECISION_NOT_CAPTURED`                          | ✓                  | ✓                                                                      | ✓                                                                      | ✓, `NOT_PRODUCED` or `SEAL_FAILED`                |
-| `DECIDED_REFUSED`, `DECIDED_PAPER_FLOW_ELIGIBLE` | ✓                  | ✓                                                                      | ✓                                                                      | ✓ (linked to both history roles)                  |
+| Outcome                             | ACQUISITION        | BOOTSTRAP                                                   | ENUMERATION                                                                      | OBSERVATION                                                                                                                               |
+| ----------------------------------- | ------------------ | ----------------------------------------------------------- | -------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `ACQUISITION_NOT_REPRODUCED`        | ✓ or `SEAL_FAILED` | `NOT_REACHED`                                               | `NOT_REACHED`                                                                    | `NOT_REACHED`                                                                                                                             |
+| `BOOTSTRAP_NOT_ANCHORED`            | ✓                  | ✓, `OPERATION_NOT_STARTED`, `NOT_PRODUCED` or `SEAL_FAILED` | `NOT_REACHED`                                                                    | `NOT_REACHED`                                                                                                                             |
+| `CANCELLED_BEFORE_DECISION`         | ✓ or `SEAL_FAILED` | As reached: ✓ or any absence reason                         | As reached: ✓ or any absence reason                                              | ✓, `NOT_REACHED`, `NOT_PRODUCED` or `SEAL_FAILED`                                                                                         |
+| `OBSERVATION_ENDED_BEFORE_DECISION` | ✓                  | ✓                                                           | ✓ if started; otherwise `NOT_REACHED`, `OPERATION_NOT_STARTED` or `NOT_PRODUCED` | ✓, `NOT_REACHED` (never started), `NOT_PRODUCED` or `SEAL_FAILED`                                                                         |
+| `ENUMERATION_NOT_USABLE`            | ✓                  | ✓                                                           | ✓, or `OPERATION_NOT_STARTED`                                                    | ✓, `NOT_PRODUCED` or `SEAL_FAILED`                                                                                                        |
+| `DECISION_NOT_CAPTURED`             | ✓                  | ✓                                                           | ✓                                                                                | ✓, `NOT_PRODUCED` or `SEAL_FAILED`                                                                                                        |
+| `DECIDED_REFUSED`                   | ✓                  | ✓                                                           | ✓                                                                                | ✓, either linked to both history roles, or valid and unlinked (schema 3, `linkedHistoryRoles: []`) after a failed `beforeObservationSeal` |
+| `DECIDED_PAPER_FLOW_ELIGIBLE`       | ✓                  | ✓                                                           | ✓                                                                                | ✓, linked to both history roles only                                                                                                      |
+
+**Decided but unlinked** (revision 2). When `beforeObservationSeal` throws after a captured decision:
+
+- The observation is sealed as a valid schema 3 bundle with no links. The composition then seals both history operations itself, so all four roles are `PRESENT`.
+- Every role verifies on its own. Slice 3's loader, however, needs a linked enumeration, so reconciliation and the policy are `NOT_EVALUATED: OBSERVATION_NOT_LINKED`.
+- The outcome is the truthful `DECIDED_REFUSED`, with refusal `OBSERVATION_NOT_LINKED`, `paperOnlyFlowEligible: false` and `counts: null`.
+- A result bundle edited to claim `DECIDED_PAPER_FLOW_ELIGIBLE` for this role table, with the digests resealed, is refused as `ROLE_TABLE_INCONSISTENT` (C30).
 
 Three outcomes are not rows:
 
@@ -372,13 +396,33 @@ Three outcomes are not rows:
 
 A role whose dependency is absent, as allowed by §7.2, is not verified. It is reported `NOT_EVALUATED: DEPENDENCY_ABSENT:<ROLE>`, never verified against a substitute.
 
-### 7.4 Reproducing recorded failures without inventing evidence
+### 7.4 Integrity, analysis replay and recorded lifecycle, kept apart (revision 2)
 
-For each role, the verified section holds `{ role, recordedOutcome, reproducedOutcome, agreement }`:
+A role's whole outcome is never labelled reproduced. The accepted verifiers deliberately do not reproduce everything:
 
-- **`REPRODUCED`**: the role is present, and its accepted verifier reproduces the recorded outcome, a failure included. For example, an acquisition failure is reproduced by the acquisition verifier, and a failed or `BOOTSTRAP_EMPTY` bootstrap by stage A's reanalysis.
-- **`DISAGREES`**: the role is present, and the reproduction differs. This blocks as `EVIDENCE_NOT_VERIFIED`.
-- **`RUNTIME_ONLY`**: the role is absent. Its recorded outcome stays a runtime observation and is never reproduced.
+- the acquisition verifier preserves a cancellation, deadline or clock failure as recorded, without reproducing the timing or cancellation path that caused it; it reproduces deterministic refusals only;
+- history verification reports `NO_RECORDED_ANALYSIS` for an operation that recorded no analysis;
+- observation transaction analysis is unavailable without the analysis credentials.
+
+So for each role, `verified-after-capture.json` holds three separate classifications:
+
+- **`integrity`**: `VERIFIED`; `FAILED`, which blocks as `EVIDENCE_NOT_VERIFIED`; or `NOT_EVALUATED`, when the role or one of its dependencies is absent.
+- **`replay`**: what the role's own verifier re-derived:
+  - `REPRODUCED`: acquisition `ACQUIRED_REPRODUCED`, or a deterministic refusal re-derived equal to the recorded code; history reanalysis `REPRODUCED`; observation implemented components `REPRODUCED` with transaction analysis available.
+  - `LIMITED`: acquisition `ACQUIRED_LIMITED`; history `LIMITED_BY_REDACTION` or `MISSING_EVIDENCE`; observation components limited or missing evidence.
+  - `UNAVAILABLE`: nothing replayable was recorded or supplied. Examples are history `NO_RECORDED_ANALYSIS`, observation analysis without credentials, and an acquisition failure the verifier preserves without re-deriving it.
+  - `MISMATCH`, which blocks as `EVIDENCE_NOT_VERIFIED`.
+  - `NOT_EVALUATED`.
+- **`recorded`**: the role's recorded lifecycle outcome and code, quoted from its own sealed documents, with a `class`:
+  - `RECORDED_ONLY`: a cancellation, deadline, clock, session-stop or hook failure, which no verifier re-derives;
+  - `REPLAYABLE`: an outcome that follows from recorded responses; the `replay` field says whether it was reproduced;
+  - `RUNTIME_ONLY`: the role is absent, so only `runtime-lifecycle.json` records it.
+
+**Rules**:
+
+- Only `integrity: FAILED` and `replay: MISMATCH` contradict the evidence.
+- A missing replay (`UNAVAILABLE`), or a valid `RECORDED_ONLY` cancellation, is never a contradiction on its own.
+- Eligibility still requires every role to have `integrity: VERIFIED` and `replay: REPRODUCED`, on top of the slice 3 and policy requirements. `LIMITED`, `UNAVAILABLE` and `RECORDED_ONLY` therefore always keep eligibility blocked.
 
 The verifier never creates a placeholder bundle, never treats an absent history as empty, and never substitutes a default. Every evaluation that needs an absent role is `NOT_EVALUATED: SOURCE_ABSENT:<ROLE>`.
 
@@ -475,6 +519,8 @@ export interface CpmmRunDuringObservationContext {
   readonly timers: PaperRequestSessionTimers;
   /** Aborts when the owner's run settles, on caller cancellation, or on a run failure. */
   readonly signal: AbortSignal;
+  /** Revision 2: true once the run's guarded clock has latched a fault; a decision read is then refused. */
+  readonly clockFailed: () => boolean;
 }
 
 export interface CpmmRunBeforeSealContext {
@@ -502,6 +548,12 @@ export const CPMM_RUN_COMPOSITION_LIMITS = Object.freeze({
 3. **Registration before the bootstrap.** The composition calls `registerExchangeObserver(collector.onExchangeComplete)` before `bootstrap()`. The collector claims evidence only by its own dispatched `seq`, and ignores the acquisition's earlier exchanges (slice 1 §1).
 4. **Registration rules.** A second registration, or a registration after the hook settles, throws inside the hook, which fails it (`COMPOSITION_HOOK_FAILED`).
 5. **Session use.** The composition uses only what the accepted collector already calls (`dispatch`, `nextJsonRpcId`, `now`, `isOpen`, `getStopReason`, `getLedgerLength`, `getLedgerSince`). It never calls `open`, `stop` or `onStop`. Tests assert that the session's `open`, `stop` and `onStop` call counts equal those of a run without composition.
+6. **Recorder and window start together** (implementation finding, revision 2).
+   - **What failed**: the run's observation recorder sits in the fan-out from session construction, so it saw the bootstrap exchange. Stage B's linkage then counted that exchange as an observed other exchange against zero linked in-window bootstrap sequences. The genuine composed run reported the bootstrap role `CONTRADICTED:OTHER_EXCHANGE_COUNT:CPMM_HISTORY_BOOTSTRAP_PAGE`, and slice 3 blocked on it.
+   - **Why this is the assumption slice 2 left open**: slice 2 recorded the limitation that linkage counts "assume the composition starts the recorder and the window together (a run decides that when it is wired)". The accepted stage B and slice 3 harnesses model that with a deferred recorder start.
+   - **The fix**: with a composition present, and only then, the run forwards exchanges to the recorder from the instant it reads the observation window's start (`sessionLedgerStart`, right before `owner.run()`). Nothing is in flight at that boundary. The bootstrap is then outside the window and `NO_OVERLAP`, and the enumeration is `LINKED` with exact counts (C01).
+   - **Without a composition** the recorder observes from session construction as before, and the bundles are byte-identical (C18).
+7. **The decision read's clock state.** `CpmmRunDuringObservationContext.clockFailed()` reports the run's latched clock fault, so a decision read made while the clock is faulty is refused rather than given a fallback time.
 
 ### 8.2 Ownership of cleanup
 
@@ -516,6 +568,8 @@ export const CPMM_RUN_COMPOSITION_LIMITS = Object.freeze({
 | `beforeObservation`     | 15,000 ms from its call, raced through the injected timers. The caller's cancellation ends the wait at once.                              | All at stage `STAGE_BOUNDARY`, and the observation is not started:<br>• `"OBSERVE"`: continue to the existing stage-boundary checks;<br>• `"STOP"`: `COMPOSITION_STOPPED`;<br>• a rejection, a throw or any other value: `COMPOSITION_HOOK_FAILED:BEFORE_OBSERVATION`;<br>• the bound expires: `COMPOSITION_HOOK_TIMEOUT:BEFORE_OBSERVATION`;<br>• the caller cancels: `CANCELLED`. |
 | `duringObservation`     | Its signal aborts when the owner's run settles. The run then waits at most `min(5,000, session deadline − now)` before `recorder.finish`. | At stage `OBSERVATION`:<br>• a rejection: `COMPOSITION_HOOK_FAILED:DURING_OBSERVATION`;<br>• not settled within the bound: `COMPOSITION_HOOK_TIMEOUT:DURING_OBSERVATION`.<br>The run continues to `recorder.finish`, finalization and sealing either way.                                                                                                                           |
 | `beforeObservationSeal` | Synchronous, so it cannot stall asynchronously. Like local sealing today, it has no wall-clock bound.                                     | At stage `OBSERVATION_EVIDENCE`:<br>• a throw: `COMPOSITION_HOOK_FAILED:BEFORE_OBSERVATION_SEAL`, and the observation is sealed with no links (schema 3);<br>• a returned value the sealer refuses: the existing `SEAL_FAILED:<code>`, with no second seal attempt.                                                                                                                 |
+
+**The composition's own post-run wait** (revision 2). After the run returns, the composition waits for any started history operation whose promise has not yet settled. The wait is at most `CPMM_HISTORY_LIMITS.cleanupGraceMs` (5,000 ms), through the injected timers; the stopped session makes the operation settle promptly. Past that bound the operation is `NOT_PRODUCED`, and a later settlement is ignored.
 
 **The core always settles.** No hook's promise is awaited past its bound. The run attaches settle handlers to every hook promise, so a late rejection is never unhandled.
 
@@ -544,17 +598,34 @@ The option is validated only when present (`OPTIONS_INVALID:COMPOSITION` for any
 ```ts
 // cpmm-active-window-composition.ts
 export const PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1: CpmmObservationRunLimits; // §5.3
+export const PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_LABEL =
+  "PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1";
 export const CPMM_ACTIVE_WINDOW_CONSTANTS = Object.freeze({
   windowMs: 60_000,
   warmUpMarginMs: 5_000,
   postDecisionMarginMs: 10_000,
   decisionPollMs: 100,
   maxDecisionAgeMs: 15_000,
+  enumerationMs: 30_000,
+  bootstrapHookMs: 15_000,
+  postRunSettleMs: 5_000,
+  reservedAttempts: 8,
 });
+export function checkCpmmActiveWindowProfile(limits: unknown): string[]; // §5.2 codes, never throws
 export function runCpmmActiveWindowComposition(
-  options: CpmmActiveWindowCompositionOptions, // the run's options without `composition`; `limits` checked per §5.2
+  options: CpmmActiveWindowCompositionOptions,
 ): Promise<CpmmActiveWindowCompositionResult>;
 export function isCpmmActiveWindowDecisionState(value: unknown): boolean;
+
+export interface CpmmActiveWindowCompositionOptions extends Omit<
+  CpmmObservationRunOptions,
+  "composition"
+> {
+  /** The history bundles' component versions (CPMM_HISTORY_COMPONENT_VERSION_KEYS). */
+  readonly historyComponentVersions: Readonly<Record<string, string>>;
+  /** Tests only, default absent (like slice 3's loader seams): runs first in beforeObservationSeal. */
+  readonly testSeams?: { readonly beforeObservationSeal?: () => void };
+}
 
 export interface CpmmActiveWindowCompositionResult {
   readonly kind: "CPMM_ACTIVE_WINDOW_COMPOSITION_RESULT";
@@ -564,8 +635,16 @@ export interface CpmmActiveWindowCompositionResult {
   /** The accepted run's frozen result, unchanged; null for SETUP_REFUSED. */
   readonly run: CpmmObservationRunResult | null;
   readonly sources: readonly CpmmActiveWindowSourceRole[]; // §7.2
-  readonly decision: { readonly captured: boolean; readonly decisionTimeMs: number | null };
+  readonly linkedHistoryRoles: readonly ("BOOTSTRAP" | "ENUMERATION")[];
+  readonly decision: {
+    readonly captured: boolean;
+    readonly decisionTimeMs: number | null;
+    /** The genuine in-process snapshot (§4.3), or null. */
+    readonly state: CpmmActiveWindowDecisionState | null;
+  };
   readonly verifiedAfterCapture: CpmmActiveWindowVerifiedSection | null;
+  /** Every reason eligibility is blocked (the verified refusals plus RUN_NOT_SUCCEEDED), sorted. */
+  readonly refusals: readonly string[];
   readonly resultBundle: { readonly seal: unknown; readonly verification: unknown } | null;
   readonly paperOnlyFlowEligible: boolean;
   readonly counts: {
@@ -584,6 +663,10 @@ export function verifyCpmmActiveWindowResult(
   resultDir: string,
   options: CpmmActiveWindowResultVerifyOptions,
 ): CpmmActiveWindowResultVerification; // §7.6
+// Shared pure pieces (also used by the composition itself):
+export function computeCpmmActiveWindowVerification(input): { section; sourceCodes }; // §7.3, §7.4
+export function checkCpmmActiveWindowRoleTable(outcome, roles, linkedHistoryRoles): string[]; // §7.2
+export function checkCpmmActiveWindowDecisionState(state, loaded, matched): CpmmDecisionStateChecks; // §4.4
 ```
 
 The output directories, all named by `runId`:
@@ -630,8 +713,8 @@ Every test asserts the exact `outcome`, first failure, attempts by purpose, sour
 | C06 | Cutoff block time too early for the acknowledgement: `WARM_UP`. No re-enumeration.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | C07 | `HISTORY_ONLY` and notified-not-in-history refuse, with zero `getTransaction` for the history-only signature.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | C08 | A genuine quiet window, no-target transaction and failed transaction each refuse with their pending-policy code.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| C09 | **Partial run, bootstrap empty or failed**: `BOOTSTRAP_NOT_ANCHORED`, with 3 attempts in total.<br>• **Roles**: `ACQUISITION` ✓, `BOOTSTRAP` ✓ (sealed by the composition after the run returns), `ENUMERATION` and `OBSERVATION` `NOT_REACHED`.<br>• **Verification**: with only the acquisition and bootstrap directories, the result is `VERIFIED`, with the bootstrap failure `REPRODUCED` by stage A and every evaluation that needs a missing role `NOT_EVALUATED: SOURCE_ABSENT`.<br>• **Wrong supply**: supplying an observation directory gives `SOURCE_ROLE_UNEXPECTED:OBSERVATION` without reading it.<br>• **Usage refusal**: a bootstrap that is refused before dispatch gives `OPERATION_NOT_STARTED`, with no bootstrap bundle.                                                                                                                                                                                                                                                                                                                      |
-| C10 | Enumeration `ANCHOR_NOT_FOUND`, `MAX_PAGES_EXHAUSTED`, 429 or deadline: `ENUMERATION_NOT_USABLE`. All four roles are `PRESENT`, the enumeration failure is `REPRODUCED`, there is no decision and no retry.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| C09 | **Partial run, bootstrap empty or failed** (with the revision 2 classifications): `BOOTSTRAP_NOT_ANCHORED`, with 3 attempts in total. The bootstrap role is `integrity: VERIFIED`, its `BOOTSTRAP_EMPTY` or RPC failure is `replay: REPRODUCED`, and `recorded.class` is `REPLAYABLE`.<br>• **Roles**: `ACQUISITION` ✓, `BOOTSTRAP` ✓ (sealed by the composition after the run returns), `ENUMERATION` and `OBSERVATION` `NOT_REACHED`.<br>• **Verification**: with only the acquisition and bootstrap directories, the result is `VERIFIED`, with the bootstrap failure `REPRODUCED` by stage A and every evaluation that needs a missing role `NOT_EVALUATED: SOURCE_ABSENT`.<br>• **Wrong supply**: supplying an observation directory gives `SOURCE_ROLE_UNEXPECTED:OBSERVATION` without reading it.<br>• **Usage refusal**: a bootstrap that is refused before dispatch gives `OPERATION_NOT_STARTED`, with no bootstrap bundle.                                                                                                                               |
+| C10 | An enumeration without the anchor (`ANCHOR_NOT_FOUND`) is `ENUMERATION_NOT_USABLE`, with every role `PRESENT`, the enumeration's `replay` `REPRODUCED` (class `REPLAYABLE`), no decision and no retry. A 429 on `getSlot` stops the shared session, which is the accepted session's rule. The owner therefore ends too, and the outcome is `OBSERVATION_ENDED_BEFORE_DECISION`, with the enumeration `PRESENT`, no `getBlockTime` and no retry (implementation finding; revision 1 had expected `ENUMERATION_NOT_USABLE`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | C11 | Cancellation at setup, acquisition, bootstrap, warm-up, enumeration, the decision wait and after `D`. Each gives its outcome and the role table allowed by §7.2, and nothing is dispatched after the cancellation.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | C12 | Owner failure before `D` (acknowledgement timeout, overflow, socket close): `OBSERVATION_ENDED_BEFORE_DECISION`, with the enumeration `PRESENT` if it started and `NOT_REACHED` otherwise. Owner failure after `D`: `DECIDED_REFUSED` with `RUN_NOT_SUCCEEDED`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | C13 | Budget: 2 + 1 + 5 + 22 = 30 exactly. A 23rd signature gives `TRACKING_CAPACITY_REACHED` and refuses, and the enumeration is never starved. The short and extended profiles are refused before construction.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
@@ -648,7 +731,9 @@ Every test asserts the exact `outcome`, first failure, attempts by purpose, sour
 | C24 | A rejecting `duringObservation`: `COMPOSITION_HOOK_FAILED:DURING_OBSERVATION`. A throwing `beforeObservationSeal`: the observation is sealed as schema 3 with `linkedHistoryRoles: []`, and the history bundles are sealed by the composition and `PRESENT` but unlinked, so eligibility is impossible. A returned directory the sealer refuses: `SEAL_FAILED`, with no second attempt.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | C25 | **Owner termination during the enumeration** (socket close between pages): the enumeration is cancelled through the hook signal, nothing is dispatched after the owner settles, and the enumeration is sealed and linked. `OBSERVATION_ENDED_BEFORE_DECISION`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | C26 | **Missing or altered sources**: a `PRESENT` role not supplied, deleted, unreadable, or swapped for another run's bundle gives `SOURCE_MISSING`, `SOURCE_INTEGRITY_FAILED` or `SOURCE_BINDING_MISMATCH`. A role table edited (digests resealed) to mark a required role `ABSENT` gives `ROLE_TABLE_INCONSISTENT`. Marking the enumeration `NOT_REACHED` while the observation window holds enumeration entries gives `ROLE_ABSENCE_CONTRADICTED:ENUMERATION`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| C27 | **Recorded failures reproduced**: an acquisition failure (C11 cancellation), a failed bootstrap (C09) and an `ENUMERATION_NOT_USABLE` (C10) are each `REPRODUCED` by the role's own verifier. A recorded outcome edited to disagree (digests resealed) gives `DISAGREES`, which is `EVIDENCE_NOT_VERIFIED`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| C27 | **Classifications, not blanket reproduction**:<br>• a deterministic acquisition refusal is `replay: REPRODUCED`;<br>• an acquisition cancelled in flight is `RECORDED_ONLY` with `replay: UNAVAILABLE`, and still verifies;<br>• a history operation with no recorded analysis is `UNAVAILABLE`;<br>• an observation verified without analysis credentials is `UNAVAILABLE` and `ANALYSIS_UNAVAILABLE`, never eligible;<br>• a recorded outcome edited to contradict its replay (digests resealed) gives `MISMATCH`, which is `EVIDENCE_NOT_VERIFIED`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| C29 | **A started operation with zero requests** (the revision 2 control): the caller cancels during the bootstrap's lane pacing wait.<br>• The collector returns a started result: `inputs` and `ledger` retained, `requests` with no dispatch, `OPERATOR_CANCELLED`.<br>• It is sealed and `PRESENT`, with `recorded.class: RECORDED_ONLY`, and the outcome is `CANCELLED_BEFORE_DECISION`.<br>• A usage refusal, by contrast, is `OPERATION_NOT_STARTED`, with no bundle.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| C30 | **Decided but unlinked** (revision 2): `beforeObservationSeal` throws after a captured decision.<br>• All four roles are `PRESENT`, and the observation is valid schema 3 with `linkedHistoryRoles: []`.<br>• The outcome is `DECIDED_REFUSED` (`OBSERVATION_NOT_LINKED`), with `paperOnlyFlowEligible: false` and `counts: null`, and the result verifier gives `VERIFIED`.<br>• Changing the sealed outcome to `DECIDED_PAPER_FLOW_ELIGIBLE` (digests resealed) gives `ROLE_TABLE_INCONSISTENT`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | C28 | **Session prefix**: genuine runs where the decision falls exactly after a dispatch, exactly at a completion, and with in-flight entries at `D` all pass `SESSION_PREFIX`, `SESSION_BRACKET` and `SESSION_COMPLETION` with `seq ≤ L` captured. A `getLedgerSince` result reordered or truncated in the sealed copy is refused.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 
 ## 11. Decisions
@@ -672,3 +757,46 @@ These are added to the inherited slice 3 and paper-flow lists:
 - Readiness sees ledger records only. Work still queued in the owner surfaces as `HISTORY_ONLY`.
 - Feasibility is limited to low-activity windows (§5.1).
 - Everything is provider-relative: one provider's index and stream, with no completeness of any kind.
+- With a composition, the run's recorder observes exchanges only from the observation window's start (§8.1 item 6). The recorder's other-exchange counts therefore cover the window only; the acquisition and bootstrap exchanges are evidenced by their own bundles.
+- A 429 on any request stops the shared session (the accepted session rule), so it ends the observation as well as the operation that received it.
+
+## 13. Implementation record (revision 2, committed locally for review)
+
+Implemented offline on `codex/step7-paper-flow-composition-contract`. It is not pushed or merged. No credential was loaded, no provider request was made, no operator packet exists and nothing ran live. Historical evidence and the wallet are untouched, and all five qualification flags stay `false`.
+
+- **Run core** (`cpmm-pool-observation-run.ts`, Option A):
+  - the additive `composition` option, the §8.1 types and `CPMM_RUN_COMPOSITION_LIMITS`;
+  - the reserved fan-out slot;
+  - the three hooks, raced against their bounds through the injected timers, with the caller's cancellation linked in;
+  - one-shot result latches, handlers attached at once so no rejection is unhandled, and the registration closed after `beforeObservation`;
+  - the recorder starting at the window start (§8.1 item 6);
+  - `historyDirs` passed to the observation seal and verification only when the seal hook returns them.
+
+  With the option absent, nothing in that path changes. The accepted run and CLI test files are unchanged and pass (77 tests), and C18 shows byte-identical bundles.
+
+- **Composition** (`cpmm-active-window-composition.ts`):
+  - setup and the §5.2 profile check, with `PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1` derived from the unchanged extended profile;
+  - the bootstrap inside `beforeObservation`;
+  - the acknowledgement poll, the warm-up wait, one enumeration and the readiness poll;
+  - the decision capture and the `WeakSet` mark;
+  - history sealing, either in the seal hook or after the run (once each, after a bounded post-run wait);
+  - the source-role table, the outcome (§6.4), the result seal and its own verification.
+- **Result evidence** (`cpmm-active-window-result-evidence.ts`):
+  - the role table, the three role classifications and the §4.4 checks with `consistentDecisionInterval`;
+  - the shared verification-after-capture computation;
+  - the sealer (provenance, residue scan, exclusive writes) and the read-only verifier (§7.5 source codes, recomputation, outcome consistency).
+- **Tests**:
+  - `cpmm-active-window-composition.test.ts` has 32 tests: C01–C30, plus C02b (the session's `open`, `stop` and `onStop` counts) and C12b (a drop during the readiness wait ends the hook before any capture). They run genuine composed runs of every accepted component over a fake socket, scripted fetches and a virtual clock, under the proposed profile. The harness is ported from the accepted run test and slice 3 test, with a provenance note.
+  - `cpmm-active-window-result-evidence.test.ts` has RE01–RE08: the role table for every outcome, each §4.4 check at its boundary on synthetic loaded evidence, the sealer's refusals and the verifier's integrity checks.
+  - Both suites are listed by name in `scripts/vitest.cpmm-scripts.config.ts` and the isolated-selection assertion.
+- **Targeted reversions**: two passes, each reversion counted only when its intended test failed. The composition suite ran 38 reversions of the run hooks, the composition and the result evidence. 33 were caught by the intended test. One was caught only by other tests: the session-bracket boundary moved, caught by C04, C05, C16 and C28 but not the intended C03 (RE02 catches it as intended). Four survived. (a) The settle bound's lifetime clamp never binds in these runs (Limitations). (b) A slot added without a composition forwards nothing, so no output changes. (c) The epoch-open check at capture is unreachable: an abnormal close settles the owner and aborts the hook first, and the profile places the freshness deadline before the nominal end. C12b shows that path. (d) The interval check is layered, because every interval bound coincides with a named check in genuine runs; RE06 catches it on synthetic input. The result-evidence suite ran 14 reversions, all caught by the intended test. One (an enumeration decided after D, recorded consistently) first survived, and RE06 gained that case before the rerun. No infrastructure failures in either pass; the sources were restored and checked by SHA-256 after each pass.
+- **Pin**: the four exact runner-pin additions and their near-miss refusals are a separate commit. `REVIEWED_RUNNER_COMMIT` and every reviewed blob entry are unchanged.
+
+**Limitations:**
+
+- **Late hook completion**: a late settlement, registration or capture changes nothing, which C21 and C23 show. A capture refused because the hook had already settled cannot be produced through the real composition, whose hook never outlives its own work. Its latch is asserted structurally, not by a forced late capture.
+- **The lifetime clamp on the settle wait**: the owner never used most of its 330,000 ms ceiling in these runs, so the remaining lifetime at settlement was always above 5,000 ms. The clamp never bound, and its reversion is not observable in these tests.
+- **C14's clock fault**: it is injected by identifying the decision read through the call stack, a test-only technique.
+- **Where `W0` comes from**: the slice 3 loader does not expose the session window's recorded `start`. `SESSION_PREFIX` derives `W0` from the first sealed window entry, which is always present in a composition because the enumeration falls inside the window.
+- **The result bundle's own digest**: as with every other bundle, the result manifest's digest is not bound by anything outside it. A forger who rewrites the bundle consistently is limited only by the §4.4 checks and the recomputation (§2.3, C16).
+- **Feasibility**: only low-activity windows can succeed (§5.1). A busy window refuses truthfully.
