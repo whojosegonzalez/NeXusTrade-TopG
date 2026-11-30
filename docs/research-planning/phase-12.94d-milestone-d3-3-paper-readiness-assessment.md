@@ -12605,3 +12605,15 @@ Implementation notes and limitations are in contract §13. Tests are synthetic a
 - **Budget**: one session for all of it (acquisition 2, bootstrap 1, enumeration 5, transactions). Neither existing profile satisfies the joint ceilings, so both are refused unchanged. A separate composition profile is proposed: extended, with a 365,000 ms lifetime and 22 tracked signatures.
 - **Result**: a derived result bundle bound to the four source manifests, with runtime observations and facts verified after capture in separate files, and a read-only verifier.
 - **Open decisions**: K1–K6 (architecture hook, profile, margins, readiness, bootstrap failure, snapshot durability).
+
+#### 8.38.37 Step 7 CPMM Active-Window Composition CLI Contract (For Review)
+
+**Status**: **Draft contract for independent review, documentation only.** Nothing is implemented, and no live run, operator packet or credential load is authorized. The full contract is in [`cpmm-active-window-cli-step7-contract.md`](cpmm-active-window-cli-step7-contract.md).
+
+- **Proposal**: a thin entry point, `cpmm-active-window.ts`, that only reuses the accepted composition, verifier and profile check. The observation CLI and its profiles are unchanged.
+- **Modes**:
+  - help and dry run, which load nothing and write nothing, and print the complete plan and its digest;
+  - read-only verify over explicitly supplied source directories;
+  - an optional `--live`, exercised offline only (decision K1).
+- **Evidence classes**: valid, refused, partial, analysis-limited and invalid evidence map to fixed reports and exit codes.
+- **Eligibility**: it is printed only as verified after capture, as of D, and is never encoded in the exit code.
