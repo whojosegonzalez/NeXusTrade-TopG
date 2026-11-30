@@ -354,3 +354,7 @@ It was revised after review (contract §11): the bootstrap and enumeration limit
 ## 20. Step 7 Slice 2 Contract: History Evidence and Observation Linkage (For Review)
 
 The contract for sealing and verifying history evidence, and for linking it to observation evidence, is in [`cpmm-history-evidence-step7-slice2-contract.md`](cpmm-history-evidence-step7-slice2-contract.md) (assessment §8.38.33). It proposes three separately reviewed stages: minimal collector metadata, a separate history bundle sealer and verifier, and observation evidence schema 4 linking history bundles by manifest digest. Stage 0 (additive collector metadata) is accepted after independent review at `cfa8683`. Stage A (the history bundle sealer and offline verifier) is accepted after independent review through `3edb5d9`; stage B (observation evidence schema 4 and its history linkage) is accepted after independent review through `2b1ee90`. Nothing is wired, run or authorized by slice 2. There is no operator command for it.
+
+## 21. Step 7 Slice 3 Contract: Bounded Window Reconciliation (For Review)
+
+The contract for reconciling one CPMM observation window against linked, verified history evidence is in [`cpmm-window-reconciliation-step7-slice3-contract.md`](cpmm-window-reconciliation-step7-slice3-contract.md) (assessment §8.38.34). It is documentation only and pending independent review. Nothing is implemented, wired, run or authorized by it, and there is no operator command for it.

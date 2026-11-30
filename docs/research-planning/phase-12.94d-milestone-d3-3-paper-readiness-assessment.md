@@ -12568,3 +12568,15 @@ Implementation notes and limitations are in contract §13. Tests are synthetic a
 - **Sealing**: the accepted credential sanitizer before persistence, rendered-file residue scans, exclusive writes and the manifest last. Redacted, withheld, omitted or partial evidence stays explicitly limited.
 - **Verification**: separate integrity, dependency binding (acquisition and bootstrap manifests by exact digest, with dependency directories supplied explicitly), offline re-analysis through the accepted slice 1 analyzers (byte accounting, chronology, sequence ownership, window rules) and usability.
 - **Linkage**: digests only, no stored paths; schemas 1–3 and historical bundles unchanged.
+
+#### 8.38.34 Step 7 Slice 3 Contract: Bounded CPMM Window Reconciliation (For Review)
+
+**Status**: **Contract for independent review; documentation only.** Nothing is implemented. It authorizes no implementation, request, operator command, operator packet, credential load or live run, and all qualification and admission flags remain `false`. The full contract is in [`cpmm-window-reconciliation-step7-slice3-contract.md`](cpmm-window-reconciliation-step7-slice3-contract.md).
+
+- **What it proposes**: a read-only loader that runs the accepted observation and history verifiers unchanged and reads only digest-bound sealed documents, and a pure evaluator for one acquisition-bound pool, one epoch and one 60-second window ending at the verified cutoff. It compares the covered history signature set with the observation's accounting records by signature, verified slot and block time.
+- **Blocking outcomes**:
+  - comparison: `HISTORY_ONLY`, `NOTIFIED_NOT_IN_HISTORY`, unresolved records, unknown positions, late records, metadata conflicts and cross-epoch evidence;
+  - evidence: ledger and collection gaps, evidence-gate failures (`LINKED` alone is never enough), stale or contradictory timing.
+- **Freshness**: decision age ≤ 15,000 ms from the verified cutoff retrieval time, with causality first and missing timing reported explicitly.
+- **Policies**: no-target, failed-transaction, quiet-window and active-window policies stay unreviewed. The best outcome is `RECONCILED_ACTIVE_WINDOW_POLICY_PENDING`, an accounting agreement only. Quiet windows are `QUIET_WINDOW_POLICY_PENDING`.
+- **Open policy decisions**: eight, listed in contract §14 with fail-closed defaults.
