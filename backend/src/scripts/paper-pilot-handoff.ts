@@ -167,6 +167,10 @@ export const ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER = Object.freeze([
   // stage A; docs/research-planning/cpmm-history-evidence-step7-slice2-contract.md).
   "backend/src/scripts/cpmm-history-evidence.ts",
   "backend/src/scripts/cpmm-history-evidence.test.ts",
+  // The offline CPMM bounded window reconciliation (loader and pure evaluator) and its synthetic
+  // tests (Step 7 slice 3; docs/research-planning/cpmm-window-reconciliation-step7-slice3-contract.md).
+  "backend/src/scripts/cpmm-window-reconciliation.ts",
+  "backend/src/scripts/cpmm-window-reconciliation.test.ts",
 ]);
 
 export interface ReviewedTreeEntry {

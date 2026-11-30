@@ -1241,6 +1241,8 @@ describe("Watched-evidence handoff (offline integration)", () => {
       "backend/src/candidate-scanner/fixtures/SyntheticCpmmHistoryFixture.ts",
       "backend/src/scripts/cpmm-history-evidence.ts",
       "backend/src/scripts/cpmm-history-evidence.test.ts",
+      "backend/src/scripts/cpmm-window-reconciliation.ts",
+      "backend/src/scripts/cpmm-window-reconciliation.test.ts",
     ];
     // The wrapper and its sequence core are pinned (compared with the pinned commit, clean).
     expect(PIN_PATHS).toContain("scripts/paper-pilot-sequence.ps1");
@@ -1375,6 +1377,15 @@ describe("Watched-evidence handoff (offline integration)", () => {
       "backend/src/scripts/cpmm-history-evidence.ts/extra.ts",
       "backend/src/candidate-scanner/cpmm-history-evidence.ts",
       "backend/src/scripts/cpmm-history-evidence",
+      "backend/src/scripts/cpmm-window-reconciliation.test-support.ts",
+      "backend/src/scripts/cpmm-window-reconciliation-cli.ts",
+      "backend/src/scripts/cpmm-window-reconciliation.fixtures.ts",
+      "backend/src/scripts/cpmm-window-reconciliations.ts",
+      "backend/src/scripts/cpmm-window-reconciliation.js",
+      "backend/src/scripts/CpmmWindowReconciliation.ts",
+      "backend/src/scripts/cpmm-window-reconciliation.ts/extra.ts",
+      "backend/src/candidate-scanner/cpmm-window-reconciliation.ts",
+      "backend/src/scripts/cpmm-window-reconciliation",
     ]) {
       expect(pinWith(`A\t${extra}`), extra).toEqual([
         `REVIEWED_RUNNER_DEPENDENCY_CHANGED:${extra}`,
