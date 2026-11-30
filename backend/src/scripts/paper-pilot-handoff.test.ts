@@ -1249,6 +1249,8 @@ describe("Watched-evidence handoff (offline integration)", () => {
       "backend/src/scripts/cpmm-active-window-composition.test.ts",
       "backend/src/scripts/cpmm-active-window-result-evidence.ts",
       "backend/src/scripts/cpmm-active-window-result-evidence.test.ts",
+      "backend/src/scripts/cpmm-active-window.ts",
+      "backend/src/scripts/cpmm-active-window.test.ts",
     ];
     // The wrapper and its sequence core are pinned (compared with the pinned commit, clean).
     expect(PIN_PATHS).toContain("scripts/paper-pilot-sequence.ps1");
@@ -1416,6 +1418,15 @@ describe("Watched-evidence handoff (offline integration)", () => {
       "backend/src/scripts/CpmmActiveWindowResultEvidence.ts",
       "backend/src/candidate-scanner/cpmm-active-window-result-evidence.ts",
       "backend/src/scripts/cpmm-active-window-result",
+      "backend/src/scripts/cpmm-active-window.test-support.ts",
+      "backend/src/scripts/cpmm-active-window-cli.ts",
+      "backend/src/scripts/cpmm-active-window.fixtures.ts",
+      "backend/src/scripts/cpmm-active-windows.ts",
+      "backend/src/scripts/cpmm-active-window.js",
+      "backend/src/scripts/CpmmActiveWindow.ts",
+      "backend/src/scripts/cpmm-active-window.ts/extra.ts",
+      "backend/src/candidate-scanner/cpmm-active-window.ts",
+      "backend/src/scripts/cpmm-active-window",
     ]) {
       expect(pinWith(`A\t${extra}`), extra).toEqual([
         `REVIEWED_RUNNER_DEPENDENCY_CHANGED:${extra}`,

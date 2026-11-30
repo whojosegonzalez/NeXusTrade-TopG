@@ -181,6 +181,10 @@ export const ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER = Object.freeze([
   "backend/src/scripts/cpmm-active-window-composition.test.ts",
   "backend/src/scripts/cpmm-active-window-result-evidence.ts",
   "backend/src/scripts/cpmm-active-window-result-evidence.test.ts",
+  // The offline CPMM active-window composition CLI and its synthetic tests (Step 7;
+  // docs/research-planning/cpmm-active-window-cli-step7-contract.md).
+  "backend/src/scripts/cpmm-active-window.ts",
+  "backend/src/scripts/cpmm-active-window.test.ts",
 ]);
 
 export interface ReviewedTreeEntry {
