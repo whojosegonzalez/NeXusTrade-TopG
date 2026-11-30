@@ -4,8 +4,8 @@ import { defineConfig } from "vitest/config";
 
 /**
  * Explicit offline selection for isolated verification: the CPMM evidence, acquisition, history
- * evidence, activity check, observation, retrospective, window reconciliation and
- * credential-sanitizer script suites. No glob widens the selection, no environment file is loaded
+ * evidence, paper-flow policy, activity check, observation, retrospective, window reconciliation
+ * and credential-sanitizer script suites. No glob widens the selection, no environment file is loaded
  * (envDir: false), and the offline guard refuses external requests and real credential-file reads
  * (loopback only).
  */
@@ -18,6 +18,7 @@ export default defineConfig({
     include: [
       "src/scripts/cpmm-pool-acquisition-evidence.test.ts",
       "src/scripts/cpmm-history-evidence.test.ts",
+      "src/scripts/cpmm-paper-flow-policy.test.ts",
       "src/scripts/cpmm-pool-activity-check.test.ts",
       "src/scripts/cpmm-pool-observation-evidence.test.ts",
       "src/scripts/cpmm-pool-observation-run.test.ts",

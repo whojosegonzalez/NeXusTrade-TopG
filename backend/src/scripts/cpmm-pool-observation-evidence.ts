@@ -2203,10 +2203,133 @@ function structureProblems(v: StructureView): string[] {
   return [...new Set(problems)];
 }
 
+/**
+ * One decoded target-pool swap event, snapshotted field by field from the accepted analyzer's
+ * `TradeEvent`. Amounts are exact base-10 integer strings converted directly from the decoder's
+ * `bigint` values (candidate-token base units and WSOL lamports), never through JSON or floating
+ * point; any other value is null. Values are copied as found and validated by the consumer.
+ */
+export interface CpmmObservationTransactionEvent {
+  readonly eventId: string | null;
+  readonly signature: string | null;
+  readonly outerInstructionIndex: number | null;
+  readonly swapIndex: number | null;
+  readonly poolId: string | null;
+  readonly tokenMint: string | null;
+  readonly side: string | null;
+  readonly slot: number | null;
+  readonly blockTimeSec: number | null;
+  readonly eventTimestampMs: number | null;
+  readonly receiptTimestampMs: number | null;
+  readonly timestampProvenance: string | null;
+  readonly tokenAmount: string | null;
+  readonly solAmount: string | null;
+}
+
+/** The decoded events of one matched, replayable RESOLVED_SWAPS exchange. */
+export interface CpmmObservationTransactionEventsEntry {
+  readonly seq: number;
+  readonly signature: string;
+  readonly events: readonly CpmmObservationTransactionEvent[];
+}
+
+export interface CpmmObservationTransactionEvents {
+  /** Exactly what `verifyCpmmObservationEvidence` returns for the same inputs. */
+  readonly verification: CpmmEvidenceVerification;
+  /** Null unless integrity holds and transaction analysis is AVAILABLE. */
+  readonly transactionEvents: readonly CpmmObservationTransactionEventsEntry[] | null;
+}
+
+interface TransactionEventSink {
+  entries: { seq: number; signature: string; events: CpmmObservationTransactionEvent[] }[];
+}
+
+/** Results produced by `readCpmmObservationTransactionEvents` itself (module-private). */
+const TRANSACTION_EVENT_RESULTS = new WeakSet<object>();
+
+function snapshotTradeEvent(e: unknown): CpmmObservationTransactionEvent {
+  const str = (k: string): string | null => {
+    const v = get(e, k);
+    return typeof v === "string" ? v : null;
+  };
+  const num = (k: string): number | null => {
+    const v = get(e, k);
+    return typeof v === "number" && Number.isSafeInteger(v) ? v : null;
+  };
+  const amount = (k: string): string | null => {
+    const v = get(e, k);
+    if (typeof v === "bigint") return v >= 0n ? v.toString(10) : null;
+    return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v.toString(10) : null;
+  };
+  return {
+    eventId: str("eventId"),
+    signature: str("signature"),
+    outerInstructionIndex: num("outerInstructionIndex"),
+    swapIndex: num("swapIndex"),
+    poolId: str("poolId"),
+    tokenMint: str("tokenMint"),
+    side: str("side"),
+    slot: num("slot"),
+    blockTimeSec: num("blockTimeSec"),
+    eventTimestampMs: num("eventTimestampMs"),
+    receiptTimestampMs: num("receiptTimestampMs"),
+    timestampProvenance: str("timestampProvenance"),
+    tokenAmount: amount("tokenAmount"),
+    solAmount: amount("solAmount"),
+  };
+}
+
+/**
+ * Read-only (Step 7 paper-flow policy, decision P1): one inspection returning the verification
+ * and, from the same analyzer invocation, the decoded events of every exchange the verifier
+ * compared as MATCHED with a replayable RESOLVED_SWAPS analysis. No second read or decoding pass.
+ * The frozen result is registered for `isCpmmObservationTransactionEventsResult`.
+ */
+export function readCpmmObservationTransactionEvents(
+  outDir: string,
+  options?: CpmmEvidenceVerificationOptions,
+): CpmmObservationTransactionEvents {
+  const sink: TransactionEventSink = { entries: [] };
+  const verification = inspectObservation(outDir, options, sink);
+  const available =
+    verification.integrity.ok &&
+    verification.rederivation.components?.transactionAnalysis.analysis === "AVAILABLE";
+  const out: CpmmObservationTransactionEvents = deepFreezeOwn({
+    verification,
+    transactionEvents: available
+      ? sink.entries.map((x) => ({ seq: x.seq, signature: x.signature, events: [...x.events] }))
+      : null,
+  });
+  TRANSACTION_EVENT_RESULTS.add(out);
+  return out;
+}
+
+/**
+ * Pure provenance check: true only for an object `readCpmmObservationTransactionEvents` itself
+ * returned. A membership test only: nothing is read, no trap runs, and it never throws. Copies,
+ * however exact or frozen, are never registered.
+ */
+export function isCpmmObservationTransactionEventsResult(value: unknown): boolean {
+  return typeof value === "object" && value !== null && TRANSACTION_EVENT_RESULTS.has(value);
+}
+
 /** Fail-closed, read-only verification of one sealed run directory. */
 export function verifyCpmmObservationEvidence(
   outDir: string,
   options?: CpmmEvidenceVerificationOptions,
+): CpmmEvidenceVerification {
+  return inspectObservation(outDir, options, null);
+}
+
+/**
+ * The one inspection behind both the verifier and the transaction-events helper. `sink` (helper
+ * only) receives the analyzer's own events for matched RESOLVED_SWAPS exchanges during that same
+ * analysis; it never changes the verification result.
+ */
+function inspectObservation(
+  outDir: string,
+  options: CpmmEvidenceVerificationOptions | undefined,
+  sink: TransactionEventSink | null,
 ): CpmmEvidenceVerification {
   const credentials = readAnalysisCredentials(options);
   const problems: string[] = [];
@@ -2412,7 +2535,7 @@ export function verifyCpmmObservationEvidence(
         : acquisitionBinding.status === "REPRODUCED"
           ? ACQUIRED_BOUND
           : null,
-      rederive(docs, credentials, policy.maxSupportedTransactionVersion),
+      rederive(docs, credentials, policy.maxSupportedTransactionVersion, sink),
       claims,
       acquisitionBinding,
       historyLinkage,
@@ -3863,6 +3986,7 @@ function rederive(
   docs: Map<string, Record<string, unknown>>,
   credentials: AnalysisCredentials,
   maxSupportedTransactionVersion: CpmmMaxSupportedTransactionVersion,
+  sink: TransactionEventSink | null = null,
 ): CpmmRederivation {
   const failed = (): Findings => {
     const f = new Findings();
@@ -3904,9 +4028,11 @@ function rederive(
       credentials,
       decodedEvents,
       maxSupportedTransactionVersion,
+      sink,
     );
   } catch {
     decodedEvents.clear();
+    if (sink !== null) sink.entries.length = 0;
     const f = failed();
     transactionAnalysis = {
       status: f.status,
@@ -4122,6 +4248,7 @@ function analyzeTransactions(
   credentials: AnalysisCredentials,
   decodedEvents: Map<string, DecodedSwapEvents>,
   maxSupportedTransactionVersion: CpmmMaxSupportedTransactionVersion,
+  sink: TransactionEventSink | null = null,
 ): CpmmTransactionRederivation {
   const f = new Findings();
   const plan = get(docs.get(CPMM_EVIDENCE_FILES.plan), "plan");
@@ -4387,6 +4514,8 @@ function analyzeTransactions(
     let notAnalysed: string | null = material ?? unavailable;
     let decoded: CpmmTransactionExchangeResult["decoded"] = null;
     let decodedSwapEvents: DecodedSwapEvents | null = null;
+    // The analyzer's own events from this analysis (helper sink only; never re-decoded).
+    let analyzedEvents: readonly unknown[] = [];
     if (notAnalysed !== null || "missing" in body) {
       // Not analysable: the material or the analysis is unavailable (above).
     } else if (note === undefined || signature === null || !isInt(id)) {
@@ -4420,6 +4549,7 @@ function analyzeTransactions(
         };
         const events = get(a, "events");
         const list = Array.isArray(events) ? (events as unknown[]) : [];
+        analyzedEvents = list;
         const single = (key: string, valid: (v: unknown) => boolean): number | null => {
           const values = new Set(list.map((e) => get(e, key)));
           const [only] = values;
@@ -4449,6 +4579,9 @@ function analyzeTransactions(
       if (!same) f.add("MISMATCH", "FACT_MISMATCH");
       else if (decoded.kind === "RESOLVED_SWAPS" && signature !== null) {
         decodedEvents.set(signature, decodedSwapEvents!);
+        if (sink !== null && decoded.replay === "DECODER_REPLAYABLE") {
+          sink.entries.push({ seq, signature, events: analyzedEvents.map(snapshotTradeEvent) });
+        }
       }
     } else if (material === "BODY_REDACTED") {
       comparison = "NOT_COMPARED_LIMITED_BY_REDACTION";
