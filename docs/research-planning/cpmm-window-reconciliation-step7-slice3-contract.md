@@ -235,7 +235,7 @@ Genuine bundles come from composed runs of the accepted components over syntheti
 - **W12 Timing**:
   - age 15,000 ms accepted, 15,001 ms `STALE_DATA`;
   - a decision before the retrieval or before the history decision;
-  - a missing or invalid decision time, retrieval time or decision time;
+  - a missing or invalid decision time, cutoff retrieval time or history decision time;
   - a cutoff after its retrieval;
   - `WARM_UP` at `acknowledgedAtMs = W.startMs` (accepted) and +1;
   - an epoch closed before the decision, and a closed epoch with an unknown close time;
