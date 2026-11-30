@@ -1,6 +1,6 @@
 # CPMM Paper-Only Active-Window Flow Policy: Step 7 Implementation Contract
 
-**Status**: Independent review accepted the contract's direction and decided P1–P5 (§12), adding an unforgeable-provenance requirement for the helper's result (§4). The implementation follows this revised contract on `codex/step7-cpmm-paper-flow-policy`, locally and pending independent review (§14). It authorizes no request, operator command, operator packet, credential load or live run. Every qualification, admission and completeness flag stays literal `false`, and CPMM stays excluded from admission (`DexScreenerSingleCandidateMarketParser.ts` still rejects `"CPMM"`).
+**Status**: Independent review accepted the contract's direction and decided P1–P5 (§12), adding an unforgeable-provenance requirement for the helper's result (§4). **The implementation is accepted** after independent review through `9cd15fdb2c26965753dbd1821db087637c4dae8f` (§14; the reviewer independently passed all 15 policy tests, the 115 existing observation and reconciliation tests, additional provenance and counting checks, and confirmed `PIN_OK`). It authorizes no request, operator command, operator packet, credential load or live run. Every qualification, admission and completeness flag stays literal `false`, and CPMM stays excluded from admission (`DexScreenerSingleCandidateMarketParser.ts` still rejects `"CPMM"`).
 
 It builds on accepted work only:
 
@@ -264,9 +264,9 @@ Validation follows established practice:
 - the real pin check;
 - no timeout change.
 
-## 14. Implementation status
+## 14. Implementation status (accepted)
 
-The implementation of this revised contract is committed locally on `codex/step7-cpmm-paper-flow-policy` for independent review. It is not pushed or merged. Nothing is wired, no parser admission or strategy threshold exists, and no request, credential or live work was involved.
+The implementation of this revised contract is accepted through `9cd15fdb2c26965753dbd1821db087637c4dae8f` and integrated into `main`. Nothing is wired, no parser admission or strategy threshold exists, and no request, credential or live work was involved.
 
 - **Helper** (`cpmm-pool-observation-evidence.ts`): the verifier's body became the internal `inspectObservation(outDir, options, sink)`. `verifyCpmmObservationEvidence` calls it with no sink, so its results are unchanged; the existing observation suite (92 tests) and the slice 3 suite pass unchanged. `readCpmmObservationTransactionEvents` passes a sink, which the transaction analysis fills at the exact point where it records a `MATCHED`, replayable `RESOLVED_SWAPS` exchange, from that same analyzer call. Events are snapshotted field by field, with the decoder's `bigint` amounts converted straight to base-10 strings. Results are registered in a module-private `WeakSet`, checked by `isCpmmObservationTransactionEventsResult`.
 - **Policy** (`cpmm-paper-flow-policy.ts`): `evaluateCpmmPaperActiveWindowFlow` and the pure `collectCpmmPaperFlowEvents`, which validates every event and refuses duplicate keys. The evaluator applies it to genuine helper output only. It is exported so each event rule can be tested directly, because genuine decoder output never carries a malformed or duplicated event and forged copies fail provenance first. Also exported: `cpmmPaperFlowRatio` and the fixed constants.
