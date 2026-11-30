@@ -367,9 +367,9 @@ The contract for deriving paper-only buy and sell counts from fully reconciled, 
 
 The draft contract for composing one bounded, active-only CPMM observation with history, reconciliation and the paper-flow policy is in [`cpmm-active-window-composition-step7-contract.md`](cpmm-active-window-composition-step7-contract.md) (assessment §8.38.36). Revision 2's offline implementation is accepted after independent review through `56120d3`, which is offline acceptance only and not live authorization: the bounded optional run hooks, the composition, the decision snapshot, the result sealer and verifier, and the separate proposed profile (contract §13). The result-evidence fixes for the review of `2414c8f` (claim binding, sealer confinement, credential-free source checks) are recorded in contract §13.1. The proposed profile is for offline use only. Nothing is wired to a CLI, run live or authorized by it, there is no operator command for it, and neither profile in §4 is changed by it.
 
-## 24. Step 7 CPMM Active-Window Composition CLI (Offline; For Review)
+## 24. Step 7 CPMM Active-Window Composition CLI (Offline Accepted)
 
-The thin composition CLI is implemented offline for independent review ([`cpmm-active-window-cli-step7-contract.md`](cpmm-active-window-cli-step7-contract.md), assessment §8.38.37). It reuses the accepted composition and verifier, and the observation CLI in §1–§8 is unchanged. Only the commands below may be used. This runbook gives no live command: `--live` exists only so that the acquiring path can be tested offline with injected dependencies, and it is not operator approval.
+The thin composition CLI is accepted offline after independent review through `921d14a` ([`cpmm-active-window-cli-step7-contract.md`](cpmm-active-window-cli-step7-contract.md), assessment §8.38.37). This is offline acceptance only and does not authorize any live run, operator packet, or credential load. It reuses the accepted composition and verifier, and the observation CLI in §1–§8 is unchanged. Only the commands below may be used. This runbook gives no live command: `--live` exists only so that the acquiring path can be tested offline with injected dependencies, and it is not operator approval.
 
 **Help** (nothing loaded or written):
 

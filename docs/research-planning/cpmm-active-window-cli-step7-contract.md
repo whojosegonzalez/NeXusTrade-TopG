@@ -1,6 +1,6 @@
 # CPMM Active-Window Composition CLI: Step 7 Contract
 
-**Status**: Revision 1 with the review's decisions on `2e1cfe0` (§8), implemented offline for independent review on `codex/step7-composition-cli-contract` (§9). It is committed locally only, not pushed or merged. It authorizes no live run, operator command, operator packet or credential load, and adds no live command to the runbook. Every qualification, admission and completeness flag stays literal `false`.
+**Status**: **Offline implementation accepted after independent review through `921d14a466aaa9ed5a370f138b71fe82e6ba45b3`** (137 affected tests, 4 review checks, all 10 version comparisons, and the pin check independently passed; integrated into `main` by fast-forward). **This acceptance is offline only.** It authorizes no live run, operator command, operator packet, or credential load, and adds no live command to the runbook. Every qualification, admission and completeness flag stays literal `false`.
 
 It builds on the offline composition accepted through `56120d3451716d968c38299a9bd5516e0f91ebbd` ([composition contract](cpmm-active-window-composition-step7-contract.md)). That acceptance is offline only.
 
@@ -255,7 +255,7 @@ The digest is the SHA-256 of the printed plan JSON. The plan holds no credential
 
 ## 9. Implementation record
 
-Implemented offline and committed locally for review. It is not pushed or merged. No real configuration or credential was loaded, no provider request was made, no operator packet exists, and nothing ran live.
+**Status of record**: Offline implementation accepted through `921d14a466aaa9ed5a370f138b71fe82e6ba45b3` after independent review (137 affected tests, 4 review checks, all 10 version comparisons, and the pin check passed). No real configuration or credential was loaded, no provider request was made, no operator packet exists, and nothing ran live.
 
 - **Entry point** (`cpmm-active-window.ts`):
   - It parses arguments, builds the plan and its digest, and calls `runCpmmActiveWindowComposition` (live) or `verifyCpmmActiveWindowResult` (verify).

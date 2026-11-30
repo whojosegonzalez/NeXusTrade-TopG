@@ -12606,9 +12606,9 @@ Implementation notes and limitations are in contract §13. Tests are synthetic a
 - **Result**: a derived result bundle bound to the four source manifests, with runtime observations and facts verified after capture in separate files, and a read-only verifier.
 - **Open decisions**: K1–K6 (architecture hook, profile, margins, readiness, bootstrap failure, snapshot durability).
 
-#### 8.38.37 Step 7 CPMM Active-Window Composition CLI Contract (For Review)
+#### 8.38.37 Step 7 CPMM Active-Window Composition CLI Contract (Offline Acceptance)
 
-**Status**: **Revision 1, with review decisions K1–K4, is implemented offline and committed locally for independent review (not pushed or merged).** The thin entry point `cpmm-active-window.ts` reuses the accepted composition and verifier, with 17 offline tests (CL01–CL18, including CL09b and CL12's `git` version-history check; outcomes projected through the closed vocabulary to `UNKNOWN`; eligibility/counts gated on `VERIFIED` non-error outcomes, otherwise `NOT_VERIFIED`). `--live` is exercised only with synthetic injected dependencies. No live run, operator packet or credential load is authorized. The full contract is in [`cpmm-active-window-cli-step7-contract.md`](cpmm-active-window-cli-step7-contract.md).
+**Status**: **Offline implementation accepted after independent review through `921d14a466aaa9ed5a370f138b71fe82e6ba45b3`** (137 affected tests, four review checks, all 10 version comparisons, and the pin check independently passed; offline acceptance only, not live authorization). The thin entry point `cpmm-active-window.ts` reuses the accepted composition and verifier, with 17 offline tests (CL01–CL18, including CL09b and CL12's `git` version-history check; outcomes projected through the closed vocabulary to `UNKNOWN`; eligibility/counts gated on `VERIFIED` non-error outcomes, otherwise `NOT_VERIFIED`). `--live` is exercised only with synthetic injected dependencies. No live run, operator packet or credential load is authorized. The full contract is in [`cpmm-active-window-cli-step7-contract.md`](cpmm-active-window-cli-step7-contract.md).
 
 - **Proposal**: a thin entry point, `cpmm-active-window.ts`, that only reuses the accepted composition, verifier and profile check. The observation CLI and its profiles are unchanged.
 - **Modes**:
