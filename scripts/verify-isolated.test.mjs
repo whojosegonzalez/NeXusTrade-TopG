@@ -51,6 +51,7 @@ test("the CPMM script suites are an explicit, guarded offline selection with env
     "src/scripts/cpmm-pool-observation-run.test.ts",
     "src/scripts/cpmm-pool-observation.test.ts",
     "src/scripts/cpmm-retrospective-transaction.test.ts",
+    "src/scripts/cpmm-window-reconciliation.test.ts",
     "src/scripts/evidence-credential-sanitizer.test.ts",
   ]);
   assert.ok(config.test.include.every((p) => !/[*?{}[\]]/.test(p)));

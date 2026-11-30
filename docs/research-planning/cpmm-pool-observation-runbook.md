@@ -357,4 +357,4 @@ The contract for sealing and verifying history evidence, and for linking it to o
 
 ## 21. Step 7 Slice 3 Contract: Bounded Window Reconciliation (For Review)
 
-The contract for reconciling one CPMM observation window against linked, verified history evidence is in [`cpmm-window-reconciliation-step7-slice3-contract.md`](cpmm-window-reconciliation-step7-slice3-contract.md) (assessment §8.38.34). It is documentation only and pending independent review. Nothing is implemented, wired, run or authorized by it, and there is no operator command for it.
+The contract for reconciling one CPMM observation window against linked, verified history evidence is in [`cpmm-window-reconciliation-step7-slice3-contract.md`](cpmm-window-reconciliation-step7-slice3-contract.md) (assessment §8.38.34). Review accepted its architecture and defaults; the isolated, unwired evaluator is implemented locally and pending independent review. Nothing is wired, run or authorized by it, and there is no operator command for it.

@@ -12571,7 +12571,7 @@ Implementation notes and limitations are in contract §13. Tests are synthetic a
 
 #### 8.38.34 Step 7 Slice 3 Contract: Bounded CPMM Window Reconciliation (For Review)
 
-**Status**: **Contract for independent review; documentation only.** Nothing is implemented. It authorizes no implementation, request, operator command, operator packet, credential load or live run, and all qualification and admission flags remain `false`. The full contract is in [`cpmm-window-reconciliation-step7-slice3-contract.md`](cpmm-window-reconciliation-step7-slice3-contract.md).
+**Status**: **Architecture and the D1–D8 defaults accepted by independent review**, with two added requirements (transaction-result availability at the decision time, and explicit comparison rules for unknown positions and epoch-wide ledger conflicts). **The isolated, unwired evaluator is implemented locally on `codex/step7-slice3-contract` and pending independent review.** It authorizes no request, operator command, operator packet, credential load or live run, and all qualification and admission flags remain `false`. The full contract is in [`cpmm-window-reconciliation-step7-slice3-contract.md`](cpmm-window-reconciliation-step7-slice3-contract.md).
 
 - **What it proposes**: a read-only loader that runs the accepted observation and history verifiers unchanged and reads only digest-bound sealed documents, and a pure evaluator for one acquisition-bound pool, one epoch and one 60-second window ending at the verified cutoff. It compares the covered history signature set with the observation's accounting records by signature, verified slot and block time.
 - **Blocking outcomes**:
