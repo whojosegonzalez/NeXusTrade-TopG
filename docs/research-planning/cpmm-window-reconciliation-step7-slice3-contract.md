@@ -1,6 +1,6 @@
 # CPMM Bounded Window Reconciliation: Step 7 Slice 3 Implementation Contract
 
-**Status**: Contract for independent review. Documentation only: nothing here is implemented, and it authorizes no implementation, request, operator command, operator packet, credential load or live run. All qualification and admission flags remain literal `false`, and CPMM stays excluded from admission (`DexScreenerSingleCandidateMarketParser.ts` still rejects `"CPMM"`).
+**Status**: Independent review accepted the architecture and the D1–D8 defaults (§14) for this isolated, unwired evaluator, and added two requirements: transaction-result availability at the decision time (§6 item 8) and two explicit comparison rules (§4). The implementation follows this revised contract on `codex/step7-slice3-contract`, locally and pending independent review (§15). It authorizes no request, operator command, operator packet, credential load or live run. All qualification and admission flags remain literal `false`, and CPMM stays excluded from admission (`DexScreenerSingleCandidateMarketParser.ts` still rejects `"CPMM"`).
 
 It builds on accepted work only:
 
@@ -47,7 +47,7 @@ It builds on accepted work only:
 `loadCpmmWindowReconciliationEvidence({ observationDir, acquisitionDir, historyDirs: { bootstrap?, enumeration }, analysisSecrets })`. Every value is supplied explicitly and read through own data properties. Nothing comes from configuration or the environment.
 
 1. `verifyCpmmObservationEvidence(observationDir, { acquisitionDir, historyDirs, analysisSecrets })`, unchanged.
-2. Observation documents: the loader reads the manifest bytes once, and their SHA-256 must equal the verification's `manifestSha256`. It then reads `run-plan.json`, `collector.json` and `ledger.json`; each file's SHA-256 must equal its manifest entry.
+2. Observation documents: the loader reads the manifest bytes once, and their SHA-256 must equal the verification's `manifestSha256`. It then reads `run-plan.json`, `collector.json`, `ledger.json` and `session-ledger.json`; each file's SHA-256 must equal its manifest entry.
 3. Enumeration documents: the loader reads `history-manifest.json`, whose SHA-256 must equal the enumeration role's `linkedManifestSha256` and `manifestSha256` in `historyLinkage`. It then reads `operation.json`, and its SHA-256 must equal its manifest entry.
 4. Computes `W` from the loaded cutoff (§3), then calls `verifyCpmmHistoryEvidence(enumerationDir, { acquisitionDir, bootstrapDir, windows: [W] })` unchanged. That verification's `manifestSha256` must equal the linked digest.
 
@@ -57,17 +57,18 @@ Any digest disagreement is `EVIDENCE_CHANGED_AFTER_VERIFICATION`, and the docume
 
 ### 2.3 Inputs to the evaluator
 
-| Input                                                                                                        | Source                               | Provenance                                                                                                                                                                                                                                                                                       |
-| ------------------------------------------------------------------------------------------------------------ | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Observation integrity, retention, acquisition binding, rederivation, `historyLinkage`                        | §2.2 step 1                          | Verified                                                                                                                                                                                                                                                                                         |
-| Pool binding and epoch                                                                                       | `run-plan.json` (`binding`, `epoch`) | Verified (integrity); the binding is acquisition-bound only when `poolContextProvenance` is `ACQUIRED_BOUND`                                                                                                                                                                                     |
-| Collector epoch report (`subscription`, `acknowledgedAtMs`, `closedAtMs`, `state`, `collectionClean`)        | `collector.json`                     | Verified by replay only when `rederivation.components.collector.status` is `REPRODUCED` with `epochReportCompared: true`; otherwise not usable                                                                                                                                                   |
-| Accounting records, epochs and counters                                                                      | `ledger.json`                        | Verified structurally (`STRUCTURALLY_CONSISTENT`). A record's `verifiedSlot` and `verifiedBlockTimeSec` count as corroborated only with `coverage.eventMetadata: true` and transaction analysis `REPRODUCED`. Dispositions, ingestion counts and tracker acceptance remain the runtime's report. |
-| History evidence (`records` with class, slot, block time and `err`; `cutoff` with `retrievedAtMs`; `anchor`) | `operation.json` `evidence`          | Verified only when the enumeration verification is `usable` with reanalysis `REPRODUCED`. Stage A then compared the recorded evidence with its reproduction on every analysis key, including `records`, `cutoff` and `anchor` (`EVIDENCE_KEYS`). Otherwise not usable.                           |
-| History decision time (`decidedAtMs`)                                                                        | `operation.json`                     | Verified against stage A's timing rules                                                                                                                                                                                                                                                          |
-| Window evaluation of `W`                                                                                     | §2.2 step 4                          | Verified by stage A over its reproduced evidence                                                                                                                                                                                                                                                 |
-| `decisionTimeMs`                                                                                             | `options` of the evaluator           | **Supplied assertion** (host milliseconds). The evaluator reads no clock.                                                                                                                                                                                                                        |
-| `analysisSecrets`                                                                                            | loader input                         | Supplied explicitly and passed only to the observation verifier, which already requires them for transaction analysis. Synthetic values in tests. Never logged, retained or returned.                                                                                                            |
+| Input                                                                                                        | Source                               | Provenance                                                                                                                                                                                                                                                                                                                                  |
+| ------------------------------------------------------------------------------------------------------------ | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Observation integrity, retention, acquisition binding, rederivation, `historyLinkage`                        | §2.2 step 1                          | Verified                                                                                                                                                                                                                                                                                                                                    |
+| Pool binding and epoch                                                                                       | `run-plan.json` (`binding`, `epoch`) | Verified (integrity); the binding is acquisition-bound only when `poolContextProvenance` is `ACQUIRED_BOUND`                                                                                                                                                                                                                                |
+| Collector epoch report (`subscription`, `acknowledgedAtMs`, `closedAtMs`, `state`, `collectionClean`)        | `collector.json`                     | Verified by replay only when `rederivation.components.collector.status` is `REPRODUCED` with `epochReportCompared: true`; otherwise not usable                                                                                                                                                                                              |
+| Accounting records, epochs and counters                                                                      | `ledger.json`                        | Verified structurally (`STRUCTURALLY_CONSISTENT`). A record's `verifiedSlot` and `verifiedBlockTimeSec` count as corroborated only with `coverage.eventMetadata: true` and transaction analysis `REPRODUCED`. Dispositions, ingestion counts and tracker acceptance remain the runtime's report.                                            |
+| History evidence (`records` with class, slot, block time and `err`; `cutoff` with `retrievedAtMs`; `anchor`) | `operation.json` `evidence`          | Verified only when the enumeration verification is `usable` with reanalysis `REPRODUCED`. Stage A then compared the recorded evidence with its reproduction on every analysis key, including `records`, `cutoff` and `anchor` (`EVIDENCE_KEYS`). Otherwise not usable.                                                                      |
+| History decision time (`decidedAtMs`)                                                                        | `operation.json`                     | Verified against stage A's timing rules                                                                                                                                                                                                                                                                                                     |
+| Window evaluation of `W`                                                                                     | §2.2 step 4                          | Verified by stage A over its reproduced evidence                                                                                                                                                                                                                                                                                            |
+| Transaction completion times                                                                                 | `session-ledger.json` `window`       | Verified only through a binding: the observation verifier's transaction rederivation pairs an exchange `seq` with its `signature` (`comparison: MATCHED`), and the session-ledger window entry with that `seq` must be the observation's `CPMM_GET_TRANSACTION` request for that signature. An unbound timestamp is never used (§6 item 8). |
+| `decisionTimeMs`                                                                                             | `options` of the evaluator           | **Supplied assertion** (host milliseconds). The evaluator reads no clock.                                                                                                                                                                                                                                                                   |
+| `analysisSecrets`                                                                                            | loader input                         | Supplied explicitly and passed only to the observation verifier, which already requires them for transaction analysis. Synthetic values in tests. Never logged, retained or returned.                                                                                                                                                       |
 
 **Loader provenance mark.** The loader registers its frozen result in a module-private `WeakSet`. Given anything else, the evaluator still evaluates every rule, but always adds the blocking code `INPUT_PROVENANCE_UNVERIFIED`. Synthetic in-memory inputs can therefore exercise each rule, but only genuine verified bundles can ever reach a non-blocked status.
 
@@ -84,6 +85,8 @@ Any digest disagreement is `EVIDENCE_CHANGED_AFTER_VERIFICATION`, and the docume
 
 Notation: `H` is the covered history signature set for `W`. `R` is the set of all history records in the loaded evidence, of any class. `L` is the set of ledger first records of the plan's epoch placed in `W`.
 
+**Known values only.** A null verified slot or block time is an unknown position (`POSITION_UNKNOWN`), never a conflict with a known history value. Only known values are compared, and two known values that differ are a contradiction.
+
 **Placement** restates the ledger's `summarize` rule with the verified cutoff (`S_c`, `T_c × 1000`):
 
 - `UNKNOWN` when `verifiedSlot` or `verifiedBlockTimeSec` is null;
@@ -95,23 +98,25 @@ Notified values never place a record.
 
 **Per signature** (each check runs independently; one finding never hides another):
 
-| Case                                                                                                                 | Outcome                                                                                     |
-| -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `s ∈ H`, no ledger first record for `s` in any epoch                                                                 | `HISTORY_ONLY` (blocks)                                                                     |
-| `s ∈ H`, its first record belongs to another epoch                                                                   | `CROSS_EPOCH_EVIDENCE` (blocks)                                                             |
-| `s ∈ H`, record of this epoch with placement `UNKNOWN`                                                               | `POSITION_UNKNOWN` (blocks)                                                                 |
-| `s ∈ H` or `s ∈ L`: verified slot ≠ the history record's slot                                                        | `METADATA_CONFLICT_SLOT` (blocks)                                                           |
-| `s ∈ H` or `s ∈ L`: verified block time ≠ the history record's block time                                            | `METADATA_CONFLICT_BLOCK_TIME` (blocks)                                                     |
-| The ledger record's `metadataConflict` is `true` (derived by the ledger from its exact aggregates)                   | `METADATA_CONFLICT_LEDGER` (blocks)                                                         |
-| `s ∈ L`, `s ∉ R`                                                                                                     | `NOTIFIED_NOT_IN_HISTORY` (always blocks: provider-index evidence contradicting the stream) |
-| `s ∈ L`, `s ∈ R` but `s ∉ H`                                                                                         | The slot and time conflicts above, plus `NOTIFIED_NOT_IN_HISTORY`                           |
-| Disposition `PENDING`, `UNRESOLVED` or `INGESTION_INCOMPLETE`                                                        | `UNRESOLVED_RECORD` (blocks), with the disposition and `blockingClass` listed               |
-| Disposition `POLICY_PENDING`, `NO_TARGET_SWAP_POLICY_UNREVIEWED`                                                     | `POLICY_PENDING_NO_TARGET_SWAP` (blocks; §7)                                                |
-| Disposition `POLICY_PENDING`, `FAILED_TRANSACTION_POLICY_UNREVIEWED`, or a history record in `H` with non-null `err` | `POLICY_PENDING_FAILED_TRANSACTION` (blocks; §7)                                            |
-| History `err` non-null and disposition `INGESTED`                                                                    | `METADATA_CONFLICT_FAILURE_STATUS` (blocks)                                                 |
-| `INGESTED`, same epoch, placement `IN`, slot and time equal, no conflict, history `err` null                         | `MATCHED`                                                                                   |
+| Case                                                                                                                             | Outcome                                                                                     |
+| -------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `s ∈ H`, no ledger first record for `s` in any epoch                                                                             | `HISTORY_ONLY` (blocks)                                                                     |
+| `s ∈ H`, its first record belongs to another epoch                                                                               | `CROSS_EPOCH_EVIDENCE` (blocks)                                                             |
+| `s ∈ H`, record of this epoch with placement `UNKNOWN`                                                                           | `POSITION_UNKNOWN` (blocks)                                                                 |
+| `s ∈ H` or `s ∈ L`: known verified slot ≠ the history record's slot                                                              | `METADATA_CONFLICT_SLOT` (blocks)                                                           |
+| `s ∈ H` or `s ∈ L`: known verified block time ≠ the history record's block time                                                  | `METADATA_CONFLICT_BLOCK_TIME` (blocks)                                                     |
+| Any first record of the selected epoch with `metadataConflict: true`, whatever its placement (`OUT` and `AFTER_CUTOFF` included) | `METADATA_CONFLICT_LEDGER` (blocks)                                                         |
+| `s ∈ L`, `s ∉ R`                                                                                                                 | `NOTIFIED_NOT_IN_HISTORY` (always blocks: provider-index evidence contradicting the stream) |
+| `s ∈ L`, `s ∈ R` but `s ∉ H`                                                                                                     | The slot and time conflicts above, plus `NOTIFIED_NOT_IN_HISTORY`                           |
+| Disposition `PENDING`, `UNRESOLVED` or `INGESTION_INCOMPLETE`                                                                    | `UNRESOLVED_RECORD` (blocks), with the disposition and `blockingClass` listed               |
+| Disposition `POLICY_PENDING`, `NO_TARGET_SWAP_POLICY_UNREVIEWED`                                                                 | `POLICY_PENDING_NO_TARGET_SWAP` (blocks; §7)                                                |
+| Disposition `POLICY_PENDING`, `FAILED_TRANSACTION_POLICY_UNREVIEWED`, or a history record in `H` with non-null `err`             | `POLICY_PENDING_FAILED_TRANSACTION` (blocks; §7)                                            |
+| History `err` non-null and disposition `INGESTED`                                                                                | `METADATA_CONFLICT_FAILURE_STATUS` (blocks)                                                 |
+| `INGESTED`, same epoch, placement `IN`, slot and time equal, no conflict, history `err` null                                     | `MATCHED`                                                                                   |
 
 **Comparison sets.** Every signature in `H ∪ L` appears in exactly one primary list. Where several cases apply, the first in this order wins: `crossEpoch`, `historyOnly`, `notifiedNotInHistory`, `positionUnknown`, `unresolved`, `policyPending`, `conflicted`, `matched`. Every blocking code that applies is still reported. Conflicts are also listed separately with their kind, and a conflicting signature is never in `matched`. Each list is sorted and bounded by its source: `H` holds at most 60 records (3 pages of 20), and `L` at most the ledger's retained records.
+
+**Epoch-wide metadata conflicts.** As the accepted `summarize` does, a conflicted first record of the selected epoch blocks every window of the epoch, even when it is placed `OUT` or `AFTER_CUTOFF`. A conflicted first record of another epoch blocks when a retained duplicate of it was received in the selected epoch, or when its dropped duplicate details hide whether one was.
 
 **Unknown positions anywhere in the epoch.** As in the ledger, a first record of this epoch with placement `UNKNOWN` is counted in every window of the epoch, so it blocks even when its signature is not in `H` (`POSITION_UNKNOWN`).
 
@@ -151,6 +156,15 @@ The checks run in this order, and every failure is reported:
 5. **Contradictory timing**: a cutoff block time after its own retrieval (`T_c × 1000 > cutoff.retrievedAtMs`) is `TIMING_CONTRADICTED_CUTOFF_AFTER_RETRIEVAL`, and blocks (policy decision D3).
 6. **Epoch start**: `decisionTimeMs` before the epoch's `observationStartMs` is `FRONTIER_BEFORE_EPOCH_START`, the ledger's own refusal of such a frontier.
 7. **Information only**: `onChainCutoffAgeMs = decisionTimeMs − T_c × 1000` is reported, but not applied (policy decision D2).
+8. **Transaction-result availability**. Receiving a notification before the decision does not show that its resolution evidence was available then: the `getTransaction` response can complete afterwards. For every transaction result used to support a match (each signature that would otherwise be `MATCHED`):
+   - its completion time is taken only from the bound session-ledger entry (§2.3): exactly one rederived exchange for the signature with `comparison: MATCHED`, and exactly one window entry with that `seq`, purpose `CPMM_GET_TRANSACTION`, `requestedIdentity` equal to the signature, and a safe-integer `completedAtMs` at or after its `dispatchedAtMs`;
+   - an unavailable or invalid bound completion (no analysis, no or several bound exchanges, no or several entries, a mismatched entry, or a null or invalid time) is `TIMING_UNAVAILABLE_TRANSACTION_COMPLETION`;
+   - completion after `decisionTimeMs` is `FUTURE_DATED_EVIDENCE_TRANSACTION_COMPLETION`;
+   - completion exactly at `decisionTimeMs` is accepted.
+
+   A signature failing either check is listed in `comparison.completionUnavailable` or `comparison.completionAfterDecision` and is never `MATCHED`.
+
+   **Limitation**: HTTP completion does not show that the tracker had ingested the events by that instant. Ingestion acceptance stays the recorded runtime claim, and snapshots taken at the decision boundary belong to later runtime wiring (§13).
 
 Host times come from the session clock that recorded them, and on-chain times from block times. The result keeps the two apart, labelled `timeBasis: "HOST"` or `"ON_CHAIN"`.
 
@@ -192,7 +206,7 @@ The AMM v4 PAPER quiet- and active-window opt-ins and the AMM failed-transaction
 | Pool, epoch | `POOL_BINDING_MISMATCH`, `LEDGER_EPOCHS_UNEXPECTED`, `CROSS_EPOCH_EVIDENCE`, `CROSS_EPOCH_DUPLICATE`                                                                                                                                                                                                                                                                                                     |
 | Comparison  | `HISTORY_ONLY`, `NOTIFIED_NOT_IN_HISTORY`, `UNRESOLVED_RECORD`, `POSITION_UNKNOWN`, `LATE_RECORD`, `LATE_RECORD_UNKNOWN`, `METADATA_CONFLICT_SLOT`, `METADATA_CONFLICT_BLOCK_TIME`, `METADATA_CONFLICT_LEDGER`, `METADATA_CONFLICT_FAILURE_STATUS`, `POLICY_PENDING_NO_TARGET_SWAP`, `POLICY_PENDING_FAILED_TRANSACTION`, `LEDGER_ACCOUNTING_GAP_<CODE>`                                                 |
 | Collection  | `COLLECTION_NOT_CLEAN`, `SUBSCRIPTION_NOT_ACKNOWLEDGED`, `WARM_UP`, `OBSERVATION_ENDED_BEFORE_DECISION`, `OBSERVATION_TIMING_UNAVAILABLE`                                                                                                                                                                                                                                                                |
-| Timing      | `TIMING_UNAVAILABLE_CUTOFF_RETRIEVAL`, `TIMING_UNAVAILABLE_HISTORY_DECISION`, `FUTURE_DATED_EVIDENCE_CUTOFF_RETRIEVAL`, `FUTURE_DATED_EVIDENCE_HISTORY_DECISION`, `STALE_DATA`, `TIMING_CONTRADICTED_CUTOFF_AFTER_RETRIEVAL`, `FRONTIER_BEFORE_EPOCH_START`                                                                                                                                              |
+| Timing      | `TIMING_UNAVAILABLE_CUTOFF_RETRIEVAL`, `TIMING_UNAVAILABLE_HISTORY_DECISION`, `FUTURE_DATED_EVIDENCE_CUTOFF_RETRIEVAL`, `FUTURE_DATED_EVIDENCE_HISTORY_DECISION`, `STALE_DATA`, `TIMING_CONTRADICTED_CUTOFF_AFTER_RETRIEVAL`, `FRONTIER_BEFORE_EPOCH_START`, `TIMING_UNAVAILABLE_TRANSACTION_COMPLETION`, `FUTURE_DATED_EVIDENCE_TRANSACTION_COMPLETION`                                                 |
 
 `<STATUS>` and `<CODE>` take values only from the accepted modules' own closed enumerations, so every code is drawn from a fixed, finite set.
 
@@ -210,7 +224,7 @@ In addition to the default and CPMM history assumptions carried verbatim:
 
 - The history window set is what the provider's address-signature index returned up to the cutoff. Index lag or omission of intermediate transactions stays undetectable, and a witnessed anchor proves only that the anchor appeared. A `RECONCILED_ACTIVE_WINDOW_POLICY_PENDING` result is provider-relative agreement between two provider-dependent sources: the stream and the index.
 - `logsSubscribe` mentions and the address index may differ in coverage. Any difference blocks, and is never treated as a correction (§8.38.31 §5).
-- Ledger records are verified structurally only. Dispositions, ingestion counts and tracker acceptance are the recorded runtime report. The ledger is not re-executed, and no tracker state is sealed, so stream gaps visible only to the tracker are not evaluated.
+- Ledger records are verified structurally only. Dispositions, ingestion counts and tracker acceptance are the recorded runtime report. A bound HTTP completion time shows when the transaction response was available, not when the tracker ingested its events. The ledger is not re-executed, and no tracker state is sealed, so stream gaps visible only to the tracker are not evaluated.
 - Linkage shows consistency with one session, never identity.
 - Host and on-chain clocks are compared only where §5 and §6 say so, without a reviewed skew tolerance.
 - History `err` is not checked against a resolved transaction error, and R8 null-time inference stays deferred (slice 1 §11 item 3).
@@ -246,6 +260,14 @@ Genuine bundles come from composed runs of the accepted components over syntheti
 - **W16 Purity**: no file, clock, network, timer or environment access during evaluation (spies and the offline guard); importing is inert; no `RaydiumAmmV4*` or AMM evaluator import (static check); the tracker is never touched.
 - **W17** The non-certification flags are literal `false`, and the assumptions and uncertainties are carried verbatim, in every outcome.
 - **W18 Placement parity**: on the genuine run, the evaluator's `L`, `positionUnknown` and late sets equal what the real in-memory ledger's `summarize` reports for the same window and frontier.
+- **W19 Transaction completion (genuine bundles)**:
+  - the notification received before the decision but its `getTransaction` completed after it: `FUTURE_DATED_EVIDENCE_TRANSACTION_COMPLETION`;
+  - completion exactly at the decision: accepted;
+  - completion unavailable (no analysis binding): `TIMING_UNAVAILABLE_TRANSACTION_COMPLETION`.
+
+  Pure cases cover each unbound or invalid entry.
+
+- **W20 Comparison rules**: a null verified slot or time against a known history value is `POSITION_UNKNOWN` without a conflict; a conflicted record of the selected epoch placed `OUT` or `AFTER_CUTOFF` still blocks; a conflicted record of another epoch blocks only when referenced from the selected epoch.
 
 Validation follows established practice:
 
@@ -258,13 +280,13 @@ Validation follows established practice:
 
 ## 12. Files, pin and CI
 
-| File                                                        | Change                                                                                                                    |
-| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `backend/src/scripts/cpmm-window-reconciliation.ts`         | New: loader and pure evaluator                                                                                            |
-| `backend/src/scripts/cpmm-window-reconciliation.test.ts`    | New: W01–W18, with its own composed-run harness (D6)                                                                      |
-| `scripts/vitest.cpmm-scripts.config.ts`                     | The new test added by name (as stage A did); nothing else                                                                 |
-| `backend/src/scripts/paper-pilot-handoff.ts` and `.test.ts` | Separate commit: the two exact new paths added to `ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER`, with near-miss refusal tests |
-| This contract, assessment §8.38.34 and runbook §21          | Status only                                                                                                               |
+| File                                                                           | Change                                                                                                                    |
+| ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| `backend/src/scripts/cpmm-window-reconciliation.ts`                            | New: loader and pure evaluator                                                                                            |
+| `backend/src/scripts/cpmm-window-reconciliation.test.ts`                       | New: W01–W18, with its own composed-run harness (D6)                                                                      |
+| `scripts/vitest.cpmm-scripts.config.ts` and `scripts/verify-isolated.test.mjs` | The new test added by name to the guarded CPMM selection and to the isolated-selection assertion; nothing else            |
+| `backend/src/scripts/paper-pilot-handoff.ts` and `.test.ts`                    | Separate commit: the two exact new paths added to `ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER`, with near-miss refusal tests |
+| This contract, assessment §8.38.34 and runbook §21                             | Status only                                                                                                               |
 
 - **Runner pin**: additions by exact path only. `REVIEWED_RUNNER_COMMIT` and every reviewed blob and tree modification stay unchanged. No accepted module (observation evidence, history evidence, witnessed history, ledger, collector, recorder, session, adapter, decoder, tracker, AMM evaluator) changes, so no other pin entry is touched. The real pin check (`--pin-only --pinned-commit <sha>`) must give `PIN_OK` on each commit.
 - **CI**: isolated verification on `ubuntu-latest` and `windows-latest` runs the CPMM script selection, so the new test runs on both. The tests compose genuine runs, so they remove their own copies and fixtures as the stage B block does, keeping the suite's cleanup within its existing hook timeout without changing it.
@@ -293,3 +315,7 @@ These cannot be resolved from accepted requirements. Each has a proposed default
 6. **D6 Test harness.** Proposed: the new test builds its own composed runs from the accepted components (a port of the stage B harness with a provenance note), leaving the accepted test file unchanged. The alternative is to extract a shared fixture module, which changes an accepted test file.
 7. **D7 Bootstrap linkage.** Proposed: `NO_OVERLAP` is acceptable for the bootstrap role only, since its page normally precedes the observation window. The enumeration must be `LINKED`.
 8. **D8 Count unavailability.** Proposed: an other-exchange count that is unavailable under recorder key overflow blocks (`LINK_COUNT_UNAVAILABLE`), never assumed to agree.
+
+## 15. Implementation status
+
+The implementation of this revised contract is committed locally on `codex/step7-slice3-contract` for independent review. It is not pushed or merged. It changes no accepted component, imports no AMM v4 evaluator or pool validation, calls no tracker, and wires, retrieves, allocates and approves nothing.
