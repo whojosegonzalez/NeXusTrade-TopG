@@ -1,6 +1,6 @@
 # Step 7 Contract: Bounded Pre-Handoff Burst Queue (`CpmmPoolConnectionOwner`)
 
-**Status**: **Stage A independently accepted through `39398ec26179b5a2762fd5db9cca0f45f321dfc0`**. **Stage B independently accepted through `b302602a90eeddac7feb4c8a1dd49c097f5d37c5`**. **Stage C is implemented offline and awaits independent review.** The CLI defaults to V1; `--profile v2` opts into the queue and advertises linked observation schema 5 and decision-state version 2. No live execution or operator packet is authorized.
+**Status**: **Stage A independently accepted through `39398ec26179b5a2762fd5db9cca0f45f321dfc0`**. **Stage B independently accepted through `b302602a90eeddac7feb4c8a1dd49c097f5d37c5`**. **Stage C implementation `c78413994476f0c00ee1997e9346802a71871d1f` and pin refresh `34dcb2734fe4f8ce8e223f6f06223e44637aa3ea` independently accepted.** The CLI defaults to V1; `--profile v2` opts into the queue and advertises linked observation schema 5 and decision-state version 2. The next step is a separate synthetic-only V2 offline rehearsal. No live execution or operator packet is authorized.
 
 ---
 
