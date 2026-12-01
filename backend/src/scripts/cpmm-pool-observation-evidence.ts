@@ -6830,6 +6830,46 @@ function collectExchangeTimingBySig(docs: Map<string, Record<string, unknown>>):
   return { bySig, sessionWindowComplete: obsWindow?.status === "CONSISTENT" };
 }
 
+function checkRecordedExchangeTiming(params: {
+  readonly f: Findings;
+  readonly ex: QueueExchangeTiming | undefined;
+  readonly sessionWindowComplete: boolean;
+  readonly clockUncertain: boolean;
+  readonly receivedAtMs: number;
+  readonly dispatchAtMs: number | null;
+  readonly settledAtMs: number | null;
+}): boolean {
+  const { f, ex, sessionWindowComplete, clockUncertain, receivedAtMs, dispatchAtMs, settledAtMs } =
+    params;
+  if (ex === undefined) {
+    if (sessionWindowComplete) f.add("MISMATCH", "QUEUE_EXCHANGE_MISSING");
+    return !sessionWindowComplete;
+  }
+  if (ex.ambiguous) {
+    f.add("MISMATCH", "QUEUE_EXCHANGE_AMBIGUOUS");
+    return false;
+  }
+  const hasDispatch = ex.dispatchedAtMs !== null;
+  const hasCompleted = ex.completedAtMs !== null;
+  if (!clockUncertain) {
+    if (hasDispatch) {
+      if (ex.dispatchedAtMs! < receivedAtMs) {
+        f.add("MISMATCH", "QUEUE_EXCHANGE_BEFORE_RECEIPT");
+      }
+      if (dispatchAtMs !== null && ex.dispatchedAtMs! < dispatchAtMs) {
+        f.add("MISMATCH", "QUEUE_EXCHANGE_BEFORE_DISPATCH");
+      }
+    }
+    if (hasCompleted && settledAtMs !== null && settledAtMs < ex.completedAtMs!) {
+      f.add("MISMATCH", "QUEUE_SETTLEMENT_BEFORE_EXCHANGE");
+    }
+    if (hasDispatch && hasCompleted && ex.completedAtMs! < ex.dispatchedAtMs!) {
+      f.add("MISMATCH", "QUEUE_EXCHANGE_TIMING_REGRESSION");
+    }
+  }
+  return !hasDispatch || !hasCompleted;
+}
+
 function sameIdentity(
   t: Record<string, unknown>,
   ref: {
@@ -7395,27 +7435,18 @@ function checkOwnerQueueStructure(
             if (factKind === null) {
               exchangeTimingMissing = true;
             } else if (requiresDispatch(factKind, factCode)) {
-              const ex = exchangeBySig.get(identity.signature);
-              if (ex === undefined) {
-                if (sessionWindowComplete) f.add("MISMATCH", "QUEUE_EXCHANGE_MISSING");
-                else exchangeTimingMissing = true;
-              } else if (ex.ambiguous) {
-                f.add("MISMATCH", "QUEUE_EXCHANGE_AMBIGUOUS");
-              } else if (ex.dispatchedAtMs === null || ex.completedAtMs === null) {
+              if (
+                checkRecordedExchangeTiming({
+                  f,
+                  ex: exchangeBySig.get(identity.signature),
+                  sessionWindowComplete,
+                  clockUncertain,
+                  receivedAtMs: identity.receivedAtMs,
+                  dispatchAtMs: entry?.dispatchAtMs ?? null,
+                  settledAtMs: atMs,
+                })
+              ) {
                 exchangeTimingMissing = true;
-              } else if (!clockUncertain) {
-                if (ex.completedAtMs < ex.dispatchedAtMs) {
-                  f.add("MISMATCH", "QUEUE_EXCHANGE_TIMING_REGRESSION");
-                }
-                if (ex.dispatchedAtMs < identity.receivedAtMs) {
-                  f.add("MISMATCH", "QUEUE_EXCHANGE_BEFORE_RECEIPT");
-                }
-                if (entry !== undefined && ex.dispatchedAtMs < entry.dispatchAtMs) {
-                  f.add("MISMATCH", "QUEUE_EXCHANGE_BEFORE_DISPATCH");
-                }
-                if (atMs < ex.completedAtMs) {
-                  f.add("MISMATCH", "QUEUE_SETTLEMENT_BEFORE_EXCHANGE");
-                }
               }
             }
           } else if (raw.outcome === "DUPLICATE") simSettledDuplicate++;
@@ -7660,6 +7691,38 @@ function checkOwnerQueueStructure(
           (d.outcome === "RECORDED" && s.disposition !== d.disposition)
         ) {
           f.add("MISMATCH", "QUEUE_LEDGER_OUTCOME");
+        }
+      } else if (
+        d.settledKind === null &&
+        s !== undefined &&
+        s.outcome === "FULFILLED" &&
+        s.status === "RECORDED"
+      ) {
+        // When ACCOUNT_SETTLED itself was dropped by truncation, still verify dispatch timing
+        // for any dispatch whose RECORDED settlement requires an HTTP exchange.
+        const rec = ledgerRecordBySig.get(d.signature);
+        const fk =
+          typeof s.factKind === "string"
+            ? s.factKind
+            : rec !== undefined && typeof rec.factKind === "string"
+              ? rec.factKind
+              : null;
+        const fc = typeof s.factKind === "string" ? s.factCode : (rec?.factCode ?? null);
+        if (fk === null) {
+          exchangeTimingMissing = true;
+        } else if (
+          requiresDispatch(fk, fc) &&
+          checkRecordedExchangeTiming({
+            f,
+            ex: exchangeBySig.get(d.signature),
+            sessionWindowComplete,
+            clockUncertain,
+            receivedAtMs: d.receivedAtMs,
+            dispatchAtMs: d.dispatchAtMs,
+            settledAtMs: null,
+          })
+        ) {
+          exchangeTimingMissing = true;
         }
       }
     }

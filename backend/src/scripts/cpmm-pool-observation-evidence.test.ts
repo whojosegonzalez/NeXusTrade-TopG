@@ -9184,4 +9184,194 @@ describe("Stage B: Schema 5 queue evidence verification (Q1-Q4)", () => {
       "MISMATCH:QUEUE_ENVELOPE_CONSERVATION",
     );
   });
+
+  it("Q11 (REVIEW_PARTIAL): keeps known dispatch chronology checks when completion timing is missing", async () => {
+    const b = await buildQueueBundle({
+      label: "review-partial",
+      arrivals: 3,
+      stallFirstUntilMs: 250,
+    });
+    const c = copyOf(b.dir);
+    reseal(c, CPMM_EVIDENCE_FILES.sessionLedger, (doc) => {
+      const entries = (doc.window as Record<string, unknown>).value as Record<string, unknown>[];
+      entries[0]!.completedAtMs = null;
+      entries[0]!.bodyComplete = false;
+    });
+    reseal(c, "exchanges/000001.json", (doc) => {
+      const ent = doc.entry as Record<string, unknown>;
+      ent.completedAtMs = null;
+      ent.bodyComplete = false;
+      doc.bodyState = "NOT_READ";
+      doc.observedBodyBytes = null;
+      doc.body = null;
+    });
+    reseal(c, CPMM_EVIDENCE_FILES.ownerReport, (doc) => {
+      const rv = (doc.report as Record<string, unknown>).value as Record<string, unknown>;
+      const q = (rv.handoff as Record<string, unknown>).queue as Record<string, unknown>;
+      const ts = q.transitions as Record<string, unknown>[];
+      const t = ts.find((x) => x.kind === "DIRECT_ACCOUNT_START")!;
+      t.atMs = (t.atMs as number) + 1;
+    });
+    const v = verify5(c, b.acqDir);
+    expect(v.integrity.ok).toBe(true);
+    expect(v.rederivation.components!.ownerQueue!.status).toBe("MISMATCH");
+    expect(v.rederivation.components!.ownerQueue!.findings).toContain(
+      "MISMATCH:QUEUE_EXCHANGE_BEFORE_DISPATCH",
+    );
+  });
+
+  it("Q12 (REVIEW_PARTIAL): keeps known completion chronology checks when dispatch timing is missing", async () => {
+    const b = await buildQueueBundle({
+      label: "review-partial-complete",
+      arrivals: 1,
+      stallFirstUntilMs: 250,
+    });
+    const c = copyOf(b.dir);
+    reseal(c, CPMM_EVIDENCE_FILES.sessionLedger, (doc) => {
+      const entries = (doc.window as Record<string, unknown>).value as Record<string, unknown>[];
+      entries[0]!.dispatchedAtMs = null;
+    });
+    reseal(c, "exchanges/000001.json", (doc) => {
+      (doc.entry as Record<string, unknown>).dispatchedAtMs = null;
+    });
+    reseal(c, CPMM_EVIDENCE_FILES.ownerReport, (doc) => {
+      const rv = (doc.report as Record<string, unknown>).value as Record<string, unknown>;
+      const q = (rv.handoff as Record<string, unknown>).queue as Record<string, unknown>;
+      const ts = q.transitions as Record<string, unknown>[];
+      const t = ts.find((x) => x.kind === "ACCOUNT_SETTLED")!;
+      t.atMs = t.receivedAtMs;
+    });
+    const v = verify5(c, b.acqDir);
+    expect(v.integrity.ok).toBe(true);
+    expect(v.rederivation.components!.ownerQueue!.status).toBe("MISMATCH");
+    expect(v.rederivation.components!.ownerQueue!.findings).toContain(
+      "MISMATCH:QUEUE_SETTLEMENT_BEFORE_EXCHANGE",
+    );
+  });
+
+  it("Q13: missing exchange dispatch or completion timestamp without contradiction limits proof cleanly without MISMATCH", async () => {
+    const b = await buildQueueBundle({
+      label: "q13-controls",
+      arrivals: 1,
+      stallFirstUntilMs: 250,
+    });
+
+    // Control 1: missing completion timestamp with valid dispatch timing.
+    const noCompleted = copyOf(b.dir);
+    reseal(noCompleted, CPMM_EVIDENCE_FILES.sessionLedger, (doc) => {
+      const entries = (doc.window as Record<string, unknown>).value as Record<string, unknown>[];
+      entries[0]!.completedAtMs = null;
+      entries[0]!.bodyComplete = false;
+    });
+    reseal(noCompleted, "exchanges/000001.json", (doc) => {
+      const ent = doc.entry as Record<string, unknown>;
+      ent.completedAtMs = null;
+      ent.bodyComplete = false;
+      doc.bodyState = "NOT_READ";
+      doc.observedBodyBytes = null;
+      doc.body = null;
+    });
+    const vNoCompleted = verify5(noCompleted, b.acqDir);
+    expect(vNoCompleted.integrity).toEqual({ ok: true, problems: [] });
+    expect(vNoCompleted.rederivation.components!.ownerQueue).toMatchObject({
+      status: "MISSING_EVIDENCE",
+      queueProofAvailable: false,
+      coverage: { timing: false },
+      findings: ["MISSING_EVIDENCE:QUEUE_EXCHANGE_TIMING_UNAVAILABLE"],
+    });
+
+    // Control 2: missing dispatch timestamp with valid completion timing.
+    const noDispatch = copyOf(b.dir);
+    reseal(noDispatch, CPMM_EVIDENCE_FILES.sessionLedger, (doc) => {
+      const entries = (doc.window as Record<string, unknown>).value as Record<string, unknown>[];
+      entries[0]!.dispatchedAtMs = null;
+    });
+    reseal(noDispatch, "exchanges/000001.json", (doc) => {
+      (doc.entry as Record<string, unknown>).dispatchedAtMs = null;
+    });
+    const vNoDispatch = verify5(noDispatch, b.acqDir);
+    expect(vNoDispatch.integrity).toEqual({ ok: true, problems: [] });
+    expect(vNoDispatch.rederivation.components!.ownerQueue).toMatchObject({
+      status: "MISSING_EVIDENCE",
+      queueProofAvailable: false,
+      coverage: { timing: false },
+      findings: ["MISSING_EVIDENCE:QUEUE_EXCHANGE_TIMING_UNAVAILABLE"],
+    });
+  });
+
+  it("Q14: partial-timing contradictions remain MISMATCH in truncated logs (even when ACCOUNT_SETTLED is dropped)", async () => {
+    // 1. maxRetainedTransitions=2 retains DIRECT_ACCOUNT_START + ENQUEUED while dropping ACCOUNT_SETTLED.
+    const dropSettled = await buildQueueBundle({
+      label: "q14-drop-settled",
+      arrivals: 3,
+      maxOutstanding: 1,
+      pendingQueue: { maxQueuedResolutions: 8, maxQueueWaitMs: 20_000, maxRetainedTransitions: 2 },
+      stallFirstUntilMs: 250,
+    });
+    expect(dropSettled.report.handoff.queue!.transitionsDropped).toBeGreaterThan(0);
+    expect(
+      dropSettled.report.handoff.queue!.transitions.some((t) => t.kind === "ACCOUNT_SETTLED"),
+    ).toBe(false);
+
+    const cDispatch = copyOf(dropSettled.dir);
+    reseal(cDispatch, CPMM_EVIDENCE_FILES.sessionLedger, (doc) => {
+      const entries = (doc.window as Record<string, unknown>).value as Record<string, unknown>[];
+      entries[0]!.completedAtMs = null;
+      entries[0]!.bodyComplete = false;
+    });
+    reseal(cDispatch, "exchanges/000001.json", (doc) => {
+      const ent = doc.entry as Record<string, unknown>;
+      ent.completedAtMs = null;
+      ent.bodyComplete = false;
+      doc.bodyState = "NOT_READ";
+      doc.observedBodyBytes = null;
+      doc.body = null;
+    });
+    reseal(cDispatch, CPMM_EVIDENCE_FILES.ownerReport, (doc) => {
+      const rv = (doc.report as Record<string, unknown>).value as Record<string, unknown>;
+      const q = (rv.handoff as Record<string, unknown>).queue as Record<string, unknown>;
+      const t = (q.transitions as Record<string, unknown>[]).find(
+        (x) => x.kind === "DIRECT_ACCOUNT_START",
+      )!;
+      t.atMs = (t.atMs as number) + 1;
+    });
+    const vDispatch = verify5(cDispatch, dropSettled.acqDir);
+    expect(vDispatch.integrity).toEqual({ ok: true, problems: [] });
+    expect(vDispatch.rederivation.components!.ownerQueue!.status).toBe("MISMATCH");
+    expect(vDispatch.rederivation.components!.ownerQueue!.findings).toContain(
+      "MISMATCH:QUEUE_EXCHANGE_BEFORE_DISPATCH",
+    );
+
+    // 2. maxRetainedTransitions=4 retains ACCOUNT_SETTLED while still truncated.
+    const keepSettled = await buildQueueBundle({
+      label: "q14-keep-settled",
+      arrivals: 3,
+      maxOutstanding: 1,
+      pendingQueue: { maxQueuedResolutions: 8, maxQueueWaitMs: 20_000, maxRetainedTransitions: 4 },
+      stallFirstUntilMs: 250,
+    });
+    expect(keepSettled.report.handoff.queue!.transitionsDropped).toBeGreaterThan(0);
+    const cComplete = copyOf(keepSettled.dir);
+    reseal(cComplete, CPMM_EVIDENCE_FILES.sessionLedger, (doc) => {
+      const entries = (doc.window as Record<string, unknown>).value as Record<string, unknown>[];
+      entries[0]!.dispatchedAtMs = null;
+    });
+    reseal(cComplete, "exchanges/000001.json", (doc) => {
+      (doc.entry as Record<string, unknown>).dispatchedAtMs = null;
+    });
+    reseal(cComplete, CPMM_EVIDENCE_FILES.ownerReport, (doc) => {
+      const rv = (doc.report as Record<string, unknown>).value as Record<string, unknown>;
+      const q = (rv.handoff as Record<string, unknown>).queue as Record<string, unknown>;
+      const t = (q.transitions as Record<string, unknown>[]).find(
+        (x) => x.kind === "ACCOUNT_SETTLED",
+      )!;
+      t.atMs = t.receivedAtMs;
+    });
+    const vComplete = verify5(cComplete, keepSettled.acqDir);
+    expect(vComplete.integrity).toEqual({ ok: true, problems: [] });
+    expect(vComplete.rederivation.components!.ownerQueue!.status).toBe("MISMATCH");
+    expect(vComplete.rederivation.components!.ownerQueue!.findings).toContain(
+      "MISMATCH:QUEUE_SETTLEMENT_BEFORE_EXCHANGE",
+    );
+  });
 });
