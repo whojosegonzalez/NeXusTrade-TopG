@@ -103,7 +103,7 @@ export const CPMM_ACTIVE_WINDOW_COMPOSITION_COMPONENT_VERSIONS: Readonly<Record<
   Object.freeze({
     runCore: "30110e1",
     composition: "c784139",
-    resultEvidence: "c784139",
+    resultEvidence: "e9797b9",
     reconciliation: "c784139",
     paperFlowPolicy: "3570706",
   });
