@@ -31,7 +31,10 @@ import {
   createAuthoritativeCpmmSplVaultBuffer,
   createAuthoritativeRaydiumCpmmBuffer,
 } from "../research/pilot/fixtures/AuthoritativeCpmmFixtures.js";
-import type { CpmmConnectionOwnerLimits } from "../candidate-scanner/CpmmPoolConnectionOwner.js";
+import type {
+  CpmmConnectionOwnerLimits,
+  CpmmOwnerReadinessSnapshot,
+} from "../candidate-scanner/CpmmPoolConnectionOwner.js";
 import type { CpmmCollectorLimits } from "../candidate-scanner/CpmmPoolNotificationCollector.js";
 import type { CpmmObservationRecorderLimits } from "../candidate-scanner/CpmmPoolObservationRecorder.js";
 import type {
@@ -58,6 +61,7 @@ import { verifyCpmmPoolAcquisitionEvidence } from "./cpmm-pool-acquisition-evide
 import {
   CPMM_EVIDENCE_FALSE_FLAGS,
   CPMM_EVIDENCE_ROOT_SEGMENTS,
+  CPMM_QUEUE_CAPABLE_EVIDENCE_SCHEMA_VERSION,
   verifyCpmmObservationEvidence,
 } from "./cpmm-pool-observation-evidence.js";
 import {
@@ -69,6 +73,7 @@ import {
   runCpmmPoolObservation,
   type CpmmObservationRunOptions,
   type CpmmObservationRunResult,
+  type CpmmRunDuringObservationContext,
 } from "./cpmm-pool-observation-run.js";
 
 // ---------------------------------------------------------------------------------------------
@@ -1886,6 +1891,489 @@ describe("CPMM observation run: v1-capable request policy (SIMD-0385)", () => {
           comparison: "MATCHED",
         },
       ],
+    });
+  });
+});
+
+describe("CPMM observation run: opt-in bounded owner queue (Stage B)", () => {
+  const readSealed = (dir: string, rel: string) =>
+    JSON.parse(readFileSync(path.join(dir, ...rel.split("/")), "utf8")) as Record<string, unknown>;
+
+  const notifWith = (
+    n: number,
+    err: unknown = null,
+    logs: readonly string[] = ["Program log: swap"],
+  ) =>
+    enc({
+      jsonrpc: "2.0",
+      method: "logsNotification",
+      params: {
+        subscription: SUB,
+        result: {
+          context: { slot: SLOT },
+          value: { signature: signatureOf(n), err, logs },
+        },
+      },
+    });
+
+  const nonTargetTxResult = (sig: string) => {
+    const base = txResult(sig, [
+      { program: SPL_TOKEN_PROGRAM_ID, accounts: [PAYER, USER_TOKEN], data: Buffer.from([1]) },
+    ]) as Record<string, unknown> & {
+      transaction: { message: Record<string, unknown> };
+      meta: Record<string, unknown>;
+    };
+    base.meta.innerInstructions = [];
+    base.meta.logMessages = ["Program 11111111111111111111111111111111 success"];
+    return base;
+  };
+
+  it("RB1: queue-disabled default preserves schema 3, owner-report shape, and omits ownerQueue", async () => {
+    const { h, r } = await shared;
+    expect(r.status).toBe("SUCCEEDED");
+    expect(r.observation.report!.handoff.queue).toBeUndefined();
+    const dir = observationDirOf(h.root);
+    const manifest = readSealed(dir, "cpmm-observation-manifest.json");
+    expect(manifest.evidenceSchemaVersion).toBe(3);
+    expect("pendingQueue" in (readSealed(dir, "run-plan.json").plan as object)).toBe(false);
+    const ownerReport = (readSealed(dir, "owner-report.json").report as Record<string, unknown>)
+      .value as Record<string, unknown>;
+    expect("queue" in (ownerReport.handoff as object)).toBe(false);
+    const v = r.observationEvidence.verification!;
+    expect("ownerQueue" in v.rederivation.components!).toBe(false);
+    expect(v.flags).toEqual(CPMM_EVIDENCE_FALSE_FLAGS);
+  });
+
+  it("RB2: invalid pendingQueue limits fail at setup before acquisition or transport starts", async () => {
+    const invalidCases: { pendingQueue: unknown; code: string; maxRetainedUnprocessed?: number }[] =
+      [
+        {
+          pendingQueue: {
+            maxQueuedResolutions: 0,
+            maxQueueWaitMs: 20_000,
+            maxRetainedTransitions: 64,
+          },
+          code: "LIMITS_INVALID:PENDING_QUEUE",
+        },
+        {
+          pendingQueue: { maxQueuedResolutions: 8, maxQueueWaitMs: -1, maxRetainedTransitions: 64 },
+          code: "LIMITS_INVALID:PENDING_QUEUE",
+        },
+        {
+          pendingQueue: { maxQueuedResolutions: 8, maxQueueWaitMs: 20_000 },
+          code: "LIMITS_INVALID:PENDING_QUEUE",
+        },
+        {
+          pendingQueue: {
+            maxQueuedResolutions: 8,
+            maxQueueWaitMs: 20_000,
+            maxRetainedTransitions: 64,
+            extra: 1,
+          },
+          code: "LIMITS_INVALID:PENDING_QUEUE",
+        },
+        {
+          pendingQueue: {
+            maxQueuedResolutions: 8,
+            maxQueueWaitMs: 20_000,
+            maxRetainedTransitions: 64,
+          },
+          maxRetainedUnprocessed: 8,
+          code: "LIMITS_INVALID:QUEUE_UNPROCESSED_RETENTION",
+        },
+      ];
+    for (const c of invalidCases) {
+      const h = harness();
+      const baseLimits = limits();
+      const r = await runCpmmPoolObservation(
+        h.options({
+          limits: {
+            ...baseLimits,
+            owner: {
+              ...baseLimits.owner,
+              maxRetainedUnprocessed: c.maxRetainedUnprocessed ?? 9,
+            },
+            pendingQueue: c.pendingQueue as never,
+          },
+        }),
+      );
+      expect(r.firstFailure).toMatchObject({ stage: "SETUP", code: c.code });
+      expectNotObserved(h, r);
+      expect(h.calls).toHaveLength(0);
+    }
+  });
+
+  it("RB3: duringObservation.ownerStatus exposes pure frozen snapshots and seals verified schema 5", async () => {
+    let releaseTx!: () => void;
+    let calls = 0;
+    const h = harness({
+      transaction: async (req) => {
+        if (++calls === 1) {
+          await new Promise<void>((res) => {
+            releaseTx = res;
+          });
+        }
+        return txResponse(req);
+      },
+    });
+    const baseLimits = limits();
+    const snapshots: CpmmOwnerReadinessSnapshot[] = [];
+    let duringCtxKeys: string[] = [];
+    let releaseDuring!: () => void;
+
+    const pending = runCpmmPoolObservation(
+      h.options({
+        limits: {
+          ...baseLimits,
+          owner: { ...baseLimits.owner, maxOutstandingResolutions: 1, maxRetainedUnprocessed: 9 },
+          pendingQueue: {
+            maxQueuedResolutions: 8,
+            maxQueueWaitMs: 20_000,
+            maxRetainedTransitions: 64,
+          },
+        },
+        composition: {
+          beforeObservation: async () => "OBSERVE",
+          duringObservation: async (ctx: CpmmRunDuringObservationContext) => {
+            duringCtxKeys = Object.keys(ctx);
+            snapshots.push(ctx.ownerStatus());
+            await new Promise<void>((res) => {
+              releaseDuring = res;
+            });
+            snapshots.push(ctx.ownerStatus());
+          },
+          beforeObservationSeal: () => null,
+        },
+      }),
+    );
+
+    await h.to(OBS_START + 10);
+    h.client.open();
+    await h.to(OBS_START + 20);
+    h.client.message(ackFrame());
+    await flush();
+
+    // Arrival 1 takes the single active slot; 2 and 3 enter FIFO queue.
+    await h.to(RECEIVED_AT);
+    h.client.message(notifWith(1));
+    await h.to(RECEIVED_AT + 10);
+    h.client.message(notifWith(2));
+    await h.to(RECEIVED_AT + 20);
+    h.client.message(notifWith(3));
+    await flush();
+
+    releaseDuring();
+    await flush();
+    expect(snapshots).toHaveLength(2);
+    expect(duringCtxKeys).not.toContain("owner");
+    expect(Object.isFrozen(snapshots[1])).toBe(true);
+    expect(() => {
+      (snapshots[1] as { queued: number }).queued = 99;
+    }).toThrow(TypeError);
+    expect(snapshots[1]).toMatchObject({
+      queueEnabled: true,
+      settled: false,
+      activeOutstanding: 1,
+      queued: 2,
+      maxQueuedResolutions: 8,
+      enqueued: 2,
+      directStarts: 1,
+      dequeued: 0,
+      oldestQueuedAtMs: RECEIVED_AT + 10,
+      oldestQueuedExpiresAtMs: RECEIVED_AT + 10 + 20_000,
+    });
+
+    releaseTx();
+    await h.to(NOMINAL_END);
+    h.client.message(unsubAck());
+    await flush();
+    await h.to(AFTER_ALL + 60_000);
+    const r = await pending;
+
+    expect(r.status).toBe("SUCCEEDED");
+    expect(r.firstFailure).toBeNull();
+    expect(r.observation.report!.handoff.queue).toMatchObject({
+      enabled: true,
+      enqueued: 2,
+      directStarts: 1,
+      dequeued: 2,
+      pendingAtSettlement: 0,
+      transitionsComplete: true,
+      frontierComplete: true,
+    });
+    const dir = observationDirOf(h.root);
+    expect(readSealed(dir, "cpmm-observation-manifest.json").evidenceSchemaVersion).toBe(
+      CPMM_QUEUE_CAPABLE_EVIDENCE_SCHEMA_VERSION,
+    );
+    const v = r.observationEvidence.verification!;
+    expect(v.integrity).toEqual({ ok: true, problems: [] });
+    expect(v.retention).toEqual({ status: "COMPLETE", reasons: [] });
+    expect(v.flags).toEqual(CPMM_EVIDENCE_FALSE_FLAGS);
+    expect(v.rederivation.implementedComponents).toBe("REPRODUCED");
+    expect(v.rederivation.components!.ownerQueue).toMatchObject({
+      status: "STRUCTURALLY_CONSISTENT",
+      queueProofAvailable: true,
+      frontierComplete: true,
+      findings: [],
+      checked: { dispatches: 3, settlements: 3, abandoned: 0 },
+    });
+  });
+
+  it("RB4: reproduced 7-notification burst with non-target logs drains cleanly under schema 5 and succeeds", async () => {
+    const h = harness({
+      transaction: async (req) => {
+        await new Promise<void>((res) => h.timers.setTimeout(res, 500));
+        const sig = req.params[0] as string;
+        if (sig === signatureOf(5)) {
+          return new Response(
+            JSON.stringify({ jsonrpc: "2.0", id: req.id, result: nonTargetTxResult(sig) }),
+            { status: 200 },
+          );
+        }
+        return txResponse(req);
+      },
+    });
+    const baseLimits = limits();
+    const pending = runCpmmPoolObservation(
+      h.options({
+        limits: {
+          ...baseLimits,
+          session: {
+            ...baseLimits.session,
+            lifetimeMs: 180_000,
+            maxHttpAttempts: 16,
+            lanes: { ...LANES, SOLANA_RPC: { ...LANES.SOLANA_RPC, maxAttempts: 16 } },
+          },
+          owner: {
+            ...baseLimits.owner,
+            drainMs: 30_000,
+            maxOutstandingResolutions: 4,
+            maxRetainedUnprocessed: 9,
+          },
+          pendingQueue: {
+            maxQueuedResolutions: 8,
+            maxQueueWaitMs: 20_000,
+            maxRetainedTransitions: 256,
+          },
+        },
+      }),
+    );
+
+    await h.to(OBS_START + 10);
+    h.client.open();
+    await h.to(OBS_START + 20);
+    h.client.message(ackFrame());
+    await flush();
+
+    // Deliver 7 distinct notifications within 243 ms (4 direct, 3 queued).
+    const offsets = [0, 40, 80, 120, 160, 200, 243];
+    for (let i = 0; i < offsets.length; i++) {
+      await h.to(OBS_START + 1_000 + offsets[i]!);
+      h.client.message(notifWith(i + 1));
+      await flush();
+    }
+    await h.to(NOMINAL_END);
+    h.client.message(unsubAck());
+    await flush();
+    await h.to(AFTER_ALL + 60_000);
+
+    const r = await pending;
+    expect(r.firstFailure).toBeNull();
+    expect(r.status).toBe("SUCCEEDED");
+    expect(r.observation.report!.handoff.queue).toMatchObject({
+      enqueued: 3,
+      directStarts: 4,
+      dequeued: 3,
+      maxDepthObserved: 3,
+      pendingAtSettlement: 0,
+      transitionsComplete: true,
+      frontierComplete: true,
+    });
+    const v = r.observationEvidence.verification!;
+    expect(v.integrity).toEqual({ ok: true, problems: [] });
+    expect(v.retention).toEqual({ status: "COMPLETE", reasons: [] });
+    expect(v.rederivation.implementedComponents).toBe("REPRODUCED");
+    expect(v.rederivation.components!.ownerQueue).toMatchObject({
+      status: "STRUCTURALLY_CONSISTENT",
+      queueProofAvailable: true,
+      frontierComplete: true,
+      checked: {
+        transitions: 17,
+        dispatches: 7,
+        settlements: 7,
+        abandoned: 0,
+        ledgerCallsCompared: 7,
+        notificationsCompared: 17,
+      },
+    });
+  });
+
+  it("RB4b: burst including failed-tx notifications drains completely without OUTSTANDING_LIMIT and preserves legacy run failure", async () => {
+    const h = harness({
+      transaction: async (req) => {
+        await new Promise<void>((res) => h.timers.setTimeout(res, 500));
+        const sig = req.params[0] as string;
+        if (sig === signatureOf(3)) {
+          const failed = txResult(sig) as Record<string, unknown> & {
+            meta: Record<string, unknown>;
+          };
+          failed.meta.err = { InstructionError: [0, { Custom: 1 }] };
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: failed }), {
+            status: 200,
+          });
+        }
+        return txResponse(req);
+      },
+    });
+    const baseLimits = limits();
+    const pending = runCpmmPoolObservation(
+      h.options({
+        limits: {
+          ...baseLimits,
+          session: {
+            ...baseLimits.session,
+            lifetimeMs: 180_000,
+            maxHttpAttempts: 16,
+            lanes: { ...LANES, SOLANA_RPC: { ...LANES.SOLANA_RPC, maxAttempts: 16 } },
+          },
+          owner: {
+            ...baseLimits.owner,
+            drainMs: 30_000,
+            maxOutstandingResolutions: 4,
+            maxRetainedUnprocessed: 9,
+          },
+          pendingQueue: {
+            maxQueuedResolutions: 8,
+            maxQueueWaitMs: 20_000,
+            maxRetainedTransitions: 256,
+          },
+        },
+      }),
+    );
+
+    await h.to(OBS_START + 10);
+    h.client.open();
+    await h.to(OBS_START + 20);
+    h.client.message(ackFrame());
+    await flush();
+
+    const offsets = [0, 40, 80, 120, 160, 200, 243];
+    for (let i = 0; i < offsets.length; i++) {
+      await h.to(OBS_START + 1_000 + offsets[i]!);
+      h.client.message(
+        i === 2 ? notifWith(i + 1, { InstructionError: [0, { Custom: 1 }] }) : notifWith(i + 1),
+      );
+      await flush();
+    }
+    await h.to(NOMINAL_END);
+    h.client.message(unsubAck());
+    await flush();
+    await h.to(AFTER_ALL + 60_000);
+
+    const r = await pending;
+    expect(r.status).toBe("FAILED");
+    expect(r.firstFailure).toMatchObject({
+      stage: "OBSERVATION",
+      code: "CONNECTION_RUN_NOT_CLEAN",
+    });
+    expect(r.observation.report!.drain.status).toBe("COMPLETED");
+    expect(r.observation.report!.handoff.queue).toMatchObject({
+      enqueued: 3,
+      directStarts: 4,
+      dequeued: 3,
+      maxDepthObserved: 3,
+      pendingAtSettlement: 0,
+      transitionsComplete: true,
+      frontierComplete: true,
+    });
+    const v = r.observationEvidence.verification!;
+    expect(v.integrity).toEqual({ ok: true, problems: [] });
+    expect(v.retention).toEqual({ status: "COMPLETE", reasons: [] });
+    expect(v.rederivation.implementedComponents).toBe("REPRODUCED");
+    expect(v.rederivation.components!.ownerQueue).toMatchObject({
+      status: "STRUCTURALLY_CONSISTENT",
+      queueProofAvailable: true,
+      frontierComplete: true,
+      checked: { dispatches: 7, settlements: 7, abandoned: 0 },
+    });
+  });
+
+  it("RB5: QUEUE_FULL failure retains run failure outcome while sealing verifiable schema 5 evidence", async () => {
+    let releaseFirst!: () => void;
+    const h = harness({
+      transaction: async (req) => {
+        await new Promise<void>((res) => {
+          releaseFirst = res;
+        });
+        return txResponse(req);
+      },
+    });
+    const baseLimits = limits();
+    const pending = runCpmmPoolObservation(
+      h.options({
+        limits: {
+          ...baseLimits,
+          owner: { ...baseLimits.owner, maxOutstandingResolutions: 1, maxRetainedUnprocessed: 3 },
+          pendingQueue: {
+            maxQueuedResolutions: 2,
+            maxQueueWaitMs: 20_000,
+            maxRetainedTransitions: 64,
+          },
+        },
+      }),
+    );
+
+    await h.to(OBS_START + 10);
+    h.client.open();
+    await h.to(OBS_START + 20);
+    h.client.message(ackFrame());
+    await flush();
+
+    // 1 active + 2 queued; 4th overflows maxQueuedResolutions=2 -> QUEUE_FULL, abandoning queued 2 & 3.
+    await h.to(RECEIVED_AT);
+    h.client.message(notifWith(1));
+    await h.to(RECEIVED_AT + 10);
+    h.client.message(notifWith(2));
+    await h.to(RECEIVED_AT + 20);
+    h.client.message(notifWith(3));
+    await h.to(RECEIVED_AT + 30);
+    h.client.message(notifWith(4));
+    await flush();
+
+    releaseFirst();
+    await h.to(AFTER_ALL + 60_000);
+    const r = await pending;
+
+    expect(r.status).toBe("FAILED");
+    expect(r.observation.report!.terminal).toMatchObject({
+      cause: "PROCESSING_OVERFLOW",
+      code: "QUEUE_FULL",
+    });
+    expect(r.observation.report!.handoff.queue).toMatchObject({
+      enqueued: 2,
+      directStarts: 1,
+      dequeued: 0,
+      pendingAtSettlement: 0,
+      unprocessed: { queueTimeout: 0, queueAborted: 2, queueDrainExpired: 0 },
+      transitionsComplete: true,
+      frontierComplete: true,
+    });
+    const v = r.observationEvidence.verification!;
+    expect(v.integrity).toEqual({ ok: true, problems: [] });
+    expect(v.retention).toEqual({ status: "INCOMPLETE", reasons: ["EXCHANGE_BODY_NOT_READ"] });
+    expect(v.sealedClaims!.runOutcome).toEqual(
+      readSealed(observationDirOf(h.root), "report.json").runOutcome,
+    );
+    expect(v.rederivation.components!.ownerQueue).toMatchObject({
+      status: "STRUCTURALLY_CONSISTENT",
+      queueProofAvailable: true,
+      frontierComplete: true,
+      checked: {
+        dispatches: 1,
+        settlements: 1,
+        abandoned: 3,
+        unprocessedRetained: 3,
+      },
     });
   });
 });

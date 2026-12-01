@@ -22,6 +22,8 @@ import {
   CpmmPoolConnectionOwner,
   type CpmmConnectionOwnerLimits,
   type CpmmConnectionRunReport,
+  type CpmmOwnerPendingQueueOptions,
+  type CpmmOwnerReadinessSnapshot,
   type CpmmOwnerTransport,
 } from "../candidate-scanner/CpmmPoolConnectionOwner.js";
 import {
@@ -131,6 +133,8 @@ export interface CpmmObservationRunLimits {
   readonly evidenceRecorder: { readonly maxPendingEvidence: number };
   readonly recorder: CpmmObservationRecorderLimits;
   readonly fanOut: { readonly maxRetainedFailures: number };
+  /** Opt-in bounded pre-handoff queue (default absent -> legacy unqueued behavior). */
+  readonly pendingQueue?: CpmmOwnerPendingQueueOptions;
 }
 
 export interface CpmmObservationRunOptions {
@@ -218,6 +222,8 @@ export interface CpmmRunDuringObservationContext {
   readonly signal: AbortSignal;
   /** True once the run's guarded clock has latched a fault. */
   readonly clockFailed: () => boolean;
+  /** Pure, side-effect-free owner readiness snapshot (never exposes the mutable owner). */
+  readonly ownerStatus: () => CpmmOwnerReadinessSnapshot;
 }
 
 export interface CpmmRunBeforeSealContext {
@@ -584,6 +590,7 @@ function readLimits(value: unknown): CpmmObservationRunLimits {
       "fanOut",
     ],
     "LIMITS_INVALID",
+    ["pendingQueue"],
   );
   const s = data(
     l.session,
@@ -702,6 +709,18 @@ function readLimits(value: unknown): CpmmObservationRunLimits {
   if (session.lifetimeMs < acquisition.durationMs + ownerCeilingMs(owner))
     refuse("LIMITS_INVALID:SESSION_LIFETIME");
 
+  let pendingQueue: CpmmOwnerPendingQueueOptions | undefined;
+  if (l.pendingQueue !== undefined) {
+    pendingQueue = ints(
+      l.pendingQueue,
+      ["maxQueuedResolutions", "maxQueueWaitMs", "maxRetainedTransitions"],
+      "LIMITS_INVALID:PENDING_QUEUE",
+    ) as CpmmOwnerPendingQueueOptions;
+    if (owner.maxRetainedUnprocessed < pendingQueue.maxQueuedResolutions + 1) {
+      refuse("LIMITS_INVALID:QUEUE_UNPROCESSED_RETENTION");
+    }
+  }
+
   return Object.freeze({
     session,
     acquisition,
@@ -713,6 +732,7 @@ function readLimits(value: unknown): CpmmObservationRunLimits {
     evidenceRecorder,
     recorder,
     fanOut,
+    ...(pendingQueue === undefined ? {} : { pendingQueue }),
   });
 }
 
@@ -1140,6 +1160,7 @@ export async function runCpmmPoolObservation(
         subscribeRequestId: o.subscribeRequestId,
         unsubscribeRequestId: o.unsubscribeRequestId,
         limits: { ...L.owner },
+        ...(L.pendingQueue === undefined ? {} : { pendingQueue: { ...L.pendingQueue } }),
       });
     } catch {
       fail("OBSERVATION", "COMPOSITION_FAILED");
@@ -1153,7 +1174,7 @@ export async function runCpmmPoolObservation(
     const during =
       o.composition === null
         ? null
-        : startDuringObservation(o.composition, opened, ledger, collector, {
+        : startDuringObservation(o.composition, opened, ledger, collector, owner, {
             observationLedgerStart: sessionLedgerStart,
             observationStartMs: observationStart,
           });
@@ -1214,6 +1235,7 @@ export async function runCpmmPoolObservation(
           PAPER_REQUEST_LANES.map((lane) => [lane, { ...L.session.lanes[lane] }]),
         ),
         recorder: { ...L.recorder },
+        ...(L.pendingQueue === undefined ? {} : { pendingQueue: { ...L.pendingQueue } }),
       },
       binding: { ...o.target },
       epoch: o.epoch,
@@ -1391,6 +1413,7 @@ export async function runCpmmPoolObservation(
     session: PaperRequestSession,
     ledger: CpmmResolutionAccountingLedger,
     collector: CpmmPoolNotificationCollector,
+    owner: CpmmPoolConnectionOwner,
     at: { observationLedgerStart: number; observationStartMs: number },
   ): DuringHook {
     const controller = new AbortController();
@@ -1412,6 +1435,7 @@ export async function runCpmmPoolObservation(
       timers: o.timers,
       signal: controller.signal,
       clockFailed: () => clockFailure !== null,
+      ownerStatus: () => owner.getReadinessSnapshot(),
     });
     const promise = call(() => c.duringObservation(ctx));
     // Handled at once: a rejection before or after the settle bound is never unhandled.

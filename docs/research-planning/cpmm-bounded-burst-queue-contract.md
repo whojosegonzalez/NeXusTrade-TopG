@@ -1,6 +1,6 @@
 # Step 7 Contract: Bounded Pre-Handoff Burst Queue (`CpmmPoolConnectionOwner`)
 
-**Status**: **Stage A implemented offline on `codex/step7-bounded-queue-owner`** (branched from `c79ca5466fc32fe00640bdb6f47c27bb17743643`; `CpmmPoolConnectionOwner.ts` + `CpmmPoolConnectionOwner.test.ts` updated with opt-in FIFO queue disabled by default; run-core, evidence schemas, composition profiles, CLI selectors, and component pins left untouched for Stages B–C; **no live execution or operator packet authorized**).
+**Status**: **Stage A independently accepted through `39398ec26179b5a2762fd5db9cca0f45f321dfc0`** (`308` affected tests, `5` retained review probes, typecheck, ESLint, Prettier, and pin validation passed). **Stage B implemented offline** on `codex/step7-bounded-queue-owner` (`cpmm-pool-observation-run.ts` pre-start `pendingQueue` validation/plumbing + pure `duringObservation.ownerStatus()`, plus `CPMM_QUEUE_CAPABLE_EVIDENCE_SCHEMA_VERSION = 5` and `checkOwnerQueueStructure` in `cpmm-pool-observation-evidence.ts`), leaving `V2` profile/CLI selection, decision-state `v2`, and component pins for Stage C; **no live execution or operator packet authorized**.
 
 ---
 

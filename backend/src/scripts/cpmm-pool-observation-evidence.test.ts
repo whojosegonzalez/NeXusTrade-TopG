@@ -41,6 +41,7 @@ import {
   CpmmPoolConnectionOwner,
   type CpmmConnectionOwnerLimits,
   type CpmmConnectionRunReport,
+  type CpmmOwnerPendingQueueOptions,
   type CpmmOwnerTransport,
 } from "../candidate-scanner/CpmmPoolConnectionOwner.js";
 import {
@@ -98,11 +99,14 @@ import {
   CPMM_EVIDENCE_VERIFIER_LIMITS,
   CPMM_HISTORY_LINKED_SCHEMA_POLICY,
   CPMM_HISTORY_LINKS_FILE,
+  CPMM_QUEUE_CAPABLE_EVIDENCE_SCHEMA_VERSION,
+  CPMM_QUEUE_CAPABLE_SCHEMA_POLICY,
   CPMM_V1_CAPABLE_EVIDENCE_SCHEMA_VERSION,
   sealCpmmObservationEvidence,
   verifyCpmmObservationEvidence,
   type CpmmEvidenceVerificationOptions,
   type CpmmLedgerStructuralCheck,
+  type CpmmOwnerQueueStructuralCheck,
   type CpmmOwnerWrapperStructuralCheck,
   type SealCpmmObservationInput,
 } from "./cpmm-pool-observation-evidence.js";
@@ -546,6 +550,10 @@ function env(
       | undefined;
     /** Stage B: the ledger window starts, and the recorder observes, only from `markStart()`. */
     deferStart?: boolean | undefined;
+    pendingQueue?: CpmmOwnerPendingQueueOptions | undefined;
+    wrapLedger?:
+      | ((ledger: CpmmResolutionAccountingLedger) => CpmmResolutionAccountingLedger)
+      | undefined;
   } = {},
   ledgerLimits: typeof LEDGER_LIMITS = LEDGER_LIMITS,
 ) {
@@ -634,10 +642,11 @@ function env(
   });
   const f = fakeCtor({ autoPong: true, closeMode: transport.closeMode ?? "sync" });
   const wrappers: CpmmPoolWebSocketTransport[] = [];
+  const ownerLedger = transport.wrapLedger ? transport.wrapLedger(ledger) : ledger;
   const owner = new CpmmPoolConnectionOwner({
     session,
     collector,
-    ledger: recorder.recordLedger(ledger),
+    ledger: recorder.recordLedger(ownerLedger),
     binding: adapter.getBinding(),
     transportFactory: (): CpmmOwnerTransport => {
       const w = new CpmmPoolWebSocketTransport({
@@ -654,6 +663,7 @@ function env(
     subscribeRequestId: SUB_REQ,
     unsubscribeRequestId: UNSUB_REQ,
     limits: { ...OWNER_LIMITS, ...transport.ownerLimits },
+    ...(transport.pendingQueue ? { pendingQueue: transport.pendingQueue } : {}),
   });
   const to = async (t: number) => {
     for (;;) {
@@ -7450,6 +7460,7 @@ describe("Evidence schema 4: history linkage (stage B)", () => {
       ledgerClaim: CpmmAnchorClaim,
     ) => CpmmAnchorClaim,
     foreignKeys?: "START" | "END",
+    pendingQueue?: CpmmOwnerPendingQueueOptions,
   ) {
     const box: { c: CpmmWitnessedHistoryCollector | null } = { c: null };
     const e = env(
@@ -7458,6 +7469,7 @@ describe("Evidence schema 4: history linkage (stage B)", () => {
       {
         maxSupportedTransactionVersion: 1,
         deferStart: true,
+        ...(pendingQueue === undefined ? {} : { pendingQueue }),
         history: {
           observe: (ev) => box.c?.onExchangeComplete(ev as PaperRequestExchangeEvidence),
           respond: historyRespond,
@@ -7567,9 +7579,10 @@ describe("Evidence schema 4: history linkage (stage B)", () => {
     anchorOf: Parameters<typeof linkedRun>[1],
     label: string,
     foreignKeys?: "START" | "END",
+    pendingQueue?: CpmmOwnerPendingQueueOptions,
   ): Promise<Bundles> {
     const acquisition = await sealAcquisition("success", `acquisition-${label}`);
-    const run = await linkedRun(bootstrap, anchorOf, foreignKeys);
+    const run = await linkedRun(bootstrap, anchorOf, foreignKeys, pendingQueue);
     const b =
       run.bootstrap === null
         ? null
@@ -7586,13 +7599,26 @@ describe("Evidence schema 4: history linkage (stage B)", () => {
       ...(b === null ? {} : { bootstrap: b.dir }),
       enumeration: enumeration.dir,
     };
+    const basePlan = plan();
     return {
       run,
       acquisitionDir: acquisition.outDir,
       bootstrap: b,
       enumeration,
       observation: sealedObservation(
-        observationInput(run, { acquisitionDir: acquisition.outDir, historyDirs }),
+        observationInput(run, {
+          acquisitionDir: acquisition.outDir,
+          historyDirs,
+          ...(pendingQueue === undefined
+            ? {}
+            : {
+                plan: {
+                  ...basePlan,
+                  limits: { ...basePlan.limits, pendingQueue },
+                  transactionRequest: V1_REQUEST,
+                } as SealCpmmObservationInput["plan"],
+              }),
+        }),
       ),
       // The same run sealed as schema 3, only where a test compares the two.
       schema3:
@@ -8351,5 +8377,427 @@ describe("Evidence schema 4: history linkage (stage B)", () => {
     const broken = copyOf(x.enumeration.dir);
     writeFileSync(path.join(broken, "extra.json"), "{}");
     expect(readCpmmHistoryEvidenceForLinkage(broken).linkage).toBeNull();
+  });
+
+  it("L04: schema 5 supports optional historyDirs linkage alongside ownerQueue", async () => {
+    const pq: CpmmOwnerPendingQueueOptions = {
+      maxQueuedResolutions: 3,
+      maxQueueWaitMs: 20_000,
+      maxRetainedTransitions: 64,
+    };
+    const x = await once("schema5-linked", () =>
+      bundlesFor("NONE", (_b, c) => c, "schema5-linked", undefined, pq),
+    );
+    expect(readJson(x.observation, CPMM_EVIDENCE_FILES.manifest)).toMatchObject({
+      evidenceSchemaVersion: 5,
+    });
+    const v = verifyLinked(x.observation, x, allDirs(x));
+    expect(v.integrity).toEqual({ ok: true, problems: [] });
+    expect(v.retention).toEqual({ status: "COMPLETE", reasons: [] });
+    expect(v.rederivation.components!.ownerQueue).toMatchObject({
+      status: "STRUCTURALLY_CONSISTENT",
+      queueProofAvailable: true,
+      frontierComplete: true,
+    });
+    expect(roleOf(v, "ENUMERATION").status).toBe("LINKED");
+    expect(roleOf(v, "ENUMERATION").ledgerAnchor).toBe("CONFIRMED");
+  });
+});
+
+describe("Stage B: Schema 5 queue evidence verification (Q1-Q4)", () => {
+  interface QueueRunOpts {
+    label: string;
+    arrivals?: number;
+    maxOutstanding?: number;
+    pendingQueue?: CpmmOwnerPendingQueueOptions;
+    maxRetainedUnprocessed?: number;
+    mode?: "drain" | "timeout_delay" | "throw" | "reject";
+    stallFirstUntilMs?: number;
+  }
+
+  async function buildQueueBundle(opts: QueueRunOpts) {
+    const pq = opts.pendingQueue ?? {
+      maxQueuedResolutions: 8,
+      maxQueueWaitMs: 20_000,
+      maxRetainedTransitions: 128,
+    };
+    const maxOutstanding = opts.maxOutstanding ?? 1;
+    const maxRetainedUnprocessed = opts.maxRetainedUnprocessed ?? pq.maxQueuedResolutions + 1;
+    const ownerOverrides: Partial<CpmmConnectionOwnerLimits> = {
+      maxOutstandingResolutions: maxOutstanding,
+      maxRetainedUnprocessed,
+      drainMs: 30_000,
+    };
+    const acq = await sealAcquisition("success", `acq-${opts.label}`);
+    let releaseFirst: (() => void) | null = null;
+    let acqReq = 0;
+
+    const e = env(undefined, undefined, {
+      maxSupportedTransactionVersion: 1,
+      ownerLimits: ownerOverrides,
+      pendingQueue: pq,
+      wrapLedger:
+        opts.mode === "throw" || opts.mode === "reject"
+          ? (inner) => {
+              let calls = 0;
+              const origAccount = inner.account.bind(inner);
+              (inner as unknown as { account: typeof inner.account }).account = (
+                envelope,
+                gate,
+              ) => {
+                calls++;
+                if (calls === 2) {
+                  if (opts.mode === "throw") throw new Error("SYNTHETIC_SYNC_THROW");
+                  return Promise.reject(new Error("SYNTHETIC_PROMISE_REJECT"));
+                }
+                return origAccount(envelope, gate);
+              };
+              return inner;
+            }
+          : undefined,
+    });
+
+    const p = e.owner.run();
+    e.c.open();
+    await e.to(OBS_START + 10);
+    e.c.message(ackFrame());
+    await flush();
+
+    const arrivals = opts.arrivals ?? 3;
+    for (let i = 1; i <= arrivals; i++) {
+      e.script.push(async ({ id }) => {
+        const idx = ++acqReq;
+        const mode = opts.mode ?? "drain";
+        if (idx === 1 && mode !== "drain") {
+          await new Promise<void>((res) => {
+            releaseFirst = res;
+          });
+        } else if (idx === 1 && opts.stallFirstUntilMs !== undefined) {
+          await new Promise<void>((res) => e.timers.setTimeout(res, opts.stallFirstUntilMs!));
+        } else {
+          await new Promise<void>((res) => e.timers.setTimeout(res, 100));
+        }
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id, result: txResult(signatureOf(i)) }),
+          {
+            status: 200,
+          },
+        );
+      });
+      await e.to(RECEIVED_AT + (i - 1) * 10);
+      e.c.message(notif(i));
+      await flush();
+    }
+
+    if (opts.mode === "timeout_delay") {
+      // Simulate delayed timer delivery: jump clock 500ms beyond queued expiry, then wake advancing.
+      const delayedAt = RECEIVED_AT + 10 + pq.maxQueueWaitMs + 500;
+      e.clock.now = delayedAt;
+      await e.to(delayedAt + 1);
+      (releaseFirst as (() => void) | null)?.();
+      await e.to(NOMINAL_END + 40_000);
+    } else if (opts.mode === "throw" || opts.mode === "reject") {
+      (releaseFirst as (() => void) | null)?.();
+      await e.to(NOMINAL_END);
+      e.c.message(unsubAck());
+      await flush();
+      await e.to(NOMINAL_END + 40_000);
+    } else {
+      await e.to(NOMINAL_END);
+      e.c.message(unsubAck());
+      await flush();
+      await e.to(NOMINAL_END + 40_000);
+    }
+
+    const report = await p;
+    const snapshot = e.finish(report);
+    const pObj = plan();
+    const sealed = sealCpmmObservationEvidence(
+      sealInput(snapshot, e.recorder, {
+        acquisitionDir: acq.outDir,
+        plan: {
+          ...pObj,
+          limits: {
+            ...pObj.limits,
+            owner: { ...OWNER_LIMITS, ...ownerOverrides },
+            pendingQueue: pq,
+          },
+          transactionRequest: { maxSupportedTransactionVersion: 1 },
+        } as SealCpmmObservationInput["plan"],
+      }),
+    );
+    if (!sealed.ok) throw new Error(`schema 5 seal failed: ${sealed.status} ${sealed.code}`);
+    return { dir: sealed.outDir, acqDir: acq.outDir, report };
+  }
+
+  const verify5 = (dir: string, acqDir: string) =>
+    verifyCpmmObservationEvidence(dir, {
+      acquisitionDir: acqDir,
+      analysisSecrets: [...ANALYSIS.analysisSecrets],
+    });
+
+  it("Q1: schema 5 verifies queued burst runs cleanly; schemas 1-4 omit ownerQueue and reject queue metadata", async () => {
+    expect(CPMM_QUEUE_CAPABLE_EVIDENCE_SCHEMA_VERSION).toBe(5);
+    expect(CPMM_QUEUE_CAPABLE_SCHEMA_POLICY).toEqual({
+      acquisitionBound: true,
+      maxSupportedTransactionVersion: 1,
+    });
+    const b = await buildQueueBundle({ label: "q1-clean", arrivals: 3, stallFirstUntilMs: 250 });
+    const manifest = readJson(b.dir, CPMM_EVIDENCE_FILES.manifest);
+    expect(manifest.evidenceSchemaVersion).toBe(5);
+    const v = verify5(b.dir, b.acqDir);
+    expect(v.integrity).toEqual({ ok: true, problems: [] });
+    expect(v.retention).toEqual({ status: "COMPLETE", reasons: [] });
+    expect(v.flags).toEqual(CPMM_EVIDENCE_FALSE_FLAGS);
+    expect(v.rederivation.implementedComponents).toBe("REPRODUCED");
+    expect(v.rederivation.components!.ownerQueue).toMatchObject({
+      status: "STRUCTURALLY_CONSISTENT",
+      scope: "RECORDED_OWNER_QUEUE_STRUCTURE_ONLY",
+      ownerReplayed: false,
+      queueProofAvailable: true,
+      frontierComplete: true,
+      findings: [],
+      checked: {
+        dispatches: 3,
+        settlements: 3,
+        abandoned: 0,
+        ledgerCallsCompared: 3,
+      },
+      coverage: {
+        ownerReportAvailable: true,
+        transitionsComplete: true,
+        unprocessedComplete: true,
+        collectorNotificationsComplete: true,
+        ledgerCallsComplete: true,
+        timing: true,
+      },
+    });
+
+    // Historical schema 1 bundle omits ownerQueue and rejects schema 5 queue fields on integrity.
+    const { dir: s1Dir } = await shared;
+    const v1 = verifyCpmmObservationEvidence(s1Dir, ANALYSIS);
+    expect("ownerQueue" in v1.rederivation.components!).toBe(false);
+    const s1WithQueue = copyOf(s1Dir);
+    reseal(s1WithQueue, CPMM_EVIDENCE_FILES.ownerReport, (d) => {
+      (
+        (d.report as Record<string, unknown>).value as Record<string, unknown> & {
+          handoff: Record<string, unknown>;
+        }
+      ).handoff.queue = { enabled: true };
+    });
+    expect(verifyCpmmObservationEvidence(s1WithQueue).integrity.problems).toContain(
+      "OWNER_QUEUE_UNEXPECTED",
+    );
+    const s1WithPlanQueue = copyOf(s1Dir);
+    reseal(s1WithPlanQueue, CPMM_EVIDENCE_FILES.plan, (d) => {
+      ((d.plan as Record<string, unknown>).limits as Record<string, unknown>).pendingQueue = {
+        maxQueuedResolutions: 8,
+        maxQueueWaitMs: 20_000,
+        maxRetainedTransitions: 64,
+      };
+    });
+    expect(verifyCpmmObservationEvidence(s1WithPlanQueue).integrity.problems).toContain(
+      "PLAN_PENDING_QUEUE_POLICY_INVALID",
+    );
+  });
+
+  it("Q2: queue tampering surfaces explicit MISMATCH findings across FIFO, deadlines, identity, totals, and ledger cross-checks", async () => {
+    const base = await buildQueueBundle({ label: "q2-base", arrivals: 3, stallFirstUntilMs: 250 });
+
+    const expectQueueMismatch = (
+      mutateReport: (q: Record<string, unknown>, reportVal: Record<string, unknown>) => void,
+      expectedFinding: string,
+    ) => {
+      const c = copyOf(base.dir);
+      reseal(c, CPMM_EVIDENCE_FILES.ownerReport, (doc) => {
+        const rv = (doc.report as Record<string, unknown>).value as Record<string, unknown>;
+        const handoff = rv.handoff as Record<string, unknown>;
+        mutateReport(handoff.queue as Record<string, unknown>, rv);
+      });
+      const v = verify5(c, base.acqDir);
+      expect(v.integrity).toEqual({ ok: true, problems: [] });
+      const oq = v.rederivation.components!.ownerQueue as CpmmOwnerQueueStructuralCheck;
+      expect(oq.status, expectedFinding).toBe("MISMATCH");
+      expect(oq.queueProofAvailable, expectedFinding).toBe(false);
+      expect(oq.findings, expectedFinding).toContain(expectedFinding);
+      expect(v.rederivation.implementedComponents).toBe("MISMATCH");
+    };
+
+    // 1. FIFO overtaking: dequeue 2nd queued item before 1st queued item.
+    expectQueueMismatch((q) => {
+      const ts = q.transitions as Record<string, unknown>[];
+      const deq = ts.filter((t) => t.kind === "DEQUEUED_ACCOUNT_START");
+      const [first, second] = [deq[0]!, deq[1]!];
+      for (const k of [
+        "frameSequence",
+        "notificationSequence",
+        "signature",
+        "slot",
+        "receivedAtMs",
+      ] as const) {
+        const tmp = first[k];
+        first[k] = second[k];
+        second[k] = tmp;
+      }
+    }, "MISMATCH:QUEUE_FIFO_ORDER");
+
+    // 2. Altered original receivedAtMs on a queued transition.
+    expectQueueMismatch((q) => {
+      const ts = q.transitions as Record<string, unknown>[];
+      ts[0]!.receivedAtMs = (ts[0]!.receivedAtMs as number) + 1;
+    }, "MISMATCH:QUEUE_NOTIFICATION_IDENTITY");
+
+    // 3. Modified expiresAtMs on DEQUEUED_ACCOUNT_START.
+    expectQueueMismatch((q) => {
+      const ts = q.transitions as Record<string, unknown>[];
+      const d = ts.find((t) => t.kind === "DEQUEUED_ACCOUNT_START")!;
+      d.expiresAtMs = (d.expiresAtMs as number) + 1;
+    }, "MISMATCH:QUEUE_IMMUTABLE_DEADLINE");
+
+    // 4. Dequeued after deadline (atMs >= expiresAtMs).
+    expectQueueMismatch((q) => {
+      const ts = q.transitions as Record<string, unknown>[];
+      const d = ts.find((t) => t.kind === "DEQUEUED_ACCOUNT_START")!;
+      const exp = d.expiresAtMs as number;
+      d.atMs = exp;
+      d.waitMs = exp - (d.queuedAtMs as number);
+    }, "MISMATCH:QUEUE_DISPATCH_AFTER_EXPIRY");
+
+    // 5. Altered signature in transition -> caught against collector + ledger.
+    expectQueueMismatch((q) => {
+      const ts = q.transitions as Record<string, unknown>[];
+      ts[0]!.signature = signatureOf(99);
+    }, "MISMATCH:QUEUE_NOTIFICATION_IDENTITY");
+
+    // 6. Miscounted queue totals (dequeued incremented without updating conservation).
+    expectQueueMismatch((q) => {
+      q.dequeued = (q.dequeued as number) + 1;
+    }, "MISMATCH:QUEUE_CONSERVATION");
+
+    // 7. Claiming frontierComplete: true when CLOCK_INVALID uncertainty is present.
+    expectQueueMismatch((_q, rv) => {
+      rv.uncertainties = ["CLOCK_INVALID"];
+    }, "MISMATCH:QUEUE_FRONTIER_COMPLETENESS");
+
+    // 8. Ledger call contradiction (mutated ledger.calls outcome).
+    const cLedger = copyOf(base.dir);
+    reseal(cLedger, CPMM_EVIDENCE_FILES.ledger, (doc) => {
+      (doc.calls as Record<string, unknown>[]).find((c) => c.kind === "ACCOUNT_CALL")!.outcome =
+        "THREW";
+    });
+    const vLedger = verify5(cLedger, base.acqDir);
+    expect(vLedger.rederivation.components!.ownerQueue!.findings).toContain(
+      "MISMATCH:QUEUE_LEDGER_OUTCOME",
+    );
+
+    // 9. Premature QUEUE_TIMEOUT abandonment claim (atMs < expiresAtMs).
+    const tRun = await buildQueueBundle({
+      label: "q2-timeout",
+      arrivals: 2,
+      maxOutstanding: 1,
+      pendingQueue: { maxQueuedResolutions: 4, maxQueueWaitMs: 2_000, maxRetainedTransitions: 64 },
+      mode: "timeout_delay",
+    });
+    const cPremature = copyOf(tRun.dir);
+    reseal(cPremature, CPMM_EVIDENCE_FILES.ownerReport, (doc) => {
+      const rv = (doc.report as Record<string, unknown>).value as Record<string, unknown>;
+      const q = (rv.handoff as Record<string, unknown>).queue as Record<string, unknown>;
+      const ts = q.transitions as Record<string, unknown>[];
+      const ab = ts.find((t) => t.kind === "ABANDONED" && t.reason === "QUEUE_TIMEOUT")!;
+      ab.atMs = (ab.expiresAtMs as number) - 1;
+      ab.waitMs = (ab.atMs as number) - (ab.queuedAtMs as number);
+    });
+    expect(
+      verify5(cPremature, tRun.acqDir).rederivation.components!.ownerQueue!.findings,
+    ).toContain("MISMATCH:QUEUE_ABANDON_BEFORE_EXPIRY");
+
+    // 10. Tampered plan.limits.pendingQueue fails integrity (PLAN_PENDING_QUEUE_POLICY_INVALID).
+    const cPlan = copyOf(base.dir);
+    reseal(cPlan, CPMM_EVIDENCE_FILES.plan, (doc) => {
+      ((doc.plan as Record<string, unknown>).limits as Record<string, unknown>).owner = {
+        ...OWNER_LIMITS,
+        maxOutstandingResolutions: 1,
+        maxRetainedUnprocessed: 2, // < maxQueuedResolutions (8) + 1
+      };
+    });
+    expect(verify5(cPlan, base.acqDir).integrity.problems).toContain(
+      "PLAN_PENDING_QUEUE_POLICY_INVALID",
+    );
+  });
+
+  it("Q3: ACCOUNT_THREW, ACCOUNT_REJECTED, and delayed QUEUE_TIMEOUT retain failures cleanly under schema 5", async () => {
+    for (const mode of ["throw", "reject", "timeout_delay"] as const) {
+      const b = await buildQueueBundle({
+        label: `q3-${mode}`,
+        arrivals: mode === "timeout_delay" ? 2 : 3,
+        maxOutstanding: 1,
+        pendingQueue: {
+          maxQueuedResolutions: 4,
+          maxQueueWaitMs: 2_000,
+          maxRetainedTransitions: 64,
+        },
+        mode,
+      });
+      const v = verify5(b.dir, b.acqDir);
+      expect(v.integrity, mode).toEqual({ ok: true, problems: [] });
+      expect(v.rederivation.components!.ownerQueue, mode).toMatchObject({
+        status: "STRUCTURALLY_CONSISTENT",
+        queueProofAvailable: true,
+        frontierComplete: true,
+        findings: [],
+      });
+      if (mode === "throw") {
+        expect(b.report.handoff.accountThrew).toBe(1);
+      } else if (mode === "reject") {
+        expect(b.report.handoff.accountRejected).toBe(1);
+      } else {
+        expect(b.report.handoff.queue!.unprocessed.queueTimeout).toBe(1);
+        expect(b.report.handoff.queue!.maxWaitMsObserved).toBeGreaterThanOrEqual(2_000);
+      }
+    }
+  });
+
+  it("Q4: truncated transitions yield INCOMPLETE retention and unavailable queue proof, while surfacing prefix MISMATCHes", async () => {
+    const b = await buildQueueBundle({
+      label: "q4-truncated",
+      arrivals: 3,
+      maxOutstanding: 1,
+      pendingQueue: { maxQueuedResolutions: 8, maxQueueWaitMs: 20_000, maxRetainedTransitions: 3 },
+      stallFirstUntilMs: 250,
+    });
+    expect(b.report.handoff.queue!.transitionsDropped).toBeGreaterThan(0);
+    expect(b.report.handoff.queue!.transitionsComplete).toBe(false);
+    expect(b.report.handoff.queue!.frontierComplete).toBe(false);
+
+    const v = verify5(b.dir, b.acqDir);
+    expect(v.integrity).toEqual({ ok: true, problems: [] });
+    expect(v.retention.status).toBe("INCOMPLETE");
+    expect(v.retention.reasons).toContain("OWNER_QUEUE_TRANSITIONS_TRUNCATED");
+    expect(v.rederivation.components!.ownerQueue).toMatchObject({
+      status: "MISSING_EVIDENCE",
+      queueProofAvailable: false,
+      frontierComplete: false,
+      coverage: {
+        ownerReportAvailable: true,
+        transitionsComplete: false,
+      },
+    });
+    expect(v.rederivation.components!.ownerQueue!.findings).toContain(
+      "MISSING_EVIDENCE:QUEUE_TRANSITIONS_TRUNCATED",
+    );
+
+    // Tampering inside the retained prefix MUST still be reported as MISMATCH.
+    const c = copyOf(b.dir);
+    reseal(c, CPMM_EVIDENCE_FILES.ownerReport, (doc) => {
+      const rv = (doc.report as Record<string, unknown>).value as Record<string, unknown>;
+      const q = (rv.handoff as Record<string, unknown>).queue as Record<string, unknown>;
+      (q.transitions as Record<string, unknown>[])[0]!.signature = signatureOf(99);
+    });
+    const vm = verify5(c, b.acqDir);
+    expect(vm.integrity).toEqual({ ok: true, problems: [] });
+    expect(vm.rederivation.components!.ownerQueue!.status).toBe("MISMATCH");
+    expect(vm.rederivation.components!.ownerQueue!.findings).toContain(
+      "MISMATCH:QUEUE_NOTIFICATION_IDENTITY",
+    );
   });
 });
