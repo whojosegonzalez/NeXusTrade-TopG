@@ -321,6 +321,8 @@ export interface CpmmWindowReconciliationEvidence {
       readonly counters: unknown;
     } | null;
     readonly sessionWindow: unknown;
+    /** Schema 5 only, from the same manifest-bound read as the other observation documents. */
+    readonly ownerQueue?: unknown;
   };
   readonly history: {
     readonly linkedManifestSha256: string | null;
@@ -440,6 +442,9 @@ export function loadCpmmWindowReconciliationEvidence(
         CPMM_EVIDENCE_FILES.collector,
         CPMM_EVIDENCE_FILES.ledger,
         CPMM_EVIDENCE_FILES.sessionLedger,
+        ...(verification.rederivation.components?.ownerQueue === undefined
+          ? []
+          : [CPMM_EVIDENCE_FILES.ownerReport]),
       ],
       CPMM_EVIDENCE_VERIFIER_LIMITS,
     );
@@ -509,6 +514,18 @@ export function loadCpmmWindowReconciliationEvidence(
             },
       sessionWindow:
         copyJson(sectionValue(obsDocs?.get(CPMM_EVIDENCE_FILES.sessionLedger), "window")) ?? null,
+      ...(verification.rederivation.components?.ownerQueue === undefined
+        ? {}
+        : {
+            ownerQueue:
+              copyJson(
+                get(
+                  sectionValue(obsDocs?.get(CPMM_EVIDENCE_FILES.ownerReport), "report"),
+                  "handoff",
+                  "queue",
+                ),
+              ) ?? null,
+          }),
     },
     history: {
       linkedManifestSha256,

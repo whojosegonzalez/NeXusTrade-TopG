@@ -14,6 +14,7 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { types as utilTypes } from "node:util";
+import type { CpmmOwnerQueueTransition } from "../candidate-scanner/CpmmPoolConnectionOwner.js";
 import {
   CpmmWitnessedHistoryCollector,
   type CpmmHistoryOperationResult,
@@ -103,6 +104,14 @@ export const PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1: CpmmObservationRunLi
   })(),
 );
 
+export const PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2_LABEL =
+  "PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2" as const;
+export const PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2: CpmmObservationRunLimits = deepFreeze({
+  ...PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1,
+  owner: { ...PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1.owner, maxRetainedUnprocessed: 16 },
+  pendingQueue: { maxQueuedResolutions: 8, maxQueueWaitMs: 20_000, maxRetainedTransitions: 128 },
+});
+
 /**
  * Contract §5.2: the joint relations a profile must meet; every failing code is returned (empty
  * when the profile fits). Pure; never throws.
@@ -168,9 +177,8 @@ export function isCpmmActiveWindowDecisionState(value: unknown): boolean {
   return typeof value === "object" && value !== null && DECISION_STATES.has(value);
 }
 
-export interface CpmmActiveWindowDecisionState {
+interface DecisionStateFields {
   readonly kind: "CPMM_ACTIVE_WINDOW_DECISION_STATE";
-  readonly version: 1;
   readonly decisionTimeMs: number;
   readonly observationLedgerStart: number;
   readonly sessionLedgerLength: number;
@@ -182,6 +190,24 @@ export interface CpmmActiveWindowDecisionState {
   readonly enumeration: Readonly<Record<string, unknown>>;
   readonly readiness: { readonly kind: "READY" | "FRESHNESS_DEADLINE"; readonly polls: number };
 }
+
+export type CpmmActiveWindowDecisionState = DecisionStateFields &
+  (
+    | { readonly version: 1 }
+    | {
+        readonly version: 2;
+        readonly ownerQueue: {
+          readonly outstandingAtDecision: number;
+          readonly queuedAtDecision: number;
+          readonly enqueuedAsOfDecision: number;
+          readonly directStartsAsOfDecision: number;
+          readonly dequeuedAsOfDecision: number;
+          readonly lastTransitionSeqAsOfDecision: number;
+          readonly transitionsTruncatedAtDecision: boolean;
+          readonly transitionPrefixAsOfDecision: readonly CpmmOwnerQueueTransition[];
+        };
+      }
+  );
 
 // ---------------------------------------------------------------------------------------------
 // Options and result
@@ -498,8 +524,17 @@ export async function runCpmmActiveWindowComposition(
       st.captureRefusal = "CLOCK_FAILURE";
       return;
     }
+    if (!st.captureOpen || ctx.signal.aborted) {
+      st.captureRefusal = "HOOK_SETTLED";
+      return;
+    }
     const report = ctx.collector.epochReport(ctx.epoch);
     if (report === null || report.state !== "OPEN" || report.subscription !== "ACKNOWLEDGED") {
+      st.captureRefusal = "EPOCH_NOT_OPEN";
+      return;
+    }
+    const ownerAtD = ctx.ownerStatus();
+    if (ownerAtD.settled || ownerAtD.intakeStopped || ownerAtD.terminalCause !== null) {
       st.captureRefusal = "EPOCH_NOT_OPEN";
       return;
     }
@@ -520,10 +555,28 @@ export async function runCpmmActiveWindowComposition(
     const epochEntry = ctx.ledger.epochs().find((e) => e.epoch === ctx.epoch) ?? null;
     const cutoff = er.evidence?.cutoff ?? null;
     const anchor = er.inputs?.anchor ?? null;
+    const pending =
+      ownerAtD.queued > 0 ||
+      ownerAtD.activeOutstanding > 0 ||
+      records.some((r) => r.disposition === "PENDING");
     const state: CpmmActiveWindowDecisionState = deepFreeze(
       clone({
         kind: "CPMM_ACTIVE_WINDOW_DECISION_STATE" as const,
-        version: 1 as const,
+        ...(ownerAtD.queueEnabled
+          ? {
+              version: 2 as const,
+              ownerQueue: {
+                outstandingAtDecision: ownerAtD.activeOutstanding,
+                queuedAtDecision: ownerAtD.queued,
+                enqueuedAsOfDecision: ownerAtD.enqueued,
+                directStartsAsOfDecision: ownerAtD.directStarts,
+                dequeuedAsOfDecision: ownerAtD.dequeued,
+                lastTransitionSeqAsOfDecision: ownerAtD.transitionsObserved,
+                transitionsTruncatedAtDecision: ownerAtD.transitionsTruncated,
+                transitionPrefixAsOfDecision: ownerAtD.transitionPrefix,
+              },
+            }
+          : { version: 1 as const }),
         decisionTimeMs: D,
         observationLedgerStart: ctx.observationLedgerStart,
         sessionLedgerLength: length,
@@ -552,7 +605,7 @@ export async function runCpmmActiveWindowComposition(
           anchorSeq:
             anchor !== null && anchor.source === "BOOTSTRAP_PAGE" ? anchor.bootstrapSeq : null,
         },
-        readiness: { kind, polls },
+        readiness: { kind: pending ? ("FRESHNESS_DEADLINE" as const) : kind, polls },
       }),
     );
     DECISION_STATES.add(state);
@@ -615,9 +668,11 @@ export async function runCpmmActiveWindowComposition(
         if (signal.aborted || !st.captureOpen) return end("SIGNAL_ABORTED");
         polls++;
         const t = session.now();
-        const ready = !ctx.ledger
-          .records()
-          .some((r) => r.epoch === ctx.epoch && r.disposition === "PENDING");
+        const owner = ctx.ownerStatus();
+        const ready =
+          owner.activeOutstanding === 0 &&
+          owner.queued === 0 &&
+          !ctx.ledger.records().some((r) => r.epoch === ctx.epoch && r.disposition === "PENDING");
         if (ready || t >= freshness) {
           capture(ctx, er, ready ? "READY" : "FRESHNESS_DEADLINE", polls);
           return;
@@ -847,7 +902,13 @@ export async function runCpmmActiveWindowComposition(
     runId,
     outcome,
     firstFailure,
-    profile: { label: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_LABEL, limits: clone(limits) },
+    profile: {
+      label:
+        st.snapshot?.version === 2 || (limits.pendingQueue?.maxQueuedResolutions ?? 0) > 0
+          ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2_LABEL
+          : PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_LABEL,
+      limits: clone(limits),
+    },
     run: {
       status: run.status,
       firstFailure: run.firstFailure,

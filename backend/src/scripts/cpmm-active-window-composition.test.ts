@@ -82,6 +82,7 @@ import { loadCpmmWindowReconciliationEvidence } from "./cpmm-window-reconciliati
 import {
   CPMM_ACTIVE_WINDOW_CONSTANTS,
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2,
   checkCpmmActiveWindowProfile,
   isCpmmActiveWindowDecisionState,
   runCpmmActiveWindowComposition,
@@ -1236,6 +1237,124 @@ describe("Step 7 CPMM active-window composition (contract C01–C30)", () => {
     expect(r.decision.captured).toBe(false);
     expect(r.outcome).toBe("DECISION_NOT_CAPTURED");
     expect(r.firstFailure).toEqual({ phase: "DECISION", code: "CLOCK_FAILURE" });
+  });
+
+  it("Stage C: a genuine burst drains before D; exact queue prefix is reverified", async () => {
+    const { h, r } = await compose({
+      over: { limits: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2 },
+      arrivals: Array.from({ length: 8 }, (_, i) => ({ n: i + 1, at: 20_000 })),
+    });
+    expect(r.outcome, JSON.stringify(r.refusals)).toBe("DECIDED_PAPER_FLOW_ELIGIBLE");
+    expect(r.decision.state).toMatchObject({
+      version: 2,
+      readiness: { kind: "READY" },
+      ownerQueue: { queuedAtDecision: 0, outstandingAtDecision: 0 },
+    });
+    const state = r.decision.state;
+    if (state?.version !== 2) throw new Error("missing queue decision");
+    expect(state.ownerQueue.enqueuedAsOfDecision).toBeGreaterThan(0);
+    expect(state.ownerQueue.enqueuedAsOfDecision).toBe(state.ownerQueue.dequeuedAsOfDecision);
+    expect(h.method("getTransaction")).toBe(8);
+    expect(r.run!.session.httpAttempts).toBeLessThanOrEqual(30);
+    expect(verifyResult(h, r).status).toBe("VERIFIED");
+    for (const edit of [
+      (s: Doc) => {
+        s.ownerQueue.transitionPrefixAsOfDecision[0].queueDepth = 99;
+      },
+      (s: Doc) => {
+        s.ownerQueue.enqueuedAsOfDecision++;
+      },
+      (s: Doc) => {
+        s.ownerQueue.transitionsTruncatedAtDecision = true;
+      },
+      (s: Doc) => {
+        s.version = 1;
+        delete s.ownerQueue;
+      },
+    ]) {
+      const forged = editState(resultDir(r), edit);
+      expect(verifyResult(h, r, forged).status).toBe("DECISION_STATE_INCONSISTENT");
+      expect(verifyCpmmActiveWindowResult(forged, { sources: sourcesOf(h, r) }).status).toBe(
+        "DECISION_STATE_INCONSISTENT",
+      );
+    }
+  });
+
+  it("Stage C: queued and active work at D cannot borrow post-D completions", async () => {
+    const { r } = await compose({
+      over: { limits: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2 },
+      arrivals: [
+        { n: 1, at: 30_000 },
+        ...Array.from({ length: 7 }, (_, i) => ({
+          n: i + 2,
+          at: E_REL + 3_000,
+          chainAt: 60_000,
+          ...(i === 0 ? { txDelayMs: 8_000 } : {}),
+        })),
+      ],
+    });
+    expect(r.decision.state).toMatchObject({
+      version: 2,
+      readiness: { kind: "FRESHNESS_DEADLINE" },
+    });
+    const state = r.decision.state;
+    if (state?.version !== 2) throw new Error("missing queue decision");
+    expect(state.ownerQueue.outstandingAtDecision).toBeGreaterThan(0);
+    expect(state.ownerQueue.queuedAtDecision).toBeGreaterThan(0);
+    expect(r.paperOnlyFlowEligible).toBe(false);
+    expect(r.verifiedAfterCapture!.decisionStateChecks!.failures).toEqual(
+      expect.arrayContaining(["OWNER_NOT_QUIESCENT", "COMPLETED_AFTER_DECISION"]),
+    );
+  });
+
+  it("Stage C: work admitted synchronously by the decision clock is captured at D", async () => {
+    let fired = false;
+    const { r } = await compose({
+      over: { limits: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2 },
+      arrivals: [
+        { n: 1, at: 30_000 },
+        { n: 2, at: E_REL + 25_000, late: true },
+      ],
+      clock: (h) => () => {
+        if (!fired && (new Error().stack ?? "").includes("capture")) {
+          fired = true;
+          h.client.message(notif(signatureOf(2), SLOT + 2));
+        }
+        return h.state.now;
+      },
+    });
+    expect(fired).toBe(true);
+    expect(r.decision.state).toMatchObject({
+      version: 2,
+      readiness: { kind: "FRESHNESS_DEADLINE" },
+      ownerQueue: { outstandingAtDecision: 1 },
+    });
+    expect(r.paperOnlyFlowEligible).toBe(false);
+    expect(r.verifiedAfterCapture!.decisionStateChecks!.failures).toContain("OWNER_NOT_QUIESCENT");
+  });
+
+  it("Stage C: overflow, expiry and cancellation cannot yield a decision", async () => {
+    for (const [count, delay, cancel, cause, code] of [
+      [13, 0, false, "PROCESSING_OVERFLOW", "QUEUE_FULL"],
+      [8, 9_000, false, "PROCESSING_OVERFLOW", "QUEUE_WAIT_TIMEOUT"],
+      [8, 9_000, true, "CANCELLED", null],
+    ] as const) {
+      const { r } = await compose({
+        over: { limits: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2 },
+        arrivals: Array.from({ length: count }, (_, i) => ({
+          n: i + 1,
+          at: 20_000,
+          txDelayMs: delay,
+        })),
+        ...(cancel ? { events: [{ at: 21_000, fn: (h: Harness) => h.controller.abort() }] } : {}),
+      });
+      expect(r.run!.observation.report!.terminal).toMatchObject({
+        cause,
+        ...(code ? { code } : {}),
+      });
+      expect(r.decision.captured).toBe(false);
+      expect(r.paperOnlyFlowEligible).toBe(false);
+    }
   });
 
   it("C15: only the genuine snapshot is accepted by the result sealer", () => {

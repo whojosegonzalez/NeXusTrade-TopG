@@ -300,6 +300,28 @@ const STATE_KEYS = [
   "enumeration",
   "readiness",
 ] as const;
+const OWNER_QUEUE_STATE_KEYS = [
+  "outstandingAtDecision",
+  "queuedAtDecision",
+  "enqueuedAsOfDecision",
+  "directStartsAsOfDecision",
+  "dequeuedAsOfDecision",
+  "lastTransitionSeqAsOfDecision",
+  "transitionsTruncatedAtDecision",
+  "transitionPrefixAsOfDecision",
+] as const;
+
+function queueStateShape(q: unknown): boolean {
+  return (
+    exactKeys(q, OWNER_QUEUE_STATE_KEYS) &&
+    OWNER_QUEUE_STATE_KEYS.slice(0, 6).every((k) => {
+      const value = q[k];
+      return isInt(value) && value >= 0;
+    }) &&
+    typeof q.transitionsTruncatedAtDecision === "boolean" &&
+    Array.isArray(q.transitionPrefixAsOfDecision)
+  );
+}
 const VERIFIED_KEYS = [
   "kind",
   "version",
@@ -466,11 +488,14 @@ export function checkCpmmActiveWindowDocuments(docs: {
     if (
       state !== null &&
       !(
-        exactKeys(state, STATE_KEYS) &&
-        state.kind === "CPMM_ACTIVE_WINDOW_DECISION_STATE" &&
-        state.version === 1 &&
-        isInt(state.decisionTimeMs) &&
-        state.decisionTimeMs > 0
+        (own(state, "version") === 1
+          ? exactKeys(state, STATE_KEYS)
+          : own(state, "version") === 2 &&
+            exactKeys(state, [...STATE_KEYS, "ownerQueue"]) &&
+            queueStateShape(state.ownerQueue)) &&
+        own(state, "kind") === "CPMM_ACTIVE_WINDOW_DECISION_STATE" &&
+        isInt(own(state, "decisionTimeMs")) &&
+        (own(state, "decisionTimeMs") as number) > 0
       )
     ) {
       bad("DECISION_STATE", "state");
@@ -553,6 +578,7 @@ interface RoleVerification {
   /** Source codes (§7.5) that depend on what was supplied. */
   readonly sourceCodes: readonly string[];
   readonly linkage: readonly { role: string; status: string }[] | null;
+  readonly queueEvidence?: boolean;
 }
 
 function absentCheck(role: CpmmActiveWindowRole, findings: string[] = []): RoleVerification {
@@ -756,6 +782,7 @@ function verifyObservationRole(
     },
     sourceCodes,
     linkage,
+    queueEvidence: r.components?.ownerQueue !== undefined,
   };
 }
 
@@ -784,6 +811,131 @@ const DISPATCH_FIELDS = [
   "dispatchedAtMs",
 ] as const;
 const COMPLETION_FIELDS = ["completedAtMs", "httpStatus", "bodyComplete", "error"] as const;
+
+/** Stage 5 verifies the complete FIFO history; here we verify the claimed cut through it. */
+function checkDecisionQueue(
+  state: unknown,
+  obs: unknown,
+  D: number,
+  fail: Set<string>,
+  lower: (t: unknown) => void,
+  upper: (t: unknown) => void,
+): ReadonlySet<unknown> {
+  const laterStarts = new Set<unknown>();
+  const q = own(state, "ownerQueue");
+  const sealed = own(obs, "ownerQueue");
+  const proof = get(obs, "verification", "rederivation", "components", "ownerQueue");
+  if (own(state, "version") !== 2) {
+    if (proof !== undefined || sealed !== undefined)
+      fail.add("DECISION_STATE_INCONSISTENT:QUEUE_STATE_VERSION");
+    return laterStarts;
+  }
+  if (!queueStateShape(q)) {
+    fail.add("DECISION_STATE_INCONSISTENT:QUEUE_FRONTIER");
+    return laterStarts;
+  }
+  const prefix = arr(own(q, "transitionPrefixAsOfDecision"));
+  const last = own(q, "lastTransitionSeqAsOfDecision") as number;
+  const transitions = own(sealed, "transitions");
+  if (
+    own(q, "transitionsTruncatedAtDecision") !== false ||
+    (isRec(sealed) && (sealed.transitionsComplete !== true || sealed.frontierComplete !== true))
+  )
+    fail.add("DECISION_STATE_INCONSISTENT:QUEUE_TRANSITION_TRUNCATED");
+  const proofAvailable =
+    get(obs, "verification", "integrity", "ok") === true &&
+    own(proof, "status") === "STRUCTURALLY_CONSISTENT" &&
+    own(proof, "queueProofAvailable") === true &&
+    own(proof, "frontierComplete") === true;
+  if (!proofAvailable || !Array.isArray(transitions))
+    fail.add("DECISION_STATE_INCONSISTENT:QUEUE_PROOF_UNAVAILABLE");
+  if (
+    prefix.length !== last ||
+    prefix.some((t, i) => own(t, "seq") !== i + 1) ||
+    (Array.isArray(transitions) &&
+      (last > transitions.length || !same(prefix, transitions.slice(0, last))))
+  )
+    fail.add("DECISION_STATE_INCONSISTENT:QUEUE_FRONTIER");
+
+  const queued = new Set<unknown>();
+  const active = new Set<unknown>();
+  const started = new Set<unknown>();
+  let enqueued = 0,
+    directStarts = 0,
+    dequeued = 0;
+  for (const t of prefix) {
+    const at = own(t, "atMs");
+    if (!isInt(at) || at > D) fail.add("DECISION_STATE_INCONSISTENT:QUEUE_TRANSITION_TIME");
+    lower(at);
+    const id = own(t, "notificationSequence");
+    switch (own(t, "kind")) {
+      case "ENQUEUED":
+        queued.add(id);
+        enqueued++;
+        break;
+      case "DEQUEUED_ACCOUNT_START":
+        queued.delete(id);
+        active.add(id);
+        started.add(own(t, "signature"));
+        dequeued++;
+        break;
+      case "DIRECT_ACCOUNT_START":
+        active.add(id);
+        started.add(own(t, "signature"));
+        directStarts++;
+        break;
+      case "ACCOUNT_SETTLED":
+      case "ACCOUNT_THREW":
+      case "ACCOUNT_REJECTED":
+        active.delete(id);
+        break;
+      case "ABANDONED":
+        queued.delete(id);
+        break;
+    }
+  }
+  if (
+    active.size !== own(q, "outstandingAtDecision") ||
+    queued.size !== own(q, "queuedAtDecision") ||
+    enqueued !== own(q, "enqueuedAsOfDecision") ||
+    directStarts !== own(q, "directStartsAsOfDecision") ||
+    dequeued !== own(q, "dequeuedAsOfDecision")
+  )
+    fail.add("DECISION_STATE_INCONSISTENT:QUEUE_FRONTIER");
+
+  if (Array.isArray(transitions)) {
+    for (const t of transitions.slice(last)) {
+      const at = own(t, "atMs");
+      if (!isInt(at) || at < D) fail.add("DECISION_STATE_INCONSISTENT:QUEUE_TRANSITION_TIME");
+      upper(at);
+      const kind = own(t, "kind");
+      const id = own(t, "notificationSequence");
+      if (kind === "ACCOUNT_SETTLED" && (active.has(id) || queued.has(id)))
+        fail.add("COMPLETED_AFTER_DECISION");
+      if (
+        proofAvailable &&
+        (kind === "DIRECT_ACCOUNT_START" || kind === "DEQUEUED_ACCOUNT_START")
+      ) {
+        const sig = own(t, "signature");
+        if (!started.has(sig)) laterStarts.add(sig);
+      }
+    }
+  }
+  const pending =
+    active.size > 0 ||
+    queued.size > 0 ||
+    own(q, "outstandingAtDecision") !== 0 ||
+    own(q, "queuedAtDecision") !== 0 ||
+    arr(own(state, "ledgerRecords")).some((r) => own(r, "disposition") === "PENDING");
+  if (pending) fail.add("OWNER_NOT_QUIESCENT");
+  const readiness = get(state, "readiness", "kind");
+  if (
+    (readiness !== "READY" && readiness !== "FRESHNESS_DEADLINE") ||
+    (pending && readiness === "READY")
+  )
+    fail.add("DECISION_STATE_INCONSISTENT:QUEUE_READINESS");
+  return laterStarts;
+}
 
 /**
  * §4.4 over a plain decision state and the digest-bound loaded evidence. Pure; never throws.
@@ -814,6 +966,7 @@ export function checkCpmmActiveWindowDecisionState(
     }
     const obs = own(loaded, "observation");
     const epoch = own(obs, "epoch");
+    const laterStarts = checkDecisionQueue(state, obs, D, fail, lower, upper);
     // 2-4. The session window.
     const sealed = arr(own(obs, "sessionWindow")).filter(isRec);
     const W0 = own(state, "observationLedgerStart");
@@ -889,7 +1042,8 @@ export function checkCpmmActiveWindowDecisionState(
         own(s, "epoch") !== own(r, "epoch") ||
         own(s, "hostReceivedAtMs") !== own(r, "hostReceivedAtMs") ||
         !isInt(own(r, "hostReceivedAtMs")) ||
-        (own(r, "hostReceivedAtMs") as number) > D
+        (own(r, "hostReceivedAtMs") as number) > D ||
+        laterStarts.has(own(r, "signature"))
       ) {
         fail.add("DECISION_STATE_INCONSISTENT:LEDGER_FRONTIER");
       }
@@ -900,6 +1054,8 @@ export function checkCpmmActiveWindowDecisionState(
     const endMs = own(window, "endMs");
     for (const s of records) {
       if (snapSigs.has(own(s, "signature"))) continue;
+      // Queued notifications retain their original receipt time, not their later handoff time.
+      if (laterStarts.has(own(s, "signature"))) continue;
       const t = own(s, "hostReceivedAtMs");
       if (!isInt(t) || t < D) fail.add("DECISION_STATE_INCONSISTENT:LEDGER_FRONTIER");
       else if (t === D) {
@@ -1020,6 +1176,7 @@ export function computeCpmmActiveWindowVerification(input: CpmmActiveWindowVerif
   const linked = [...input.linkedHistoryRoles];
   const checks: CpmmActiveWindowRoleCheck[] = [];
   let observationLinkage: { role: string; status: string }[] | null = null;
+  let queueEvidence = false;
   const acquisitionDir = dir("ACQUISITION");
   const bootstrapDir = dir("BOOTSTRAP");
   const enumerationDir = dir("ENUMERATION");
@@ -1050,6 +1207,7 @@ export function computeCpmmActiveWindowVerification(input: CpmmActiveWindowVerif
           input.analysisSecrets,
         );
         observationLinkage = rv.linkage === null ? null : [...rv.linkage];
+        queueEvidence = rv.queueEvidence === true;
       }
     } catch {
       rv = {
@@ -1087,7 +1245,10 @@ export function computeCpmmActiveWindowVerification(input: CpmmActiveWindowVerif
   let stateChecks: CpmmDecisionStateChecks | null = null;
   let eligible = false;
   let counts: unknown = null;
-  if (notEvaluated === null) {
+  const checkQueueWithoutAnalysis =
+    notEvaluated === "ANALYSIS_CREDENTIALS_NOT_SUPPLIED" &&
+    (queueEvidence || own(input.decisionState, "version") === 2);
+  if (notEvaluated === null || checkQueueWithoutAnalysis) {
     try {
       const historyDirs = { bootstrap: bootstrapDir!, enumeration: enumerationDir! };
       const loaded = loadCpmmWindowReconciliationEvidence({
@@ -1096,28 +1257,41 @@ export function computeCpmmActiveWindowVerification(input: CpmmActiveWindowVerif
         historyDirs,
         analysisSecrets: [...input.analysisSecrets],
       });
-      const rec = evaluateCpmmWindowReconciliation(loaded, { decisionTimeMs: D as number });
-      const events = readCpmmObservationTransactionEvents(dir("OBSERVATION")!, {
-        acquisitionDir: acquisitionDir!,
-        historyDirs,
-        analysisSecrets: [...input.analysisSecrets],
-      });
-      const flow = evaluateCpmmPaperActiveWindowFlow(loaded, {
-        decisionTimeMs: D as number,
-        cpmmPaperFlowPolicy: { enabled: true, executionContext: "PAPER_SIMULATION" },
-        transactionEvents: events,
-      });
-      reconciliation = plain(rec);
-      paperFlow = plain(flow);
-      const matched = arr(get(rec, "comparison", "matched")).filter(
-        (s): s is string => typeof s === "string",
-      );
-      stateChecks = checkCpmmActiveWindowDecisionState(input.decisionState, loaded, matched);
-      for (const r of flow.refusals) refusals.add(r);
-      for (const f of stateChecks.failures) refusals.add(f);
-      if (flow.status !== "PAPER_FLOW_ELIGIBLE") refusals.add("PAPER_FLOW_REFUSED");
-      eligible = refusals.size === 0 && flow.markers.paperOnlyFlowEligible === true;
-      counts = eligible ? plain(flow.counts) : null;
+      if (
+        (queueEvidence || own(input.decisionState, "version") === 2) &&
+        loaded.observation.verification?.manifestSha256 !==
+          present.get("OBSERVATION")?.manifestSha256
+      ) {
+        sourceCodes.push("SOURCE_DIGEST_MISMATCH:OBSERVATION");
+        refusals.add("SOURCE_DIGEST_MISMATCH:OBSERVATION");
+      }
+      if (checkQueueWithoutAnalysis) {
+        stateChecks = checkCpmmActiveWindowDecisionState(input.decisionState, loaded, []);
+        for (const f of stateChecks.failures) refusals.add(f);
+      } else {
+        const rec = evaluateCpmmWindowReconciliation(loaded, { decisionTimeMs: D as number });
+        const events = readCpmmObservationTransactionEvents(dir("OBSERVATION")!, {
+          acquisitionDir: acquisitionDir!,
+          historyDirs,
+          analysisSecrets: [...input.analysisSecrets],
+        });
+        const flow = evaluateCpmmPaperActiveWindowFlow(loaded, {
+          decisionTimeMs: D as number,
+          cpmmPaperFlowPolicy: { enabled: true, executionContext: "PAPER_SIMULATION" },
+          transactionEvents: events,
+        });
+        reconciliation = plain(rec);
+        paperFlow = plain(flow);
+        const matched = arr(get(rec, "comparison", "matched")).filter(
+          (s): s is string => typeof s === "string",
+        );
+        stateChecks = checkCpmmActiveWindowDecisionState(input.decisionState, loaded, matched);
+        for (const r of flow.refusals) refusals.add(r);
+        for (const f of stateChecks.failures) refusals.add(f);
+        if (flow.status !== "PAPER_FLOW_ELIGIBLE") refusals.add("PAPER_FLOW_REFUSED");
+        eligible = refusals.size === 0 && flow.markers.paperOnlyFlowEligible === true;
+        counts = eligible ? plain(flow.counts) : null;
+      }
     } catch {
       notEvaluated = "EVALUATION_THREW";
     }
@@ -1539,12 +1713,16 @@ export function verifyCpmmActiveWindowResult(
       [...codes].some((c) => c.startsWith("CLAIM_") || c === "OUTCOME_INCONSISTENT");
     if (secrets.length === 0) {
       codes.add("ANALYSIS_CREDENTIALS_NOT_SUPPLIED");
+      const decisionFailures = section.decisionStateChecks?.failures ?? [];
+      for (const f of decisionFailures) codes.add(f);
       return done(
         sourceProblem()
           ? "SOURCE_FAILED"
-          : claimProblem()
-            ? "CLAIMS_INCONSISTENT"
-            : "ANALYSIS_UNAVAILABLE",
+          : decisionFailures.length > 0
+            ? "DECISION_STATE_INCONSISTENT"
+            : claimProblem()
+              ? "CLAIMS_INCONSISTENT"
+              : "ANALYSIS_UNAVAILABLE",
         manifestSha256,
         outcome,
         null,

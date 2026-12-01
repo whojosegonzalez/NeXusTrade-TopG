@@ -18,7 +18,11 @@ import type { CpmmWsClientConstructor } from "../candidate-scanner/CpmmPoolWebSo
 import type { PaperRequestSessionTimers } from "../candidate-scanner/PaperRequestSession.js";
 import { findWorkspaceRoot } from "../paper/CanonicalPaths.js";
 import { CPMM_HISTORY_EVIDENCE_ROOT_SEGMENTS } from "./cpmm-history-evidence.js";
-import { CPMM_EVIDENCE_ROOT_SEGMENTS } from "./cpmm-pool-observation-evidence.js";
+import {
+  CPMM_EVIDENCE_ROOT_SEGMENTS,
+  CPMM_HISTORY_LINKED_EVIDENCE_SCHEMA_VERSION,
+  CPMM_QUEUE_CAPABLE_EVIDENCE_SCHEMA_VERSION,
+} from "./cpmm-pool-observation-evidence.js";
 import {
   CPMM_ACQUISITION_ROOT_SEGMENTS,
   CPMM_RUN_COMPOSITION_LIMITS,
@@ -41,6 +45,8 @@ import {
   CPMM_ACTIVE_WINDOW_CONSTANTS,
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_LABEL,
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2_LABEL,
   checkCpmmActiveWindowProfile,
   runCpmmActiveWindowComposition,
   type CpmmActiveWindowCompositionResult,
@@ -111,8 +117,8 @@ export const CPMM_ACTIVE_WINDOW_COMPOSITION_COMPONENT_SOURCES: Readonly<Record<s
   });
 
 export const CPMM_ACTIVE_WINDOW_CLI_USAGE = [
-  "Usage: cpmm-active-window --help",
-  "     | cpmm-active-window --pool <address> --mint <address> --run-id <id> [--live]",
+  "Usage: cpmm-active-window --help [--profile v1|v2]",
+  "     | cpmm-active-window --pool <address> --mint <address> --run-id <id> [--profile v1|v2] [--live]",
   "     | cpmm-active-window --verify <result-dir> [--acquisition-dir <dir>] [--bootstrap-dir <dir>]",
   "                          [--enumeration-dir <dir>] [--observation-dir <dir>] [--analysis-credentials]",
   "  --help               Print this usage and the plan with placeholders (nothing loaded or written).",
@@ -120,6 +126,8 @@ export const CPMM_ACTIVE_WINDOW_CLI_USAGE = [
   "  --mint <address>     The exact candidate mint of that pool.",
   "  --run-id <id>        New run id for all five bundles (letters, digits, '_', '-'; up to 52).",
   "                       Without --live: dry run (plan and complete limits only; nothing written).",
+  "  --profile v1|v2      Default v1 (unqueued); v2 opts into the bounded queue.",
+  "                       Linked observation schema / decision state: v1 4/1, v2 5/2.",
   "  --live               One composition under the proposed profile. Requires explicit",
   "                       SOLANA_RPC_URL (https) and SOLANA_WS_URL (wss). Not operator approval.",
   "  --verify <dir>       Verify a sealed result bundle read-only against the source directories",
@@ -162,13 +170,31 @@ export interface CpmmActiveWindowCliResult {
 // Plan
 // ---------------------------------------------------------------------------------------------
 
+type Profile = "v1" | "v2";
+const PROFILES = {
+  v1: {
+    label: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_LABEL,
+    limits: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1,
+    observationSchema: CPMM_HISTORY_LINKED_EVIDENCE_SCHEMA_VERSION,
+    decisionState: 1,
+  },
+  v2: {
+    label: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2_LABEL,
+    limits: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2,
+    observationSchema: CPMM_QUEUE_CAPABLE_EVIDENCE_SCHEMA_VERSION,
+    decisionState: 2,
+  },
+} as const;
+
 export function buildCpmmActiveWindowPlan(input: {
   readonly mode: "HELP" | "DRY_RUN" | "LIVE";
   readonly runId: string;
   readonly target: { readonly poolAddress: string; readonly candidateMint: string };
   readonly outputs: Readonly<Record<string, string>>;
+  readonly profile?: Profile;
 }) {
-  const L = PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1;
+  const selected = PROFILES[input.profile ?? "v1"];
+  const L = selected.limits;
   const C = CPMM_ACTIVE_WINDOW_CONSTANTS;
   const H = CPMM_RUN_COMPOSITION_LIMITS;
   const ownerCeilingMs =
@@ -184,7 +210,7 @@ export function buildCpmmActiveWindowPlan(input: {
     liveExecution: CPMM_ACTIVE_WINDOW_LIVE_STATUS,
     liveFlag: CPMM_ACTIVE_WINDOW_LIVE_FLAG_MEANING,
     profile: {
-      label: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_LABEL,
+      label: selected.label,
       status: CPMM_ACTIVE_WINDOW_PROFILE_STATUS,
       limits: L,
       runConstants: CPMM_OBSERVATION_RUN_CONSTANTS,
@@ -194,7 +220,16 @@ export function buildCpmmActiveWindowPlan(input: {
       changes: [
         "session.lifetimeMs 350000 -> 365000 (the bootstrap hook bound)",
         "adapter.maxTrackedSignatures 256 -> 22 (30 - (2 + 1 + 5))",
+        ...(input.profile === "v2"
+          ? [
+              "bounded FIFO: 8 queued, 20000 ms maximum wait, 128 transitions, 16 retained unprocessed",
+            ]
+          : []),
       ],
+    },
+    evidenceVersions: {
+      linkedObservationSchema: selected.observationSchema,
+      decisionState: selected.decisionState,
     },
     target: { poolAddress: input.target.poolAddress, candidateMint: input.target.candidateMint },
     runId: input.runId,
@@ -304,7 +339,7 @@ const DIR_FLAGS = [
 ] as const;
 
 type Parsed =
-  | { readonly mode: "HELP" }
+  | { readonly mode: "HELP"; readonly profile: Profile }
   | {
       readonly mode: "VERIFY";
       readonly resultDir: string;
@@ -313,6 +348,7 @@ type Parsed =
     }
   | {
       readonly mode: "DRY_RUN" | "LIVE";
+      readonly profile: Profile;
       readonly runId: string;
       readonly target: { readonly poolAddress: string; readonly candidateMint: string };
     };
@@ -329,6 +365,7 @@ function parseCli(rawArgs: readonly string[]): Parsed {
       args: [...rawArgs],
       options: {
         help: { type: "boolean" },
+        profile: { type: "string" },
         live: { type: "boolean" },
         pool: { type: "string" },
         mint: { type: "string" },
@@ -358,15 +395,19 @@ function parseCli(rawArgs: readonly string[]): Parsed {
   for (const [k, v] of Object.entries(values)) {
     if (v === "") throw cliError(`--${k} needs a value`);
   }
+  const profile = values.profile ?? "v1";
+  if (profile !== "v1" && profile !== "v2") throw cliError("--profile must be v1 or v2");
   if (values.help === true) {
-    if (seen.size > 1) throw cliError("--help cannot be combined with other options");
-    return { mode: "HELP" };
+    if ([...seen].some((k) => k !== "help" && k !== "profile"))
+      throw cliError("--help cannot be combined with other options");
+    return { mode: "HELP", profile };
   }
   const verifyFlags = ["verify", "analysis-credentials", ...DIR_FLAGS];
   if (verifyFlags.some((k) => seen.has(k))) {
     if (["live", "pool", "mint", "run-id"].some((k) => seen.has(k))) {
       throw cliError("--verify cannot be combined with --live, --pool, --mint or --run-id");
     }
+    if (seen.has("profile")) throw cliError("--profile cannot be combined with --verify");
     const resultDir = values.verify;
     if (typeof resultDir !== "string") {
       throw cliError("source directories and --analysis-credentials need --verify <result-dir>");
@@ -399,6 +440,7 @@ function parseCli(rawArgs: readonly string[]): Parsed {
   }
   return {
     mode: values.live === true ? "LIVE" : "DRY_RUN",
+    profile,
     runId,
     target: { poolAddress: pool, candidateMint: mint },
   };
@@ -737,7 +779,8 @@ async function runLive(
   log: (line: string) => void,
 ): Promise<CpmmActiveWindowCliResult> {
   const D = CPMM_OBSERVATION_DEPENDENCY_ERRORS;
-  const profileCodes = checkCpmmActiveWindowProfile(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1);
+  const profile = PROFILES[parsed.profile];
+  const profileCodes = checkCpmmActiveWindowProfile(profile.limits);
   if (profileCodes.length > 0) throw refusal(`[PROFILE_REFUSED] ${profileCodes.join(", ")}`);
   const env = await readConfiguration(deps);
   const { resolveSolanaEndpoints, SOLANA_ENDPOINT_ERRORS } =
@@ -764,7 +807,7 @@ async function runLive(
     throw refusal(D.webSocketClientLoad);
   }
   log(
-    `[LIVE] Profile: ${PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_LABEL} (${CPMM_ACTIVE_WINDOW_PROFILE_STATUS})`,
+    `[LIVE] Profile: ${profile.label} (${CPMM_ACTIVE_WINDOW_PROFILE_STATUS}); linked observation schema ${profile.observationSchema}, decision state ${profile.decisionState}`,
   );
   log(`[LIVE] ${CPMM_ACTIVE_WINDOW_LIVE_FLAG_MEANING}`);
   log(`[LIVE] Plan digest (sha256): ${planDigestSha256}`);
@@ -814,7 +857,7 @@ async function runLive(
         epoch: CPMM_OBSERVATION_RUN_CONSTANTS.epoch,
         subscribeRequestId: CPMM_OBSERVATION_RUN_CONSTANTS.subscribeRequestId,
         unsubscribeRequestId: CPMM_OBSERVATION_RUN_CONSTANTS.unsubscribeRequestId,
-        limits: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1,
+        limits: profile.limits,
       });
     }
   } finally {
@@ -904,6 +947,7 @@ export async function runCpmmActiveWindowCli(
     const planJson = JSON.stringify(
       buildCpmmActiveWindowPlan({
         mode: "HELP",
+        profile: parsed.profile,
         runId: "<run id>",
         target: { poolAddress: "<pool address>", candidateMint: "<candidate mint>" },
         outputs: outputsFor("<run id>"),
@@ -927,6 +971,7 @@ export async function runCpmmActiveWindowCli(
   const planJson = JSON.stringify(
     buildCpmmActiveWindowPlan({
       mode: parsed.mode,
+      profile: parsed.profile,
       runId: parsed.runId,
       target: parsed.target,
       outputs,
@@ -938,7 +983,7 @@ export async function runCpmmActiveWindowCli(
       "[DRY_RUN] No configuration loaded, no transport opened, no request sent, nothing written.",
     );
     log(
-      `[DRY_RUN] Profile: ${PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_LABEL} (${CPMM_ACTIVE_WINDOW_PROFILE_STATUS})`,
+      `[DRY_RUN] Profile: ${PROFILES[parsed.profile].label} (${CPMM_ACTIVE_WINDOW_PROFILE_STATUS})`,
     );
     log(`[DRY_RUN] Live execution: ${CPMM_ACTIVE_WINDOW_LIVE_STATUS}`);
     log(`[DRY_RUN] Plan digest (sha256): ${planDigestSha256}`);

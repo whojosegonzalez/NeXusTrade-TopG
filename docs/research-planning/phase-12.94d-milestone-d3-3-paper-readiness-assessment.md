@@ -12764,7 +12764,7 @@ Queried strictly via non-credentialed public market endpoints (`api-v3.raydium.i
 
 #### 8.38.47 Stage B Run-Core Plumbing & Schema 5 Queue Evidence Verification (`codex/step7-bounded-queue-owner`)
 
-**Status**: **Stage B implemented and verified offline on `codex/step7-bounded-queue-owner`; Stage C (`V2` profile, CLI selectors, decision-state `v2`, and component-pin refresh) remains deferred.**
+**Status**: **Stage B independently accepted through `b302602a90eeddac7feb4c8a1dd49c097f5d37c5`** on `codex/step7-bounded-queue-owner`. Stage A remains independently accepted through `39398ec26179b5a2762fd5db9cca0f45f321dfc0`. Stage C is implemented offline and awaits independent review; see the [bounded burst queue contract](cpmm-bounded-burst-queue-contract.md). No live run or operator packet is authorized.
 
 - **Run-core plumbing (`backend/src/scripts/cpmm-pool-observation-run.ts`)**:
   - Added optional `limits.pendingQueue?: CpmmOwnerPendingQueueOptions`, validated pre-start before any acquisition or WebSocket transport (`LIMITS_INVALID:PENDING_QUEUE` for positive safe-int keys `maxQueuedResolutions`, `maxQueueWaitMs`, `maxRetainedTransitions`; `LIMITS_INVALID:QUEUE_UNPROCESSED_RETENTION` when `owner.maxRetainedUnprocessed < pendingQueue.maxQueuedResolutions + 1`), wired into `new CpmmPoolConnectionOwner(...)` and recorded into `plan.limits`. Queue-disabled default remains unchanged (`pendingQueue` omitted, schemas `1`–`4` / `V1` profiles untouched).

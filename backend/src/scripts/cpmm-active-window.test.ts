@@ -665,9 +665,14 @@ const ARGS = (runId = "aw-1") => [
   "--run-id",
   runId,
 ];
-async function live(s: Scenario = {}, over: Partial<CpmmActiveWindowCliDeps> = {}) {
+async function live(s: Scenario = {}, over: Partial<CpmmActiveWindowCliDeps> = {}, profile?: "v2") {
   const h = harness(s);
-  const r = await drive(h, s, runCpmmActiveWindowCli([...ARGS(s.runId), "--live"], h.deps(over)));
+  const flags = profile === undefined ? [] : ["--profile", profile];
+  const r = await drive(
+    h,
+    s,
+    runCpmmActiveWindowCli([...ARGS(s.runId), ...flags, "--live"], h.deps(over)),
+  );
   return { h, r };
 }
 const ACTIVE: Scenario = {
@@ -760,6 +765,10 @@ describe("Step 7 CPMM active-window composition CLI (CL01–CL18)", () => {
     expect(plan.profile.limits).toEqual(
       JSON.parse(JSON.stringify(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1)),
     );
+    expect(sha(JSON.stringify(plan.profile.limits))).toBe(
+      "cfbf15f9d5df96de1229c07d219c1f03296055d60369316e7eea3e622638b98f",
+    );
+    expect(plan.evidenceVersions).toEqual({ linkedObservationSchema: 4, decisionState: 1 });
     expect(plan.outputs).toEqual({
       acquisition: "data/research/cpmm-acquisitions/aw-1",
       bootstrap: "data/research/cpmm-history/aw-1-bootstrap",
@@ -790,6 +799,66 @@ describe("Step 7 CPMM active-window composition CLI (CL01–CL18)", () => {
     for (const v of Object.values(plan.flags as Doc)) expect(v).toBe(false);
     expect(readdirSync(h.root)).toEqual([]);
     expect(h.lines.join("\n")).not.toMatch(/https:\/\/|wss:\/\//);
+  });
+
+  it("Stage C: V2 help and dry run are inert and identify the exact profile and evidence versions", async () => {
+    const h = harness({});
+    const forbidden = () => {
+      throw new Error("unexpected dependency");
+    };
+    const deps = h.deps({
+      loadEnvironment: forbidden,
+      loadWebSocketConstructor: forbidden,
+      fetchFn: forbidden,
+    });
+    for (const args of [["--help"], ARGS()]) {
+      const result = await runCpmmActiveWindowCli([...args, "--profile", "v2"], deps);
+      const line = h.lines.at(-1)!;
+      expect(result.exitCode).toBe(X.OK);
+      expect(result.planDigestSha256).toBe(sha(line));
+      const plan = JSON.parse(line) as Doc;
+      expect(plan).toMatchObject({
+        evidenceVersions: { linkedObservationSchema: 5, decisionState: 2 },
+        profile: {
+          label: "PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2",
+          limits: {
+            ...PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1,
+            owner: {
+              ...PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1.owner,
+              maxRetainedUnprocessed: 16,
+            },
+            pendingQueue: {
+              maxQueuedResolutions: 8,
+              maxQueueWaitMs: 20_000,
+              maxRetainedTransitions: 128,
+            },
+          },
+        },
+        flags: CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS,
+      });
+    }
+    expect(readdirSync(h.root)).toEqual([]);
+    await expect(runCpmmActiveWindowCli([...ARGS(), "--profile", "v3"], deps)).rejects.toThrow(
+      "--profile must be v1 or v2",
+    );
+    await expect(
+      runCpmmActiveWindowCli(["--verify", "unused", "--profile", "v2"], deps),
+    ).rejects.toThrow("--profile cannot be combined with --verify");
+  });
+
+  it("Stage C: injected V2 CLI bundles verify with the existing exit-code contract", async () => {
+    const { h, r } = await live(ACTIVE, {}, "v2");
+    expect(r.exitCode).toBe(X.OK);
+    expect(h.lines.join("\n")).toContain("linked observation schema 5, decision state 2");
+    const args = verifyArgs(h, r);
+    expect((await runCpmmActiveWindowCli(args, verifyDeps(h).deps)).exitCode).toBe(
+      X.EVIDENCE_LIMITED,
+    );
+    const verification = await runCpmmActiveWindowCli(
+      [...args, "--analysis-credentials"],
+      verifyDeps(h, { env: { SOLANA_RPC_URL: RPC_URL } }).deps,
+    );
+    expect(verification.exitCode).toBe(X.OK);
   });
 
   it("CL02: static: configuration only in the live and credentialed-verify loaders; fetch and ws only in live; no composition logic", () => {
@@ -878,7 +947,7 @@ describe("Step 7 CPMM active-window composition CLI (CL01–CL18)", () => {
     const cases: [string[], string][] = [
       [[SECRET], INVALID],
       [[`--${SECRET}`], INVALID],
-      [["--profile", "extended", ...ARGS()], INVALID],
+      [["--profile", "extended", ...ARGS()], "[CLI_INVALID_ARG] --profile must be v1 or v2"],
       [["--help", "--live"], "[CLI_INVALID_ARG] --help cannot be combined with other options"],
       [["--help", "--help"], "[CLI_INVALID_ARG] --help may be given only once"],
       [

@@ -171,6 +171,58 @@ const loaded = (): Doc => ({
 });
 const check = (s: Doc, l: Doc = loaded()) => checkCpmmActiveWindowDecisionState(s, l, ["S1"]);
 
+it("Stage C: a complete frontier without confirmed schema 5 queue proof never verifies", () => {
+  const decision = {
+    ...state(),
+    version: 2,
+    readiness: { kind: "READY", polls: 1 },
+    ownerQueue: {
+      outstandingAtDecision: 0,
+      queuedAtDecision: 0,
+      enqueuedAsOfDecision: 0,
+      directStartsAsOfDecision: 0,
+      dequeuedAsOfDecision: 0,
+      lastTransitionSeqAsOfDecision: 0,
+      transitionsTruncatedAtDecision: false,
+      transitionPrefixAsOfDecision: [],
+    },
+  };
+  for (const [status, queueProofAvailable] of [
+    ["STRUCTURALLY_CONSISTENT", false],
+    ["MISMATCH", true],
+    ["MISSING_EVIDENCE", true],
+    ["STRUCTURALLY_CONSISTENT", true],
+  ] as const) {
+    const l = loaded();
+    l.observation.ownerQueue = {
+      frontierComplete: true,
+      transitionsComplete: true,
+      transitions: [],
+    };
+    l.observation.verification = {
+      integrity: { ok: true },
+      rederivation: {
+        components: { ownerQueue: { status, queueProofAvailable, frontierComplete: true } },
+      },
+    };
+    if (status === "STRUCTURALLY_CONSISTENT" && queueProofAvailable) {
+      expect(check(decision, l).status).toBe("CONSISTENT");
+      for (const kind of ["READY", "FRESHNESS_DEADLINE"]) {
+        const pending = {
+          ...decision,
+          readiness: { kind, polls: 1 },
+          ledgerRecords: [{ ...state().ledgerRecords[0], disposition: "PENDING" }],
+        };
+        expect(check(pending, l).failures).toContain("OWNER_NOT_QUIESCENT");
+      }
+    } else {
+      expect(check(decision, l).failures).toContain(
+        "DECISION_STATE_INCONSISTENT:QUEUE_PROOF_UNAVAILABLE",
+      );
+    }
+  }
+});
+
 describe("Step 7 CPMM active-window result evidence (RE01–RE08)", () => {
   it("RE01: the role table admits exactly the presence each outcome allows (§7.2)", () => {
     const ok = (
