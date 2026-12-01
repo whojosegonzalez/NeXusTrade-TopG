@@ -410,3 +410,19 @@ Eligibility is never encoded in the exit code: read the report's "verified after
 ## 25. Step 7 CPMM Active-Window CLI Offline Rehearsal (Offline Accepted)
 
 The offline rehearsal review packet for the combined CLI under `PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1` is accepted offline through `810d147` (142 affected tests, pin check, and recorded digests passed; corrected for exact `29 / 30` HTTP accounting in `RH02` and `NOT_READ` HTTP 429 non-disclosure in `RH04`) and recorded in [`cpmm-active-window-cli-rehearsal-packet.md`](cpmm-active-window-cli-rehearsal-packet.md) (assessment §8.38.38). It uses synthetic dependencies only (`CL01`–`CL18`, `RH01`–`RH05`) and leaves runtime logic, profiles, limits, wallet, and operator permissions unchanged. It authorizes no live run or operator packet.
+
+## 26. Live Composition Capture `cpmm-active-window-01` Outcome & Next Nonempty Proposal (Step 7 Incomplete)
+
+The approved `cpmm-active-window-01` execution on `CYBERLEEK/WSOL` (`G8kgi7aUpeX8EVR8VMkrth9SKEv5BietWC33UjAiiMGh` / `ApZuxdpzMrbEYTGEzeY9afh5pj9d6qPRJCTgQYiipbKg`, plan `913ca41252c888c70c914b4f631fe8a9b09be6b4562a05b6f99fecdd42002306`) is reviewed offline, its `.tmp/runbooks/cpmm-active-window-01-operator.ps1` approval is **consumed**, and all existing code, limits, credentials, wallet, captures, and scripts remain unchanged (assessment §8.38.39):
+
+- **Manifest SHA-256 Digests** (`0` missing/mismatched files across all five manifests):
+  - Acquisition: `2f1dd39dab6c0d22e2b5cfb8fb2f7e335064a134b0fed969234a98f3d973a6ea`
+  - Bootstrap: `c721ba9c1c2bd912bc4471b7b4b8d742e813e8e9ab3c8f917203676339d19eb5`
+  - Enumeration: `914039f2000d44367cc3d7d625ea90151c45bc082a919fa2ca1bfb818b2ee49c`
+  - Observation: `3e12f346ee120fb3bac7a4bb25dd80162fa976bf96b2b2e702a1fe07d915994e`
+  - Result: `3e1e757e850d5cacf3962fe97778e755e166919ebc44942aa36918a092cdce2f`
+- **Operational vs Policy vs Verification Outcomes**:
+  - **Operational success**: Clean five-minute WS observation (`2026-12-01T01:28:40.657Z`–`01:33:40.796Z`, `300,139 ms`, close `1000`, `14` pings/`14` pongs), `6` `SOLANA_RPC` HTTP attempts (`2` acq + `1` boot + `3` enum, `0` tx retrievals), `0` accepted notifications (anchor `4Z2r...` already `327.637 s` old before bootstrap), clean shutdown, and `COMPLETE` retention (`35` stored payloads).
+  - **Policy refusal**: Window `W = [01:28:45.000Z, 01:29:45.000Z]` (`cutoffSlot: 475980903`) contained `0` transactions, yielding `DECIDED_REFUSED` / `QUIET_WINDOW_POLICY_PENDING` (with `PAPER_FLOW_REFUSED`), `paperOnlyFlowEligible: false`, `counts: null`, and all qualification/admission flags `false`.
+  - **Verification distinction**: Live `--live` verification returned `VERIFIED` (exit `0`), whereas credential-free `--verify` returned expected `ANALYSIS_UNAVAILABLE` / exit `2` (`ANALYSIS_CREDENTIALS_NOT_SUPPLIED`).
+- **Step 7 Status & Minimal Proposal for One Nonempty Reconciled Window**: Step 7 remains **incomplete** (quiet/refusal path validated only). To pursue one nonempty reconciled window without altering limits or quiet-window policy: (1) perform read-only public market triage (no credentials/RPC) for actively swapping WSOL-paired Raydium CPMM pools; (2) request separate approval for a fresh single-page `cpmm-pool-activity-check.ts` check shortly before observation; and (3) require heuristic pre-check compatibility with existing limits—sustained non-stale swap cadence plausible to place `>= 1` confirmed swap in `W` (`60 s`) while remaining comfortably below `22` tracked transactions / `22` tx HTTP retries across `300 s`, avoiding same-slot/burst overflows of `owner.maxOutstandingResolutions = 4` under `2,500 ms` pacing, and staying within `<= 60` anchorable history records (`3` pages). These are selection heuristics only, with no guarantee of activity or eligibility. No new operator packet is prepared.
