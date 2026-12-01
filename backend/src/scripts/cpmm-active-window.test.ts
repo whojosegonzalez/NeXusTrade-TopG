@@ -69,7 +69,15 @@ import {
   CPMM_OBSERVATION_PROFILE_LIMITS,
   CPMM_EXTENDED_OBSERVATION_PROFILE_LIMITS,
 } from "./cpmm-pool-observation.js";
-import { PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1 } from "./cpmm-active-window-composition.js";
+import {
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2,
+} from "./cpmm-active-window-composition.js";
+import {
+  CPMM_EVIDENCE_FILES,
+  verifyCpmmObservationEvidence,
+} from "./cpmm-pool-observation-evidence.js";
+import type { CpmmConnectionRunReport } from "../candidate-scanner/CpmmPoolConnectionOwner.js";
 import {
   CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS,
   CPMM_ACTIVE_WINDOW_RESULT_FILES,
@@ -128,6 +136,8 @@ const freshRoot = () => {
 type Cb = (err?: unknown) => void;
 class FakeClient implements CpmmWsClientLike {
   public readonly listeners = new Map<string, ((...a: unknown[]) => void)[]>();
+  public stallClose = false;
+  public terminateCalls = 0;
   #rs = 0;
   #binaryType = "nodebuffer";
   constructor(
@@ -166,10 +176,12 @@ class FakeClient implements CpmmWsClientLike {
     queueMicrotask(() => cb());
   }
   close(): void {
+    if (this.stallClose) return;
     this.#rs = 3;
     this.emit("close", 1000, Buffer.from("bye"));
   }
   terminate(): void {
+    this.terminateCalls++;
     this.#rs = 2;
   }
   open(): void {
@@ -478,6 +490,8 @@ interface Arrival {
   n: number;
   at: number;
   late?: boolean;
+  chainAt?: number;
+  txDelayMs?: number;
 }
 interface Scenario {
   arrivals?: Arrival[];
@@ -488,6 +502,9 @@ interface Scenario {
   signals?: FakeSignals;
   root?: string;
   runId?: string;
+  /** Deliver the fixtures explicitly via events or the clock, not via the default timeline. */
+  manualArrivals?: boolean;
+  clock?: (h: Harness) => () => number;
 }
 type Harness = ReturnType<typeof harness>;
 function harness(s: Scenario) {
@@ -546,7 +563,7 @@ function harness(s: Scenario) {
   };
   const arrivals = s.arrivals ?? [];
   const slotOf = (a: Arrival) => (a.late ? S_C + 50 + a.n : SLOT + a.n);
-  const btOf = (a: Arrival) => Math.floor((h.ackAt! + a.at) / 1000) - 1;
+  const btOf = (a: Arrival) => Math.floor((h.ackAt! + (a.chainAt ?? a.at)) / 1000) - 1;
   const bySig = new Map(arrivals.map((a) => [signatureOf(a.n), a]));
   const fetchFn = (async (_url: unknown, init?: RequestInit) => {
     used.fetch++;
@@ -576,6 +593,9 @@ function harness(s: Scenario) {
     if (req.method === "getTransaction") {
       const sig = req.params[0] as string;
       const a = bySig.get(sig)!;
+      if (a.txDelayMs !== undefined) {
+        await new Promise<void>((resolve) => h.timers.setTimeout(resolve, a.txDelayMs!));
+      }
       return reply(
         JSON.stringify({ jsonrpc: "2.0", id: req.id, result: txResult(sig, slotOf(a), btOf(a)) }),
       );
@@ -599,7 +619,7 @@ function harness(s: Scenario) {
       used.ws++;
       return ctor;
     },
-    clock: () => state.now,
+    clock: s.clock?.(h as Harness) ?? (() => state.now),
     timers: h.timers,
     signals: h.signals,
     projectRoot: h.root,
@@ -640,7 +660,7 @@ async function drive<T>(h: Harness, s: Scenario, pending: Promise<T>): Promise<T
       c.message(ackFrame());
       h.ackAt = h.state.now;
       await flush();
-      timeline = h.arrivals.map((a) => ({
+      timeline = (s.manualArrivals ? [] : h.arrivals).map((a) => ({
         at: h.ackAt! + a.at,
         fn: () => c.message(notif(signatureOf(a.n), h.slotOf(a))),
       }));
@@ -722,6 +742,380 @@ const verifyDeps = (h: Harness, over: Partial<CpmmActiveWindowCliDeps> = {}) => 
   return { deps, lines, used };
 };
 const sha = (b: string) => createHash("sha256").update(b).digest("hex");
+
+function burst(count: number, at: number, txDelayMs?: number): Arrival[] {
+  return Array.from({ length: count }, (_, i) => ({
+    n: i + 1,
+    at,
+    ...(txDelayMs === undefined ? {} : { txDelayMs }),
+  }));
+}
+
+function deliver(h: Harness, arrivals: Arrival[] = h.arrivals): void {
+  for (const a of arrivals) h.client.message(notif(signatureOf(a.n), h.slotOf(a)));
+}
+
+function sealedSource(h: Harness, r: CpmmActiveWindowCliResult, role: string): string {
+  const source = (reportOf(r).sources as Doc[]).find((entry) => entry.role === role);
+  if (source?.status !== "PRESENT") throw new Error(`missing sealed ${role}`);
+  return path.join(h.root, source.relativeDir as string);
+}
+const readDoc = (dir: string, name: string): Doc =>
+  JSON.parse(readFileSync(path.join(dir, name), "utf8")) as Doc;
+const ownerOf = (h: Harness, r: CpmmActiveWindowCliResult): CpmmConnectionRunReport =>
+  readDoc(sealedSource(h, r, "OBSERVATION"), CPMM_EVIDENCE_FILES.ownerReport).report
+    .value as CpmmConnectionRunReport;
+const decisionOf = (h: Harness, r: CpmmActiveWindowCliResult): Doc =>
+  readDoc(path.join(h.root, verifyArgs(h, r)[1]!), CPMM_ACTIVE_WINDOW_RESULT_FILES.decisionState)
+    .state as Doc;
+
+describe("V2 offline rehearsal (real CLI, synthetic transports)", () => {
+  it("V2R00: the dry-run advertises the exact rehearsed profile", async () => {
+    const h = harness({});
+    const r = await runCpmmActiveWindowCli([...ARGS(), "--profile", "v2"], h.deps());
+    const line = h.lines.at(-1)!;
+    const plan = JSON.parse(line) as Doc;
+    expect(r.exitCode).toBe(X.OK);
+    expect(r.planDigestSha256).toBe(sha(line));
+    expect(plan.profile.limits).toEqual(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2);
+    expect(sha(JSON.stringify(plan.profile.limits))).toBe(
+      "c4b6f260e8d8121cc08f5aefb3b39b044e5977a9e419a204a079513079c9d103",
+    );
+    expect(h.used).toEqual({ loadEnvironment: 0, fetch: 0, ws: 0 });
+    expect(readdirSync(h.root)).toEqual([]);
+  });
+  it("V2R01: four active plus eight queued drain FIFO before D and seal verifiable evidence", async () => {
+    const arrivals = burst(12, 20_000);
+    const { h, r } = await live(
+      { arrivals, manualArrivals: true, events: [{ at: 20_000, fn: deliver }] },
+      {},
+      "v2",
+    );
+    const owner = ownerOf(h, r);
+    const queue = owner.handoff.queue!;
+    expect(r.exitCode).toBe(X.OK);
+    expect(reportOf(r)).toMatchObject({
+      outcome: "DECIDED_PAPER_FLOW_ELIGIBLE",
+      resultBundle: { sealed: true, verification: "VERIFIED" },
+    });
+    expect(queue).toMatchObject({
+      directStarts: 4,
+      enqueued: 8,
+      dequeued: 8,
+      maxDepthObserved: 8,
+      pendingAtSettlement: 0,
+      transitionsObserved: 32,
+    });
+    expect(queue.maxWaitMsObserved).toBe(17_500);
+    expect(owner.drain.status).toBe("COMPLETED");
+    expect(owner.deadlines!.nominalEndMs - owner.deadlines!.startedAtMs).toBe(300_000);
+    expect(owner.deadlines!.sessionDeadlineMs - T0).toBe(365_000);
+    expect(
+      queue.transitions.filter((t) => t.kind === "DEQUEUED_ACCOUNT_START").map((t) => t.signature),
+    ).toEqual(arrivals.slice(4).map((a) => signatureOf(a.n)));
+    expect(h.calls.filter((c) => c.method === "getTransaction").map((c) => c.params[0])).toEqual(
+      arrivals.map((a) => signatureOf(a.n)),
+    );
+    expect(h.state.now - T0).toBeLessThanOrEqual(365_000);
+    expect(h.instances).toHaveLength(1);
+    expect(h.signals.count()).toBe(0);
+    expect(decisionOf(h, r)).toMatchObject({
+      version: 2,
+      readiness: { kind: "READY" },
+      ownerQueue: {
+        outstandingAtDecision: 0,
+        queuedAtDecision: 0,
+        lastTransitionSeqAsOfDecision: 32,
+      },
+    });
+    const observation = sealedSource(h, r, "OBSERVATION");
+    expect(readDoc(observation, CPMM_EVIDENCE_FILES.manifest).evidenceSchemaVersion).toBe(5);
+    expect(
+      verifyCpmmObservationEvidence(observation, {
+        acquisitionDir: sealedSource(h, r, "ACQUISITION"),
+      }),
+    ).toMatchObject({
+      integrity: { ok: true },
+      retention: { status: "COMPLETE" },
+      rederivation: {
+        components: {
+          ownerQueue: {
+            status: "STRUCTURALLY_CONSISTENT",
+            queueProofAvailable: true,
+            ownerReplayed: false,
+          },
+        },
+      },
+    });
+    const v = verifyDeps(h);
+    const args = verifyArgs(h, r);
+    const limited = await runCpmmActiveWindowCli(args, v.deps);
+    expect(limited.exitCode).toBe(X.EVIDENCE_LIMITED);
+    expect(reportOf(limited)).toMatchObject({
+      verifier: { status: "ANALYSIS_UNAVAILABLE", codes: ["ANALYSIS_CREDENTIALS_NOT_SUPPLIED"] },
+      verifiedAfterCapture: "NOT_AVAILABLE",
+    });
+    expect(v.used).toEqual({ loadEnvironment: 0, fetch: 0, ws: 0 });
+    const replay = await runCpmmActiveWindowCli(
+      [...args, "--analysis-credentials"],
+      verifyDeps(h).deps,
+    );
+    expect(replay.exitCode).toBe(X.OK);
+    expect(reportOf(replay).verifiedAfterCapture).toMatchObject({
+      paperFlowEligibleAsOfDecision: true,
+      decisionStateChecks: "CONSISTENT",
+    });
+    expect(Object.values(reportOf(replay).flags)).toEqual(
+      Object.values(CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS),
+    );
+
+    // Rehash the copy so this tests semantics against the bound source, not a failed file hash.
+    const dir = path.join(h.root, args[1]!);
+    const copy = `${dir}-contradiction`;
+    cpSync(dir, copy, { recursive: true });
+    const stateFile = CPMM_ACTIVE_WINDOW_RESULT_FILES.decisionState;
+    const doc = readDoc(copy, stateFile);
+    doc.state.ownerQueue.transitionPrefixAsOfDecision[4].queueDepth = 8;
+    const text = `${JSON.stringify(doc, null, 2)}\n`;
+    writeFileSync(path.join(copy, stateFile), text);
+    const manifest = readDoc(copy, CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest);
+    const entry = (manifest.files as Doc[]).find((f) => f.path === stateFile)!;
+    Object.assign(entry, { sha256: sha(text), bytes: Buffer.byteLength(text) });
+    writeFileSync(
+      path.join(copy, CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest),
+      `${JSON.stringify(manifest, null, 2)}\n`,
+    );
+    args[1] = path.relative(h.root, copy);
+    for (const flags of [[], ["--analysis-credentials"]]) {
+      const contradicted = await runCpmmActiveWindowCli([...args, ...flags], verifyDeps(h).deps);
+      expect(contradicted.exitCode).toBe(X.EVIDENCE_NOT_VERIFIED);
+      expect(reportOf(contradicted).verifier.status).toBe("DECISION_STATE_INCONSISTENT");
+    }
+  });
+
+  it.each([
+    ["full", 13, 0, "PROCESSING_OVERFLOW", "QUEUE_FULL"],
+    ["exact expiry", 12, 0, "PROCESSING_OVERFLOW", "QUEUE_WAIT_TIMEOUT"],
+    ["delayed wake", 12, 250, "PROCESSING_OVERFLOW", "QUEUE_WAIT_TIMEOUT"],
+    ["cancelled", 12, 0, "CANCELLED", null],
+  ] as const)(
+    "V2R02: %s refuses without a decision",
+    async (variant, count, delay, cause, code) => {
+      const arrivals = burst(count, 20_000, 9_000);
+      const events: NonNullable<Scenario["events"]> = [{ at: 20_000, fn: deliver }];
+      if (delay > 0)
+        events.push({
+          at: 39_750,
+          fn: (h) => {
+            h.state.now = h.ackAt! + 40_000 + delay;
+          },
+        });
+      if (variant === "cancelled") events.push({ at: 21_000, fn: (h) => h.signals.emit("SIGINT") });
+      const { h, r } = await live({ arrivals, manualArrivals: true, events }, {}, "v2");
+      const owner = ownerOf(h, r);
+      const q = owner.handoff.queue!;
+      expect(owner.terminal).toMatchObject({ cause, code });
+      expect(q.maxDepthObserved).toBe(8);
+      expect(q.pendingAtSettlement).toBe(0);
+      expect(reportOf(r).runtime.decisionCaptured).toBe(false);
+      expect(r.exitCode).toBe(variant === "cancelled" ? X.CANCELLED : X.PARTIAL_OR_RUN_FAILED);
+      expect(h.signals.count()).toBe(0);
+      if (code === "QUEUE_WAIT_TIMEOUT") {
+        const expiry = q.transitions.find((t) => t.reason === "QUEUE_TIMEOUT")!;
+        expect(expiry.expiresAtMs! - expiry.queuedAtMs!).toBe(20_000);
+        expect(expiry.atMs - expiry.expiresAtMs!).toBe(delay);
+        expect(q.maxWaitMsObserved).toBe(20_000 + delay);
+        expect(
+          q.transitions
+            .filter((t) => t.kind === "DEQUEUED_ACCOUNT_START")
+            .every((t) => t.waitMs! < 20_000),
+        ).toBe(true);
+      } else {
+        expect(q.dequeued).toBe(0);
+        expect(q.unprocessed.queueAborted).toBe(8);
+        expect(owner.handoff.unprocessed.dropped).toBe(0);
+        expect(owner.handoff.unprocessed.retained).toHaveLength(code === "QUEUE_FULL" ? 9 : 8);
+      }
+    },
+  );
+
+  it.each(["burst", "clock"] as const)(
+    "V2R03: %s work at actual D is not erased by later completion",
+    async (kind) => {
+      const deferred =
+        kind === "burst"
+          ? burst(7, E_REL + 3_000).map((a, i) => ({
+              ...a,
+              n: a.n + 1,
+              chainAt: 60_000,
+              ...(i === 0 ? { txDelayMs: 8_000 } : {}),
+            }))
+          : [{ n: 2, at: E_REL + 25_000, late: true }];
+      let clockAdmission: number | null = null;
+      const { h, r } = await live(
+        {
+          arrivals: [{ n: 1, at: 30_000 }, ...deferred],
+          ...(kind === "clock"
+            ? {
+                manualArrivals: true,
+                events: [{ at: 30_000, fn: (x: Harness) => deliver(x, x.arrivals.slice(0, 1)) }],
+                clock: (x: Harness) => () => {
+                  if (clockAdmission === null && (new Error().stack ?? "").includes("capture")) {
+                    clockAdmission = x.state.now;
+                    deliver(x, deferred);
+                  }
+                  return x.state.now;
+                },
+              }
+            : {}),
+        },
+        {},
+        "v2",
+      );
+      const state = decisionOf(h, r);
+      const d = state.decisionTimeMs as number;
+      expect(state.readiness.kind).toBe("FRESHNESS_DEADLINE");
+      expect(state.ownerQueue.outstandingAtDecision).toBeGreaterThan(0);
+      expect(
+        (state.ledgerRecords as Doc[]).filter((row) => row.disposition === "PENDING"),
+      ).toHaveLength(kind === "clock" ? 1 : 4);
+      if (kind === "clock") {
+        expect(clockAdmission).toBe(d);
+        expect(state.ownerQueue.outstandingAtDecision).toBe(1);
+      } else {
+        expect(d - h.calls.find((c) => c.method === "getBlockTime")!.at).toBe(15_000);
+        expect(d - h.ackAt!).toBe(82_500);
+        expect(state.ownerQueue).toMatchObject({ outstandingAtDecision: 4, queuedAtDecision: 1 });
+      }
+      expect(
+        ownerOf(h, r).handoff.queue!.transitions.some(
+          (t) => t.kind === "ACCOUNT_SETTLED" && t.atMs > d,
+        ),
+      ).toBe(true);
+      // Characterization for the review packet: an honestly recorded refusal is
+      // sealed, but the result verifier classifies the decision as inconsistent.
+      expect(r.exitCode).toBe(X.EVIDENCE_NOT_VERIFIED);
+      expect(reportOf(r)).toMatchObject({
+        outcome: "EVIDENCE_NOT_VERIFIED",
+        firstFailure: { phase: "RESULT", code: "RESULT_DECISION_STATE_INCONSISTENT" },
+        resultBundle: { sealed: true, verification: "DECISION_STATE_INCONSISTENT" },
+        verifiedAfterCapture: { paperOnlyFlowEligible: "NOT_VERIFIED", counts: null },
+      });
+      const verified = await runCpmmActiveWindowCli(
+        [...verifyArgs(h, r), "--analysis-credentials"],
+        verifyDeps(h).deps,
+      );
+      expect(verified.exitCode).toBe(X.EVIDENCE_NOT_VERIFIED);
+      expect(reportOf(verified).verifier).toMatchObject({
+        status: "DECISION_STATE_INCONSISTENT",
+        outcome: "DECIDED_REFUSED",
+        codes: ["COMPLETED_AFTER_DECISION", "OWNER_NOT_QUIESCENT"],
+      });
+    },
+  );
+
+  it("V2R04: transition retention exhausts with duplicate handoffs, without more RPC or proof of readiness", async () => {
+    const first = { n: 1, at: 20_000 };
+    const { h, r } = await live(
+      {
+        arrivals: [first],
+        events: Array.from({ length: 65 }, (_, i) => ({
+          at: 22_500 + i * 250,
+          fn: (x) => deliver(x, [first]),
+        })),
+      },
+      {},
+      "v2",
+    );
+    const owner = ownerOf(h, r);
+    expect(owner.handoff.queue).toMatchObject({
+      transitionsObserved: 132,
+      transitionsRetainedCount: 128,
+      transitionsDropped: 4,
+      transitionsComplete: false,
+      frontierComplete: false,
+    });
+    expect(owner.uncertainties).toContain("QUEUE_TRANSITION_TRUNCATED");
+    expect(h.calls.filter((c) => c.method === "getTransaction")).toHaveLength(1);
+    expect(reportOf(r).outcome).not.toBe("DECIDED_PAPER_FLOW_ELIGIBLE");
+    const limited = await runCpmmActiveWindowCli(verifyArgs(h, r), verifyDeps(h).deps);
+    expect(r.exitCode).toBe(X.EVIDENCE_NOT_VERIFIED);
+    expect(limited.exitCode).toBe(X.EVIDENCE_NOT_VERIFIED);
+    expect(reportOf(limited).verifier.status).toBe("DECISION_STATE_INCONSISTENT");
+    expect(reportOf(limited).verifier.codes).toContain(
+      "DECISION_STATE_INCONSISTENT:QUEUE_TRANSITION_TRUNCATED",
+    );
+    expect(
+      verifyCpmmObservationEvidence(sealedSource(h, r, "OBSERVATION")).retention.reasons,
+    ).toContain("OWNER_QUEUE_TRANSITIONS_TRUNCATED");
+  });
+
+  it("V2R05: an oversized frame refuses, and a stalled close reaches the cleanup limit", async () => {
+    const frameCap = 65_536;
+    const { h, r } = await live(
+      {
+        events: [
+          {
+            at: 20_000,
+            fn: (x) => {
+              x.client.stallClose = true;
+              x.client.message(Buffer.alloc(frameCap + 1, 32));
+            },
+          },
+        ],
+      },
+      {},
+      "v2",
+    );
+    const owner = ownerOf(h, r);
+    expect(h.client.options.maxPayload).toBe(frameCap);
+    expect(h.client.options.closeTimeout).toBe(5_000);
+    expect(h.client.terminateCalls).toBe(1);
+    expect(owner.terminal).toMatchObject({ cause: "TRANSPORT_ERROR", code: "ERROR_EVENT" });
+    expect(owner.cleanup.endedAtMs! - owner.cleanup.startedAtMs!).toBe(5_000);
+    expect(owner.cleanup).toMatchObject({ status: "FAILED_STILL_OPEN", terminateAttempted: true });
+    expect(h.signals.count()).toBe(0);
+    expect(h.pendingTimers()).toBe(0);
+    expect(r.exitCode).toBe(X.PARTIAL_OR_RUN_FAILED);
+  });
+
+  it("V2R06: admitted queue work keeps draining after normal intake stops", async () => {
+    const arrivals = [
+      { n: 1, at: 30_000 },
+      ...burst(6, 299_000, 1_000).map((a) => ({ ...a, n: a.n + 1, late: true })),
+    ];
+    const { h, r } = await live(
+      {
+        arrivals,
+        manualArrivals: true,
+        events: [
+          { at: 30_000, fn: (x) => deliver(x, arrivals.slice(0, 1)) },
+          { at: 299_000, fn: (x) => deliver(x, arrivals.slice(1)) },
+        ],
+      },
+      {},
+      "v2",
+    );
+    const owner = ownerOf(h, r);
+    expect(owner.terminal.cause).toBe("OBSERVATION_COMPLETED");
+    expect(owner.intake.trigger).toBe("UNSUBSCRIBE_RESPONSE");
+    expect(owner.drain).toEqual({ status: "COMPLETED", outstandingAtDeadline: 0 });
+    expect(owner.handoff.queue).toMatchObject({ enqueued: 2, dequeued: 2, pendingAtSettlement: 0 });
+    expect(
+      owner.handoff
+        .queue!.transitions.filter((t) => t.kind === "DEQUEUED_ACCOUNT_START")
+        .every((t) => t.atMs > owner.intake.stoppedAtMs!),
+    ).toBe(true);
+    expect(owner.handoff.settled.recorded).toBe(7);
+    expect(h.calls.filter((c) => c.method === "getTransaction")).toHaveLength(7);
+    expect(owner.settledAtMs).toBeLessThanOrEqual(owner.deadlines!.runCeilingMs);
+    expect(h.state.now - T0).toBeLessThanOrEqual(365_000);
+    expect(owner.settledAtMs - T0).toBe(317_750);
+    expect(h.signals.count()).toBe(0);
+    expect(h.pendingTimers()).toBe(0);
+    expect(r.exitCode).toBe(X.OK);
+  });
+});
 
 // ---------------------------------------------------------------------------------------------
 // Tests
@@ -1631,116 +2025,133 @@ describe("Step 7 CPMM active-window CLI offline rehearsal (RH01–RH05)", () => 
     expect(reportOf(credOut).verifiedAfterCapture.counts).toBeNull();
   });
 
-  it("RH02: joint request budget (30), pacing (>=2,500 ms), 22-signature cap (23rd refused) and 4-outstanding limit", async () => {
-    // (a) 23 staggered in-window arrivals (every 2,600 ms): 22 retrievals succeed, 23rd hits TRACKING_CAPACITY_REACHED;
-    // enumeration paginates at limit 20 within the shared 30-attempt budget.
-    const arrivals23: Arrival[] = Array.from({ length: 23 }, (_, i) => ({
-      n: i + 1,
-      at: 4_000 + i * 2_600,
-    }));
-    const hSat = harness({ runId: "rh-budget-23", arrivals: arrivals23 });
-    const baseSatFetch = hSat.deps().fetchFn!;
-    const fullSorted = () =>
-      [
-        ...arrivals23.map((a) => ({
-          signature: signatureOf(a.n),
-          slot: hSat.slotOf(a),
-          blockTime: Math.floor((hSat.ackAt! + a.at) / 1000) - 1,
-        })),
-        A,
-        OLDER,
-      ].sort((x, y) => y.slot - x.slot);
-    const satRes = await drive(
-      hSat,
-      { runId: "rh-budget-23", arrivals: arrivals23 },
-      runCpmmActiveWindowCli(
-        [...ARGS("rh-budget-23"), "--live"],
-        hSat.deps({
-          fetchFn: (async (url, init) => {
-            const req = JSON.parse(String(init?.body)) as RpcRequest;
-            if (
-              req.method === "getSignaturesForAddress" &&
-              "minContextSlot" in (req.params[1] as Record<string, unknown>)
-            ) {
-              const cfg = req.params[1] as Record<string, unknown>;
-              const all = fullSorted();
-              const start =
-                typeof cfg.before === "string"
-                  ? all.findIndex((x) => x.signature === cfg.before) + 1
-                  : 0;
-              hSat.used.fetch++;
-              hSat.calls.push({ ...req, at: hSat.state.now });
-              return new Response(pageResponse(req.id, all.slice(start, start + 20)), {
-                status: 200,
-              });
-            }
-            return baseSatFetch(url, init);
-          }) as typeof fetch,
-        }),
-      ),
-    );
-    expect(satRes.exitCode).toBe(X.OK);
-    const satRep = reportOf(satRes);
-    expect(satRep.outcome).toBe("DECIDED_REFUSED");
-    expect(satRep.verifiedAfterCapture.paperOnlyFlowEligible).toBe(false);
-    expect(satRep.verifiedAfterCapture.counts).toBeNull();
-    expect(satRep.runtime.run.status).toBe("SUCCEEDED");
-    expect(satRep.runtime.run.httpAttempts).toBe(29);
-    expect(satRep.runtime.run.httpAttempts).toBeLessThanOrEqual(30);
-    expect(satRep.runtime.run.webSocketConnections).toBe(1);
-    const acqCalls = hSat.calls.filter((c) => c.method === "getMultipleAccounts");
-    const sigCalls = hSat.calls.filter((c) => c.method === "getSignaturesForAddress");
-    const bootCalls = sigCalls.filter(
-      (c) => !("minContextSlot" in (c.params[1] as Record<string, unknown>)),
-    );
-    const enumPageCalls = sigCalls.filter(
-      (c) => "minContextSlot" in (c.params[1] as Record<string, unknown>),
-    );
-    const txCalls = hSat.calls.filter((c) => c.method === "getTransaction");
-    const slotCalls = hSat.calls.filter((c) => c.method === "getSlot");
-    const blockTimeCalls = hSat.calls.filter((c) => c.method === "getBlockTime");
-    expect(acqCalls).toHaveLength(2);
-    expect(bootCalls).toHaveLength(1);
-    expect(txCalls).toHaveLength(22);
-    expect(slotCalls).toHaveLength(1);
-    expect(blockTimeCalls).toHaveLength(1);
-    expect(enumPageCalls).toHaveLength(2);
-    expect(hSat.calls).toHaveLength(29);
-    const rpcCalls = hSat.calls;
-    for (let i = 1; i < rpcCalls.length; i++) {
-      expect(rpcCalls[i]!.at - rpcCalls[i - 1]!.at).toBeGreaterThanOrEqual(2_500);
-    }
+  it.each([undefined, "v2"] as const)(
+    "RH02 (%s): joint request budget (30), pacing (>=2,500 ms) and 22-signature cap (23rd refused)",
+    async (profile) => {
+      // (a) 23 staggered in-window arrivals (every 2,600 ms): 22 retrievals succeed, 23rd hits TRACKING_CAPACITY_REACHED;
+      // V2 adds history-only rows to require all three enumeration pages and spend exactly 30 attempts.
+      const enumPages = profile === "v2" ? 3 : 2;
+      const attempts = 27 + enumPages;
+      const arrivals23: Arrival[] = Array.from({ length: 23 }, (_, i) => ({
+        n: i + 1,
+        at: 4_000 + i * 2_600,
+      }));
+      const hSat = harness({ runId: "rh-budget-23", arrivals: arrivals23 });
+      const baseSatFetch = hSat.deps().fetchFn!;
+      const fullSorted = () =>
+        [
+          ...arrivals23.map((a) => ({
+            signature: signatureOf(a.n),
+            slot: hSat.slotOf(a),
+            blockTime: Math.floor((hSat.ackAt! + a.at) / 1000) - 1,
+          })),
+          ...(profile === "v2"
+            ? Array.from({ length: 17 }, (_, i) => ({
+                signature: syntheticSignature(100 + i),
+                slot: SLOT - i - 1,
+                blockTime: Math.floor(hSat.ackAt! / 1000) - 1,
+              }))
+            : []),
+          A,
+          OLDER,
+        ].sort((x, y) => y.slot - x.slot);
+      const satRes = await drive(
+        hSat,
+        { runId: "rh-budget-23", arrivals: arrivals23 },
+        runCpmmActiveWindowCli(
+          [...ARGS("rh-budget-23"), ...(profile === "v2" ? ["--profile", profile] : []), "--live"],
+          hSat.deps({
+            fetchFn: (async (url, init) => {
+              const req = JSON.parse(String(init?.body)) as RpcRequest;
+              if (
+                req.method === "getSignaturesForAddress" &&
+                "minContextSlot" in (req.params[1] as Record<string, unknown>)
+              ) {
+                const cfg = req.params[1] as Record<string, unknown>;
+                const all = fullSorted();
+                const start =
+                  typeof cfg.before === "string"
+                    ? all.findIndex((x) => x.signature === cfg.before) + 1
+                    : 0;
+                hSat.used.fetch++;
+                hSat.calls.push({ ...req, at: hSat.state.now });
+                return new Response(pageResponse(req.id, all.slice(start, start + 20)), {
+                  status: 200,
+                });
+              }
+              return baseSatFetch(url, init);
+            }) as typeof fetch,
+          }),
+        ),
+      );
+      expect(satRes.exitCode).toBe(X.OK);
+      const satRep = reportOf(satRes);
+      expect(satRep.outcome).toBe("DECIDED_REFUSED");
+      expect(satRep.verifiedAfterCapture.paperOnlyFlowEligible).toBe(false);
+      expect(satRep.verifiedAfterCapture.counts).toBeNull();
+      expect(satRep.runtime.run.status).toBe("SUCCEEDED");
+      expect(satRep.runtime.run.httpAttempts).toBe(attempts);
+      expect(satRep.runtime.run.httpAttempts).toBeLessThanOrEqual(30);
+      expect(satRep.runtime.run.webSocketConnections).toBe(1);
+      const acqCalls = hSat.calls.filter((c) => c.method === "getMultipleAccounts");
+      const sigCalls = hSat.calls.filter((c) => c.method === "getSignaturesForAddress");
+      const bootCalls = sigCalls.filter(
+        (c) => !("minContextSlot" in (c.params[1] as Record<string, unknown>)),
+      );
+      const enumPageCalls = sigCalls.filter(
+        (c) => "minContextSlot" in (c.params[1] as Record<string, unknown>),
+      );
+      const txCalls = hSat.calls.filter((c) => c.method === "getTransaction");
+      expect(txCalls.map((c) => c.params[0])).toEqual(
+        arrivals23.slice(0, 22).map((a) => signatureOf(a.n)),
+      );
+      const slotCalls = hSat.calls.filter((c) => c.method === "getSlot");
+      const blockTimeCalls = hSat.calls.filter((c) => c.method === "getBlockTime");
+      expect(acqCalls).toHaveLength(2);
+      expect(bootCalls).toHaveLength(1);
+      expect(txCalls).toHaveLength(22);
+      expect(slotCalls).toHaveLength(1);
+      expect(blockTimeCalls).toHaveLength(1);
+      expect(enumPageCalls).toHaveLength(enumPages);
+      expect(hSat.calls).toHaveLength(attempts);
+      const rpcCalls = hSat.calls;
+      for (let i = 1; i < rpcCalls.length; i++) {
+        expect(rpcCalls[i]!.at - rpcCalls[i - 1]!.at).toBeGreaterThanOrEqual(2_500);
+      }
+      expect(Math.min(...rpcCalls.slice(1).map((c, i) => c.at - rpcCalls[i]!.at))).toBe(2_500);
+      if (profile === "v2") return; // V2's overflow boundary is tested with a full FIFO in V2R02.
 
-    // (b) 5 simultaneous arrivals while getTransaction is stalled -> owner stops at maxOutstandingResolutions = 4.
-    const arrivals5: Arrival[] = Array.from({ length: 5 }, (_, i) => ({
-      n: i + 1,
-      at: 30_000,
-    }));
-    const hOut = harness({ runId: "rh-outstanding", arrivals: arrivals5 });
-    const baseOutFetch = hOut.deps().fetchFn!;
-    const outRes = await drive(
-      hOut,
-      { runId: "rh-outstanding", arrivals: arrivals5 },
-      runCpmmActiveWindowCli(
-        [...ARGS("rh-outstanding"), "--live"],
-        hOut.deps({
-          fetchFn: (async (url, init) => {
-            const req = JSON.parse(String(init?.body)) as RpcRequest;
-            if (req.method === "getTransaction") {
-              await new Promise<void>((resolve) => {
-                hOut.timers.setTimeout(resolve, 6_000);
-              });
-            }
-            return baseOutFetch(url, init);
-          }) as typeof fetch,
-        }),
-      ),
-    );
-    expect(outRes.exitCode).toBe(X.PARTIAL_OR_RUN_FAILED);
-    expect(reportOf(outRes).runtime.run.status).toBe("FAILED");
-    expect(reportOf(outRes).runtime.run.ownerTerminalCause).toBe("PROCESSING_OVERFLOW");
-    expect(reportOf(outRes).runtime.run.webSocketConnections).toBe(1);
-  });
+      // (b) 5 simultaneous arrivals while getTransaction is stalled -> owner stops at maxOutstandingResolutions = 4.
+      const arrivals5: Arrival[] = Array.from({ length: 5 }, (_, i) => ({
+        n: i + 1,
+        at: 30_000,
+      }));
+      const hOut = harness({ runId: "rh-outstanding", arrivals: arrivals5 });
+      const baseOutFetch = hOut.deps().fetchFn!;
+      const outRes = await drive(
+        hOut,
+        { runId: "rh-outstanding", arrivals: arrivals5 },
+        runCpmmActiveWindowCli(
+          [...ARGS("rh-outstanding"), "--live"],
+          hOut.deps({
+            fetchFn: (async (url, init) => {
+              const req = JSON.parse(String(init?.body)) as RpcRequest;
+              if (req.method === "getTransaction") {
+                await new Promise<void>((resolve) => {
+                  hOut.timers.setTimeout(resolve, 6_000);
+                });
+              }
+              return baseOutFetch(url, init);
+            }) as typeof fetch,
+          }),
+        ),
+      );
+      expect(outRes.exitCode).toBe(X.PARTIAL_OR_RUN_FAILED);
+      expect(reportOf(outRes).runtime.run.status).toBe("FAILED");
+      expect(reportOf(outRes).runtime.run.ownerTerminalCause).toBe("PROCESSING_OVERFLOW");
+      expect(reportOf(outRes).runtime.run.webSocketConnections).toBe(1);
+    },
+  );
 
   it("RH03: timing boundaries — 65,000 ms warm-up, 15,000 ms freshness deadline D, 300,000 ms observation inside 365,000 ms lifetime", async () => {
     const arrivalsStall: Arrival[] = [
@@ -1813,42 +2224,45 @@ describe("Step 7 CPMM active-window CLI offline rehearsal (RH01–RH05)", () => 
     expect(rep.runtime.run.webSocketConnections).toBe(1);
   });
 
-  it("RH04: HTTP 429 causes zero retries, late activity stops cleanly, and unread 429 body is never disclosed", async () => {
-    const arrivalsLate: Arrival[] = [
-      { n: 1, at: 30_000 },
-      { n: 2, at: E_REL + 25_000, late: true },
-    ];
-    const h429 = harness({ runId: "rh-429", arrivals: arrivalsLate });
-    const base429Fetch = h429.deps().fetchFn!;
-    let txAttempts = 0;
-    const res = await drive(
-      h429,
-      { runId: "rh-429", arrivals: arrivalsLate },
-      runCpmmActiveWindowCli(
-        [...ARGS("rh-429"), "--live"],
-        h429.deps({
-          fetchFn: (async (url, init) => {
-            const req = JSON.parse(String(init?.body)) as RpcRequest;
-            if (req.method === "getTransaction") {
-              txAttempts++;
-              return new Response(`rate limited ${RPC_URL}`, { status: 429 });
-            }
-            return base429Fetch(url, init);
-          }) as typeof fetch,
-        }),
-      ),
-    );
-    expect(txAttempts).toBe(1);
-    const rep = reportOf(res);
-    expect(res.exitCode).toBe(X.PARTIAL_OR_RUN_FAILED);
-    expect(rep.runtime.run.status).toBe("FAILED");
-    expect(rep.runtime.run.sessionStopReason).toBe("HTTP_429_RECEIVED");
-    expect(rep.runtime.run.webSocketConnections).toBe(1);
-    const text = h429.lines.join("\n");
-    for (const banned of [SECRET, HOST, "https://", "wss://"]) {
-      expect(text.includes(banned), banned).toBe(false);
-    }
-  });
+  it.each([undefined, "v2"] as const)(
+    "RH04 (%s): HTTP 429 causes zero retries, late activity stops cleanly, and unread 429 body is never disclosed",
+    async (profile) => {
+      const arrivalsLate: Arrival[] = [
+        { n: 1, at: 30_000 },
+        { n: 2, at: E_REL + 25_000, late: true },
+      ];
+      const h429 = harness({ runId: "rh-429", arrivals: arrivalsLate });
+      const base429Fetch = h429.deps().fetchFn!;
+      let txAttempts = 0;
+      const res = await drive(
+        h429,
+        { runId: "rh-429", arrivals: arrivalsLate },
+        runCpmmActiveWindowCli(
+          [...ARGS("rh-429"), ...(profile === "v2" ? ["--profile", profile] : []), "--live"],
+          h429.deps({
+            fetchFn: (async (url, init) => {
+              const req = JSON.parse(String(init?.body)) as RpcRequest;
+              if (req.method === "getTransaction") {
+                txAttempts++;
+                return new Response(`rate limited ${RPC_URL}`, { status: 429 });
+              }
+              return base429Fetch(url, init);
+            }) as typeof fetch,
+          }),
+        ),
+      );
+      expect(txAttempts).toBe(1);
+      const rep = reportOf(res);
+      expect(res.exitCode).toBe(X.PARTIAL_OR_RUN_FAILED);
+      expect(rep.runtime.run.status).toBe("FAILED");
+      expect(rep.runtime.run.sessionStopReason).toBe("HTTP_429_RECEIVED");
+      expect(rep.runtime.run.webSocketConnections).toBe(1);
+      const text = h429.lines.join("\n");
+      for (const banned of [SECRET, HOST, "https://", "wss://"]) {
+        expect(text.includes(banned), banned).toBe(false);
+      }
+    },
+  );
 
   it("RH05: real child-process tsx dry-run and verify execute cleanly with exact digests and no writes", async () => {
     const tsxCli = path.join(BACKEND_DIR, "node_modules", "tsx", "dist", "cli.mjs");
