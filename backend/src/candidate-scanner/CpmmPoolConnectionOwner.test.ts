@@ -3643,6 +3643,240 @@ describe("REVIEW Stage A queue boundary checks", () => {
   });
 });
 
+describe("FINAL_BOUNDARY Stage A queue boundary checks", () => {
+  const q = { maxQueuedResolutions: 8, maxQueueWaitMs: 20_000, maxRetainedTransitions: 128 };
+  const lim = { maxRetainedUnprocessed: 9, maxOutstandingResolutions: 1 };
+
+  it("FINAL_BOUNDARY cancellation during the final pump ownership read abandons queued work without dequeue", async () => {
+    let armed = false;
+    let eligibleReads = 0;
+    let fired = false;
+    const e = env({
+      limits: lim,
+      pendingQueue: q,
+      ledgerWrap: (real, x) => ({
+        openEpoch: (v: never) => real.openEpoch(v),
+        epochs: () => {
+          const result = real.epochs();
+          const s = x.owner?.getReadinessSnapshot();
+          if (armed && s?.activeOutstanding === 0 && s.queued > 0 && ++eligibleReads === 2) {
+            fired = true;
+            armed = false;
+            x.abort.abort();
+          }
+          return result;
+        },
+        counters: () => real.counters(),
+        getBinding: () => real.getBinding(),
+        account: (v: CpmmNotificationEnvelope, g: CpmmLifecycleGate) => real.account(v, g),
+      }),
+    });
+    const p = (await openAndAck(e)).p;
+    const h = held();
+    await note(e, 1, { at: RECEIVED_AT, responder: h.responder });
+    await note(e, 2, { at: RECEIVED_AT + 10, responder: okTx(2) });
+    armed = true;
+    h.result(txResult(signatureOf(1)));
+    await flush(20);
+    if (!e.owner.getReadinessSnapshot().terminalCause) e.abort.abort();
+    await e.to(e.state.now + 5_000);
+    const r = await p;
+    expect(fired).toBe(true);
+    expect(eligibleReads).toBe(2);
+    expect(e.session.getLedgerLength(), "queued work must not dispatch after external abort").toBe(
+      1,
+    );
+    expect(r.handoff.queue!.dequeued).toBe(0);
+    expect(r.terminal.cause).toBe("CANCELLED");
+    expect(r.cleanup.status).toBe("SETTLED");
+    expect(r.handoff.unprocessed.retained[0]).toMatchObject({
+      signature: signatureOf(2),
+      reason: "QUEUE_ABORTED",
+    });
+    expectConserved(e, r);
+  });
+
+  it("FINAL_BOUNDARY an ownership read consuming the remaining queue wait cannot dispatch an expired head", async () => {
+    let armed = false;
+    let fired = false;
+    let expiry = 0;
+    let eligibleReads = 0;
+    const e = env({
+      limits: lim,
+      pendingQueue: q,
+      ledgerWrap: (real, x) => ({
+        openEpoch: (v: never) => real.openEpoch(v),
+        epochs: () => {
+          const result = real.epochs();
+          const s = x.owner?.getReadinessSnapshot();
+          if (armed && s?.activeOutstanding === 0 && s.queued > 0 && ++eligibleReads === 2) {
+            armed = false;
+            fired = true;
+            x.state.now = expiry;
+          }
+          return result;
+        },
+        counters: () => real.counters(),
+        getBinding: () => real.getBinding(),
+        account: (v: CpmmNotificationEnvelope, g: CpmmLifecycleGate) => real.account(v, g),
+      }),
+    });
+    const p = (await openAndAck(e)).p;
+    const h = held();
+    await note(e, 1, { at: OBS_START + 1_000, responder: h.responder });
+    await note(e, 2, { at: OBS_START + 1_010, responder: okTx(2) });
+    expiry = e.owner.getReadinessSnapshot().oldestQueuedExpiresAtMs!;
+    armed = true;
+    h.result(txResult(signatureOf(1)));
+    await flush(20);
+    if (!e.owner.getReadinessSnapshot().terminalCause) e.abort.abort();
+    await e.to(e.state.now + 5_000);
+    const r = await p;
+    expect(fired).toBe(true);
+    expect(e.session.getLedgerLength(), "expired queued work must not dispatch").toBe(1);
+    expect(r.handoff.queue!.dequeued).toBe(0);
+    expect(r.terminal).toMatchObject({
+      cause: "PROCESSING_OVERFLOW",
+      code: "QUEUE_WAIT_TIMEOUT",
+    });
+    expect(r.cleanup.status).toBe("SETTLED");
+    expect(r.handoff.unprocessed.retained[0]).toMatchObject({
+      signature: signatureOf(2),
+      reason: "QUEUE_TIMEOUT",
+    });
+    expectConserved(e, r);
+  });
+
+  it("FINAL_BOUNDARY changes from the final session-state or guarded-time read cannot bypass abandonment", async () => {
+    const runStopCase = async (mode: "CANCEL" | "EXPIRY" | "STOP_VALUE") => {
+      const e = env({ limits: lim, pendingQueue: q });
+      const p = (await openAndAck(e)).p;
+      const h = held();
+      const startAt = mode === "EXPIRY" ? OBS_START + 1_000 : RECEIVED_AT;
+      await note(e, 1, { at: startAt, responder: h.responder });
+      await note(e, 2, { at: startAt + 10, responder: okTx(2) });
+      const expiry = e.owner.getReadinessSnapshot().oldestQueuedExpiresAtMs!;
+      const realStop = e.session.getStopReason.bind(e.session);
+      let armed = true;
+      let eligibleStopReads = 0;
+      let fired = false;
+      vi.spyOn(e.session, "getStopReason").mockImplementation(() => {
+        const s = e.owner.getReadinessSnapshot();
+        if (armed && s.activeOutstanding === 0 && s.queued > 0 && ++eligibleStopReads === 2) {
+          armed = false;
+          fired = true;
+          if (mode === "CANCEL") e.abort.abort();
+          else if (mode === "EXPIRY") e.state.now = expiry;
+          else return "BOUNDARY_STOP";
+        }
+        return realStop();
+      });
+      h.result(txResult(signatureOf(1)));
+      await flush(20);
+      await e.to(e.state.now + 5_000);
+      const r = await p;
+      return { e, r, fired };
+    };
+
+    const cancelCase = await runStopCase("CANCEL");
+    expect(cancelCase.fired).toBe(true);
+    expect(cancelCase.e.session.getLedgerLength()).toBe(1);
+    expect(cancelCase.r.handoff.queue!.dequeued).toBe(0);
+    expect(cancelCase.r.terminal.cause).toBe("CANCELLED");
+    expectConserved(cancelCase.e, cancelCase.r);
+
+    const expiryCase = await runStopCase("EXPIRY");
+    expect(expiryCase.fired).toBe(true);
+    expect(expiryCase.e.session.getLedgerLength()).toBe(1);
+    expect(expiryCase.r.handoff.queue!.dequeued).toBe(0);
+    expect(expiryCase.r.terminal).toMatchObject({
+      cause: "PROCESSING_OVERFLOW",
+      code: "QUEUE_WAIT_TIMEOUT",
+    });
+    expectConserved(expiryCase.e, expiryCase.r);
+
+    const stopCase = await runStopCase("STOP_VALUE");
+    expect(stopCase.fired).toBe(true);
+    expect(stopCase.e.session.getLedgerLength()).toBe(1);
+    expect(stopCase.r.handoff.queue!.dequeued).toBe(0);
+    expect(stopCase.r.terminal.cause).toBe("SESSION_STOPPED");
+    expectConserved(stopCase.e, stopCase.r);
+
+    // Abort triggered during the final guarded readNow() inside verifyDequeueBoundary.
+    const ec = env({ limits: lim, pendingQueue: q });
+    const pc = (await openAndAck(ec)).p;
+    const hc = held();
+    await note(ec, 1, { at: RECEIVED_AT, responder: hc.responder });
+    await note(ec, 2, { at: RECEIVED_AT + 10, responder: okTx(2) });
+    const realNow = ec.session.now.bind(ec.session);
+    let armNow = true;
+    let eligibleNowReads = 0;
+    let nowFired = false;
+    vi.spyOn(ec.session, "now").mockImplementation(() => {
+      const s = ec.owner.getReadinessSnapshot();
+      if (armNow && s.activeOutstanding === 0 && s.queued > 0 && ++eligibleNowReads === 3) {
+        armNow = false;
+        nowFired = true;
+        ec.abort.abort();
+      }
+      return realNow();
+    });
+    hc.result(txResult(signatureOf(1)));
+    await flush(20);
+    await ec.to(ec.state.now + 5_000);
+    const rc = await pc;
+    expect(nowFired).toBe(true);
+    expect(ec.session.getLedgerLength()).toBe(1);
+    expect(rc.handoff.queue!.dequeued).toBe(0);
+    expect(rc.terminal.cause).toBe("CANCELLED");
+    expectConserved(ec, rc);
+  });
+
+  it("FINAL_BOUNDARY (control): unchanged final ownership and session-state reads dequeue cleanly", async () => {
+    let observedOwnershipReads = 0;
+    let observedStopReads = 0;
+    let armed = false;
+    const e = env({
+      limits: lim,
+      pendingQueue: q,
+      ledgerWrap: (real, x) => ({
+        openEpoch: (v: never) => real.openEpoch(v),
+        epochs: () => {
+          const s = x.owner?.getReadinessSnapshot();
+          if (armed && s?.activeOutstanding === 0 && s.queued > 0) observedOwnershipReads++;
+          return real.epochs();
+        },
+        counters: () => real.counters(),
+        getBinding: () => real.getBinding(),
+        account: (v: CpmmNotificationEnvelope, g: CpmmLifecycleGate) => real.account(v, g),
+      }),
+    });
+    const p = (await openAndAck(e)).p;
+    const h = held();
+    await note(e, 1, { at: RECEIVED_AT, responder: h.responder });
+    await note(e, 2, { at: RECEIVED_AT + 10, responder: okTx(2) });
+    const realStop = e.session.getStopReason.bind(e.session);
+    vi.spyOn(e.session, "getStopReason").mockImplementation(() => {
+      const s = e.owner.getReadinessSnapshot();
+      if (armed && s.activeOutstanding === 0 && s.queued > 0) observedStopReads++;
+      return realStop();
+    });
+    armed = true;
+    h.result(txResult(signatureOf(1)));
+    await e.to(RECEIVED_AT + 5_000);
+    armed = false;
+    await finishNormally(e);
+    const r = await p;
+    expect(observedOwnershipReads).toBeGreaterThanOrEqual(2);
+    expect(observedStopReads).toBeGreaterThanOrEqual(2);
+    expect(e.session.getLedgerLength()).toBe(2);
+    expect(r.handoff.queue).toMatchObject({ dequeued: 1, enqueued: 1, directStarts: 1 });
+    expect(r.drain.status).toBe("COMPLETED");
+    expect(r.connectionRunClean).toBe(true);
+    expectConserved(e, r);
+  });
+});
+
 /** A normal finish that leaves the clock at the nominal end (where settlement happens). */
 async function finishAtNominalEnd(e: Env): Promise<void> {
   await e.to(NOMINAL_END);

@@ -705,6 +705,7 @@ export class CpmmPoolConnectionOwner {
   /** Counts external calls, so a step re-reads the clock after any of them returns. */
   private callouts = 0;
   private advanceAgain = false;
+  private nestedAdvanceRequests = 0;
   private lastNow = 0;
   private clockInvalid = false;
   private clockRegressed = false;
@@ -1145,6 +1146,7 @@ export class CpmmPoolConnectionOwner {
     if (this.settled || this.finalizing) return;
     if (this.advancing) {
       this.advanceAgain = true;
+      this.nestedAdvanceRequests = inc(this.nestedAdvanceRequests);
       return;
     }
     this.advancing = true;
@@ -2120,16 +2122,15 @@ export class CpmmPoolConnectionOwner {
     }
   }
 
-  private hasLostOwnership(): boolean {
-    if (this.ownershipLost) return true;
-    const s = this.ownershipState();
-    return !s.collectorOk || !s.ledgerEpochOk || s.external > 0;
-  }
-
-  private verifyDequeueBoundary(): { ok: true; now: number } | { ok: false } {
+  private verifyDequeueBoundary():
+    | { ok: true; now: number; head: QueuedResolutionEntry }
+    | { ok: false } {
     for (let probe = 0; probe < ADVANCE_ROUNDS; probe++) {
-      const now = this.readNow();
-      this.observe(now);
+      const reenters0 = this.nestedAdvanceRequests;
+      const expectedHead = this.pendingQueue[0] ?? null;
+      if (!expectedHead) return { ok: false };
+      const probeNow = this.readNow();
+      this.observe(probeNow);
       if (
         this.queueConfig === null ||
         this.settled ||
@@ -2145,8 +2146,22 @@ export class CpmmPoolConnectionOwner {
       ) {
         return { ok: false };
       }
-      const head = this.pendingQueue[0]!;
-      if (now >= head.expiresAtMs) {
+      // Capture guarded time after all ownership/session-state external reads, then validate
+      // reentrancy, clock errors, cancellation, queue identity, and deadlines purely before exit.
+      const now = this.readNow();
+      if (
+        now !== probeNow ||
+        this.nestedAdvanceRequests !== reenters0 ||
+        this.pendingQueue[0] !== expectedHead ||
+        this.clockInvalid ||
+        this.clockRegressed ||
+        this.signal?.aborted === true ||
+        this.runAbort.signal.aborted
+      ) {
+        if (this.settled || this.finalizing) return { ok: false };
+        continue;
+      }
+      if (now >= expectedHead.expiresAtMs) {
         this.expireQueueHead(now);
         return { ok: false };
       }
@@ -2184,21 +2199,7 @@ export class CpmmPoolConnectionOwner {
           return { ok: false };
         }
       }
-      // Re-verify after any external reads before removing or dispatching the queued head.
-      const confirmedNow = this.readNow();
-      if (
-        confirmedNow !== now ||
-        this.settled ||
-        this.finalizing ||
-        this.clockInvalid ||
-        this.clockRegressed ||
-        this.signal?.aborted === true ||
-        this.readSessionStopReason() !== null ||
-        this.hasLostOwnership()
-      ) {
-        continue;
-      }
-      return { ok: true, now: confirmedNow };
+      return { ok: true, now, head: expectedHead };
     }
     return { ok: false };
   }
@@ -2214,7 +2215,7 @@ export class CpmmPoolConnectionOwner {
         !this.finalizing
       ) {
         const boundary = this.verifyDequeueBoundary();
-        if (!boundary.ok) break;
+        if (!boundary.ok || this.pendingQueue[0] !== boundary.head) break;
         const now = boundary.now;
         const head = this.pendingQueue.shift()!;
         this.queueDequeued = inc(this.queueDequeued);
