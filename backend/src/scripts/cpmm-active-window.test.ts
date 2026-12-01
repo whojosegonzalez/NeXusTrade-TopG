@@ -63,6 +63,7 @@ import {
   type SyntheticHistoryRecord,
 } from "../candidate-scanner/fixtures/SyntheticCpmmHistoryFixture.js";
 import {
+  CPMM_OBSERVATION_COMPONENT_SOURCES,
   CPMM_OBSERVATION_COMPONENT_VERSIONS,
   CPMM_OBSERVATION_DEPENDENCY_ERRORS,
   CPMM_OBSERVATION_PROFILE_LIMITS,
@@ -1383,9 +1384,10 @@ describe("Step 7 CPMM active-window composition CLI (CL01–CL18)", () => {
     expect(readdirSync(h.root)).toEqual([]);
   });
 
-  it("CL12: component versions match their sources' last-change commits; the observation CLI's constants are unchanged", () => {
+  it("CL12: every component version matches its source's last-change commit; the observation profile constants are unchanged", () => {
     const repoRoot = path.resolve(BACKEND_DIR, "..");
     for (const [versions, sources] of [
+      [CPMM_OBSERVATION_COMPONENT_VERSIONS, CPMM_OBSERVATION_COMPONENT_SOURCES],
       [CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_VERSIONS, CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_SOURCES],
       [
         CPMM_ACTIVE_WINDOW_COMPOSITION_COMPONENT_VERSIONS,
@@ -1417,7 +1419,7 @@ describe("Step 7 CPMM active-window composition CLI (CL01–CL18)", () => {
       "historyEvidence",
     ]);
     expect(CPMM_OBSERVATION_COMPONENT_VERSIONS).toEqual({
-      owner: "446eec4",
+      owner: "39398ec",
       wrapper: "87b50b3",
       collector: "dfeee4c",
       ledger: "dfeee4c",

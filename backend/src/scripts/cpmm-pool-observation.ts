@@ -275,7 +275,7 @@ export const CPMM_OBSERVATION_RUN_CONSTANTS = deepFreeze({
  * changed each component file.
  */
 export const CPMM_OBSERVATION_COMPONENT_VERSIONS: Readonly<Record<string, string>> = deepFreeze({
-  owner: "446eec4",
+  owner: "39398ec",
   wrapper: "87b50b3",
   collector: "dfeee4c",
   ledger: "dfeee4c",

@@ -101,10 +101,10 @@ export const CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_SOURCES: Readonly<Record<strin
 /** Plan only (K4): the composition's modules; the accepted manifest schemas are unchanged. */
 export const CPMM_ACTIVE_WINDOW_COMPOSITION_COMPONENT_VERSIONS: Readonly<Record<string, string>> =
   Object.freeze({
-    runCore: "942e610",
-    composition: "942e610",
-    resultEvidence: "56120d3",
-    reconciliation: "1fac369",
+    runCore: "30110e1",
+    composition: "c784139",
+    resultEvidence: "c784139",
+    reconciliation: "c784139",
     paperFlowPolicy: "3570706",
   });
 export const CPMM_ACTIVE_WINDOW_COMPOSITION_COMPONENT_SOURCES: Readonly<Record<string, string>> =
