@@ -1,0 +1,147 @@
+# Step 7 Contract: Bounded Pre-Handoff Burst Queue (`CpmmPoolConnectionOwner`)
+
+**Status**: **Implementation-ready design contract** (prepared at `cpmm-active-window-02` post-review; **no runtime code changed, no live execution or operator packet authorized**).
+
+---
+
+## 1. Retained Unchanged Ceilings & Scope
+
+The bounded burst queue smooths multi-slot WebSocket arrival bursts strictly inside the existing Step 7 resource envelope without raising provider concurrency or transaction/HTTP caps:
+
+- **Queue capacity (`maxQueuedResolutions`)**: `8` entries (FIFO).
+- **Maximum queue wait (`maxQueueWaitMs`)**: `20,000 ms` (`8 × 2,500 ms`).
+- **Active handoffs (`maxOutstandingResolutions`)**: `4` (unchanged).
+- **Provider pacing & session limits**: `SOLANA_RPC` `pacingMs = 2,500`, `requestTimeoutMs = 10,000`, `maxHttpAttempts = 30`, `adapter.maxTrackedSignatures = 22`, `observationMs = 300,000`, `session.lifetimeMs = 365,000`, `drainMs = 25,000`, `cleanupTimeoutMs = 5,000`, `retries = 0`.
+- **Freshness & active-window bounds**: `warmUpMarginMs = 5,000`, `windowMs = 60,000` (`W = [cutoffBlockTimeMs - 60,000, cutoffBlockTimeMs)`), `enumerationMs = 30,000`, `maxDecisionAgeMs = 15,000`, `postDecisionMarginMs = 10,000`.
+
+**Non-certification**: Buffering smooths arrival timing to `ledger.account()` only. It never increases the `22`-transaction or `30`-HTTP ceilings, never certifies notification completeness, and never grants flow qualification (`all nonCertifications literal false`).
+
+---
+
+## 2. Simpler Alternatives Considered & Rejected
+
+1. **Raising `maxOutstandingResolutions` (`4 -> 8+`) without a queue**: Rejected. Immediately handing all burst notifications to `ledger.account()` -> `PaperRequestSession.dispatch()` mixes active-handoff concurrency with waiting depth, attaches abort/pacing promises without an explicit `20,000 ms` per-notification queue wait ceiling, fails abruptly without wait-expiry telemetry, and alters the `4`-outstanding limit.
+2. **Reducing `pacingMs < 2,500` or allowing concurrent `SOLANA_RPC` HTTP fetches**: Rejected. Violates `MIN_SOLANA_RPC_PACING_MS = 2,500` rate-limit protection (`PaperRequestSession.ts:249`).
+3. **Dropping or skipping `err !== null` or non-swap notifications pre-handoff**: Rejected. Directly violates completeness accounting (`failedTransaction` and `noTargetSwap` remain blocking, unreviewed policies that must be resolved or explicitly accounted).
+
+---
+
+## 3. Contract Requirements
+
+### 3.1 Lifecycle & Dequeue Path Without Reopening Intake (`CpmmPoolConnectionOwner`)
+
+Distinguish normal draining from abnormal termination cleanly:
+
+- **Intake remains strictly one-way closed**: `stopIntake(trigger)` (`"UNSUBSCRIBE_RESPONSE" | "INTAKE_DEADLINE" | "TERMINAL"`) sets `this.intakeStopped = true`, detaches intake listeners (`intakeDisposers`), and closes the collector epoch (`OWNER_CLOSED` or failure reason). `intakeStopped` is NEVER cleared back to `false`. Late frames arriving after `stopIntake` increment `framesAfterIntake`, record uncertainty `FRAMES_AFTER_INTAKE`, and NEVER enter the queue or call `ledger.account()`.
+- **Normal drain (`OBSERVATION_COMPLETED`)**:
+  - When `stopIntake("UNSUBSCRIBE_RESPONSE" | "INTAKE_DEADLINE")` completes cleanly, `terminal` is set to `{ cause: "OBSERVATION_COMPLETED", code: trigger, phase, atMs }`, `phase = "DRAINING"`, and if `(this.outstanding + this.pendingQueue.length) > 0`, `this.drainStatus = "PENDING"` (existing deadline `d.drainDeadlineMs = d.intakeEndMs + drainMs`).
+  - During `phase === "DRAINING"` and `drainStatus === "PENDING"`, already-admitted queued items (`pendingQueue`) MAY continue pumping to `ledger.account()` at `pumpQueue(now)` whenever `this.outstanding < this.limits.maxOutstandingResolutions` and `now < d.drainDeadlineMs` (within existing `drainMs` / `runCeilingMs`).
+  - `drainStatus` transitions to `"COMPLETED"` **only when both** `this.outstanding === 0 && this.pendingQueue.length === 0` before `now >= d.drainDeadlineMs`.
+  - If `now >= d.drainDeadlineMs` while work remains (`this.outstanding > 0 || this.pendingQueue.length > 0`), `enforce(now)` marks `drainStatus = "EXPIRED"`, `outstandingAtDeadline = this.outstanding`, emits `DRAIN_EXPIRED`, stops dequeueing immediately, abandons all remaining `pendingQueue` entries with reason `"QUEUE_DRAIN_EXPIRED"`, and calls `abortGate()`.
+- **Abnormal termination**:
+  - Cancellation (`AbortSignal`), `session.getStopReason() !== null` (`SESSION_STOPPED`), `EPOCH_OWNERSHIP_LOST`, clock failure (`CLOCK_INVALID` / `CLOCK_REGRESSED`), `PROCESSING_OVERFLOW` (`OUTSTANDING_LIMIT` / `QUEUE_FULL` / `QUEUE_WAIT_TIMEOUT`), `KEEPALIVE_TIMEOUT`, `TRANSPORT_ERROR`, `TRANSPORT_CLOSED`, `COLLECTION_DIRTY`, `ACQUISITION_LIMIT`, `CONTROL_FRAME_LIMIT`, or `abortDrain()`:
+  - Immediately halts dequeueing (`stopIntake("TERMINAL")`, `abortGate()`), sets `drainStatus = (this.outstanding + this.pendingQueue.length) > 0 ? "ABORTED" : "NOT_NEEDED"`, records `outstandingAtDeadline = this.outstanding`, and empties `pendingQueue` in FIFO order into explicit unprocessed/abandoned records (`reason`: `"OWNERSHIP_LOST"` for ownership loss, `"QUEUE_ABORTED"` otherwise).
+- **Exact dequeue path (`pumpQueue(now)`)**:
+  - Invoked strictly inside `guard()` during `step()` -> `enforce(now)` and on non-settled `onAccountSettled` / `onAccountRejected` before re-arming `armWake(now)`.
+  - Preconditions (`canPump(now)`): `!this.settled && !this.finalizing && !this.ownershipLost && this.ownershipOk() && !this.clockInvalid && !this.clockRegressed && !this.sessionStopSeen && !this.cancelSeen && !this.gate.signal.aborted && (!this.terminal || (this.terminal.cause === "OBSERVATION_COMPLETED" && this.drainStatus === "PENDING" && now < d.drainDeadlineMs))`.
+  - Loop: while `canPump(now) && this.pendingQueue.length > 0`:
+    1. Check head expiry first: `if (now >= this.pendingQueue[0].expiresAtMs)` -> trigger expiry failure (Section 3.2) and `break`.
+    2. Check capacity: `if (this.outstanding >= this.limits.maxOutstandingResolutions) break`.
+    3. Dequeue FIFO head (`shift()`), increment `queueDequeued`, track `maxQueueWaitMsObserved = Math.max(..., now - item.queuedAtMs)`.
+    4. Reserve `this.attempts++` and `this.outstanding++` **before** calling `this.ledger.account(item.envelope, this.gate)` (preserving exact reservation & sync-throw/async-reject accounting).
+    5. Refresh `now = this.readNow()` if an external call ran (`callouts` advanced) before checking the next item or `step()` continues.
+
+### 3.2 Absolute Expiry Enforcement (`maxQueueWaitMs = 20,000`)
+
+- **Immutable deadline at enqueue**: When an accepted notification is queued (`receivedAtMs` from `acceptFrame`, `queuedAtMs = enqueueNow`, never reset or extended), compute `expiresAtMs = safeAdd(enqueueNow, this.limits.maxQueueWaitMs)`. Because FIFO enqueue times are non-decreasing and `maxQueueWaitMs` is constant (`20,000`), `this.pendingQueue[0].expiresAtMs` is always the earliest deadline in the queue.
+- **Autonomous wakeup (`armWake(now)`)**: Whenever `this.pendingQueue.length > 0` and queue draining is eligible (`!this.settled`, and either `!this.terminal` or `drainStatus === "PENDING"`), append `this.pendingQueue[0].expiresAtMs` to `due[]` in `armWake(now)`. Thus an expired head fires deterministically **even if zero WebSocket frames and zero HTTP responses arrive** (e.g., stalled `getTransaction` or slow RPC).
+- **Strict `now >= expiry` check (including delayed timer delivery)**: In `enforce(now)` (before `sendPing` / `drain` completion checks, and before every `shift()` in `pumpQueue(now)`), evaluate `this.pendingQueue.length > 0 && now >= this.pendingQueue[0].expiresAtMs`. If true (even if `now > expiresAtMs` due to delayed timer wakeup):
+  1. Do **not** dequeue the expired head.
+  2. Abandon every item in `pendingQueue` in FIFO order: expired entries (`now >= entry.expiresAtMs`) record reason `"QUEUE_TIMEOUT"`, and any subsequent un-expired entries behind the aborted barrier record `"QUEUE_ABORTED"` (or `"QUEUE_TIMEOUT"` once checked).
+  3. Call `this.terminate("PROCESSING_OVERFLOW", "QUEUE_WAIT_TIMEOUT")` (`atMs = now`). Never extend or reset `expiresAtMs`.
+
+### 3.3 Decision Readiness & Snapshot Consistency (`D`)
+
+- **Read-only owner accessor**:
+  - `CpmmPoolConnectionOwner.getReadinessSnapshot(): CpmmOwnerReadinessSnapshot` returns a frozen plain snapshot (`outstanding`, `queued`, `maxQueueDepthObserved`, `enqueued`, `dequeued`, `queueTimeout`, `queueAborted`, `intakeStopped`, `terminalCause`).
+  - Wired via `cpmm-pool-observation-run.ts` (`startDuringObservation` / `CpmmRunDuringObservationContext.ownerStatus()`). (When running standalone observation CLI without composition, unused).
+- **Checking readiness at the actual decision boundary `D`**:
+  - During Phase 6 polling in `cpmm-active-window-composition.ts`, `poll` checks:
+    `ownerSnap.outstanding === 0 && ownerSnap.queued === 0 && !ledger.records().some(r => r.epoch === epoch && r.disposition === "PENDING")`.
+  - Inside `capture(ctx, er, requestedKind, polls)`: **synchronously after reading `const D = ctx.session.now()`** (and checking clock + open `collector.epochReport`), re-read `const ownerAtD = ctx.ownerStatus()` and `ledger.records()` **before finalizing `readiness.kind`**. If `ownerAtD.queued > 0 || ownerAtD.outstanding > 0 || pendingLedger > 0`, `kind` MUST be `"FRESHNESS_DEADLINE"` (never misreport `"READY"` if a notification arrived between polling and `D`), and readiness refuses `"READY"`.
+- **Decision-state snapshot (`CPMM_ACTIVE_WINDOW_DECISION_STATE` v2) & verifier checks**:
+  - Version `1` remains untouched for queue-disabled / historical runs.
+  - When queue is enabled, snapshot carries `version: 2` and `ownerQueue`:
+    `{ outstandingAtDecision, queuedAtDecision, enqueuedAsOfDecision, dequeuedAsOfDecision, queueTimeoutAsOfDecision, queueAbortedAsOfDecision }`.
+  - Sealed `owner-report.json` carries `handoff.queue` (summary metrics + bounded queue transition log `dequeueTransitions` up to `maxRetainedQueueTransitions`, e.g., `24`).
+  - `checkCpmmActiveWindowDecisionState` (for `version === 2`):
+    - If `readiness.kind === "READY"` and (`ownerQueue.queuedAtDecision !== 0 || ownerQueue.outstandingAtDecision !== 0`), add `DECISION_STATE_INCONSISTENT:OWNER_NOT_QUIESCENT`.
+    - Cross-check `enqueuedAsOfDecision <= sealed.handoff.queue.enqueued`, `dequeuedAsOfDecision <= sealed.handoff.queue.dequeued`, and verify that every sealed queued arrival with `receivedAtMs < D` was either accounted in `ledgerRecords` as of `D` (settled/present at `D`) or accounted in sealed transitions AFTER `D` (`dequeuedAtMs >= D`), catching `DECISION_STATE_INCONSISTENT:QUEUE_FRONTIER` / `RECORD_NOT_IN_DECISION_STATE`.
+
+### 3.4 Disjoint Accounting, Order, Failures, Duplicates & Bounded Retention
+
+- **Exact disjoint partition of `envelopesAccepted`**:
+  Every envelope classified `"NOTIFICATION_ACCEPTED"` increments `envelopesAccepted` once and occupies **at most one** live or terminal state:
+  - Live non-terminal states: `pendingQueue.length` (queued pre-handoff) or `activeOutstanding` (`ledger.account()` in flight).
+  - Terminal ledger-called (`accountAttempts`): `accountThrew` (sync throw) | `accountRejected` (Promise reject) | `settled.recorded` (`INGESTED` | `INGESTION_INCOMPLETE` | `POLICY_PENDING` | `UNRESOLVED`) | `settled.duplicate` | `settled.invalid` | `settled.capacityRefused`.
+  - Terminal pre-handoff unprocessed (`unprocessedTotal`): `capacity` | `intakeStopped` | `ownershipLost` | `queueTimeout` | `queueAborted` | `queueDrainExpired`.
+  - **Conservation invariant**:
+    - At any moment cleanly drained/settled: `envelopesAccepted === accountAttempts + unprocessedTotal` (plus `0` queued, `0` active), where `accountAttempts === accountThrew + accountRejected + settled.recorded + settled.duplicate + settled.invalid + settled.capacityRefused + outstandingAtSettlement`.
+- **Preservation of FIFO, `receivedAtMs`, duplicates & failed transactions**:
+  - No deduplication and no error filtering occurs inside `CpmmPoolConnectionOwner`'s queue. Duplicate signatures and `err !== null` frames enter FIFO strictly in arrival order, preserving original `frameSequence`, `signature`, `slot`, and `receivedAtMs`, then flow through `ledger.account()` -> `adapter` -> `PaperRequestSession` identically to unqueued arrivals (`settled.duplicate`, `notifiedTransactionError`, `blockingFrames` preserved accurately).
+- **Retention sizing (`>= 9`) & truthful exhaustion**:
+  - A full `8`-entry queue plus the `9th` overflowing arrival (`PROCESSING_OVERFLOW:QUEUE_FULL`) yields up to `9` simultaneous unprocessed records. Therefore, queued profiles MUST enforce `maxRetainedUnprocessed >= maxQueuedResolutions + 1` (profile `V2` sets **`maxRetainedUnprocessed = 16`**).
+  - If `this.retained.length >= this.limits.maxRetainedUnprocessed`, stop appending, increment `unprocessed.dropped` (`>= 1`), record `UNPROCESSED_ENVELOPES`, and fail retention/replayability checks cleanly (`replayableCaptureEstablished = false`); never silently drop or misreport `dropped: 0`.
+
+### 3.5 Budget Enforcement Separation (Adapter `22` vs Session `30`)
+
+- **Pending capacity (`4 + 8 = 12` concurrency/burst slots)** is strictly separate from **cumulative resource budgets**:
+  - **Transaction signature cap (`22`)**: Enforced in `RaydiumCpmmTransactionSourceAdapter.resolveTransaction()` (`this.reserved.size >= this.maxTrackedSignatures` -> `TRACKING_CAPACITY_REACHED`). Unique dequeued signatures reserve `1` slot each regardless of whether they came directly or from the FIFO queue; duplicate signatures reuse existing tracked status without consuming a second slot.
+  - **HTTP attempt cap (`30`)**: Enforced in `PaperRequestSession.dispatch()` (`refusalOf()` checking `this.ledger.length >= this.limits.maxHttpAttempts` / `attemptsByLane[lane]`, and `PaperSessionBudgetManager.recordActualDispatch()`). `CpmmPoolConnectionOwner`'s queue holds **no** HTTP reservation and performs **0** retries; exhausted budgets at dequeue settle cleanly in the ledger (`UNRESOLVED`) without looping.
+
+### 3.6 Backward Compatibility, Versioning, Schema & Component Pins
+
+- **Queue-disabled legacy path**: Omitting queue config (or `maxQueuedResolutions = 0`, default) leaves `CpmmPoolConnectionOwner` on its exact existing direct-handoff path (`outstanding >= maxOutstandingResolutions -> CAPACITY + PROCESSING_OVERFLOW:OUTSTANDING_LIMIT`). Existing profiles (`CPMM_OBSERVATION_PROFILE_LIMITS`, `CPMM_EXTENDED_OBSERVATION_PROFILE_LIMITS`, `PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1` SHA-256 `cfbf15f9d5df96de1229c07d219c1f03296055d60369316e7eea3e622638b98f`) stay bit-for-bit untouched.
+- **Opt-in V2 profile**: Add `PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2` (`limits` / opt-in queue block with `maxQueuedResolutions: 8`, `maxQueueWaitMs: 20_000`, `maxRetainedUnprocessed: 16`, retaining `4` active, `2,500 ms` pacing, `22` tx, `30` HTTP, `300 s` / `365 s`) and expose `--profile` or explicit V2 selector only after separate review.
+- **Evidence schema compatibility**:
+  - Preserve `cpmm-pool-observation-evidence` schemas `1–4` (`ownerReportValid` and `checkOwnerWrapperStructure` continue passing historical captures like `cpmm-observation-03`, `04`, `cpmm-active-window-01`, `02` unchanged).
+  - Introduce **schema `5`** (`CPMM_QUEUE_CAPABLE_EVIDENCE_SCHEMA_VERSION = 5`) for queue-enabled runs so `owner-report.json` adds `handoff.queue` and extended unprocessed reason counters cleanly without altering schema `1–4` verification rules.
+  - Preserve `CPMM_ACTIVE_WINDOW_DECISION_STATE` `version: 1`; add `version: 2` with `ownerQueue` for queue-enabled runs.
+
+### 3.7 Transaction & Window Policy Status
+
+- Retains existing accepted nonempty active-window counting policy (`cpmm-paper-flow-policy.ts`: `RECONCILED_ACTIVE_WINDOW_POLICY_PENDING` with `0` blocking reasons under `PAPER_SIMULATION` / `BACKTEST` opt-in).
+- Keeps **`quietWindow`**, **`noTargetSwap`**, and **`failedTransaction`** policies **UNREVIEWED, pending, and blocking**. Queueing grants zero policy exemptions or qualification.
+
+---
+
+## 4. Affected File & Component-Pin Matrix
+
+| Component / File                                                         | Change Scope                                                                                                                                                   | Component Pin Impact                                           |
+| ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| `backend/src/candidate-scanner/CpmmPoolConnectionOwner.ts`               | Optional queue config (`maxQueuedResolutions`, `maxQueueWaitMs`), `pumpQueue`, expiry wakeup in `armWake`, `getReadinessSnapshot()`, `handoff.queue` telemetry | Updates `owner` commit pin in `cpmm-pool-observation.ts`       |
+| `backend/src/scripts/cpmm-pool-observation-run.ts`                       | Optional queue limit validation (when V2/queued), wire `ownerStatus()` into `CpmmRunDuringObservationContext`                                                  | Updates `runCore` commit pin in `cpmm-active-window.ts`        |
+| `backend/src/scripts/cpmm-pool-observation-evidence.ts`                  | Schema `5` policy + `ownerReportValid` / `checkOwnerWrapperStructure` queue conservation checks (`1–4` untouched)                                              | No pin key in `OBSERVATION`; verifier module                   |
+| `backend/src/scripts/cpmm-active-window-composition.ts`                  | `PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2` (`8` / `20_000` / `16`), `V1` untouched; check `ownerStatus()` at `D`; `version: 2` snapshot                   | Updates `composition` commit pin in `cpmm-active-window.ts`    |
+| `backend/src/scripts/cpmm-active-window-result-evidence.ts`              | Validate `version: 2` `ownerQueue` readiness/frontier (`version: 1` untouched)                                                                                 | Updates `resultEvidence` commit pin in `cpmm-active-window.ts` |
+| `backend/src/scripts/cpmm-pool-observation.ts` & `cpmm-active-window.ts` | Refresh `CPMM_OBSERVATION_COMPONENT_VERSIONS` & `CPMM_ACTIVE_WINDOW_COMPOSITION_COMPONENT_VERSIONS`, support opt-in `V2` profile                               | Pin self-check (`CL12` git commit verification)                |
+
+---
+
+## 5. Required Test Matrix (Offline Synthetic Only)
+
+| Suite File                                                                                                  | Required Coverage Cases                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ----------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `backend/src/candidate-scanner/CpmmPoolConnectionOwner.test.ts`                                             | **Queue overflow**: `4` active + `8` queued succeeds & drains cleanly; `13th` concurrent arrival (`9th` queued) -> `PROCESSING_OVERFLOW:QUEUE_FULL`, `9` retained (`maxRetainedUnprocessed = 16`, `dropped = 0`), queue-disabled V1 overflows on `5th`. **Exact expiry**: `now === enqueueAt + 20_000` and delayed timer `now > expiry` with zero messages/HTTP completions -> `QUEUE_WAIT_TIMEOUT`, deadline never reset. **Stalled work**: held `getTransaction` forces autonomous expiry via `armWake`. **Normal drain**: `OBSERVATION_COMPLETED` keeps intake closed (`framesAfterIntake` blocked), pumps queued items inside `drainMs` to `COMPLETED`, expires cleanly at `drainDeadlineMs`. **Cancellation / abort**: `AbortSignal`, `session.stop()`, `EPOCH_OWNERSHIP_LOST`, `CLOCK_INVALID` stop dequeueing and abandon FIFO queue explicitly. **Reentrancy & exceptions**: sync throw & async reject on dequeued `ledger.account()`, recursive settlement mutating transport/closing collector preserve conservation. **Duplicates & failed-tx**: duplicate signatures and `err !== null` frames stay FIFO with original `receivedAtMs`, reach `ledger.account()` without pre-filtering. **Retention exhaustion**: adversarial small `maxRetainedUnprocessed` increments `dropped` & `UNPROCESSED_ENVELOPES`. |
+| `backend/src/scripts/cpmm-pool-observation-run.test.ts`                                                     | Baseline `cpmm-active-window-02` burst reproduces under `V1` (`OUTSTANDING_LIMIT`) and completes cleanly under opt-in `V2` (`4` active + `8` queued, `2,500 ms` pacing, `<= 22` tx / `<= 30` HTTP), preserving schema `5` conservation; rejects queued config missing `maxRetainedUnprocessed >= maxQueued + 1`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `backend/src/scripts/cpmm-pool-observation-evidence.test.ts`                                                | Schema `5` reproduces valid queued conservation, rejects malformed/dropped/miscounted `handoff.queue`, and re-verifies existing schemas `1–4` (`cpmm-observation-03`, `04`, `cpmm-active-window-01`, `02`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `backend/src/scripts/cpmm-active-window-composition.test.ts` & `cpmm-active-window-result-evidence.test.ts` | Refuses `READY` if `queued > 0` or `outstanding > 0` at actual `D`; detects decision-state contradictions (`OWNER_NOT_QUIESCENT`, `QUEUE_FRONTIER`, `RECORD_NOT_IN_DECISION_STATE`); preserves historical `version: 1` decision-state verification.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `backend/src/scripts/cpmm-active-window.test.ts`                                                            | Opt-in `V2` CLI plan digest & `--verify` exit codes; `V1` profile SHA-256 `cfbf15f9d5df96de1229c07d219c1f03296055d60369316e7eea3e622638b98f` unchanged; `CL12` component-pin git verification passes after commits.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+
+---
+
+## 6. Proposed Implementation Stages
+
+1. **Stage A — Owner & Recorder Core (`CpmmPoolConnectionOwner.ts`, `CpmmPoolConnectionOwner.test.ts`)**: Implement opt-in FIFO queue, `armWake` expiry, `getReadinessSnapshot()`, explicit unprocessed accounting, and unit test suite with legacy default disabled unchanged. Commit & verify unit tests.
+2. **Stage B — Observation Run & Schema 5 Evidence (`cpmm-pool-observation-run.ts`, `cpmm-pool-observation-evidence.ts`, `cpmm-pool-observation*.test.ts`)**: Wire opt-in queue limits, `ownerStatus()` hook, schema `5` conservation checks, and baseline vs queued integration runs while verifying `V1` and schemas `1–4` stay unchanged.
+3. **Stage C — Active-Window Composition & Result Verification (`cpmm-active-window-composition.ts`, `cpmm-active-window-result-evidence.ts`, `cpmm-active-window.ts`, tests)**: Add `PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2`, boundary readiness check at `D`, `version: 2` decision-state verifier checks, and refresh component pins so CLI + `CL12` + full historical bundle verification pass offline.
