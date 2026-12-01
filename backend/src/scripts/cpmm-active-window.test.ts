@@ -769,6 +769,36 @@ const decisionOf = (h: Harness, r: CpmmActiveWindowCliResult): Doc =>
   readDoc(path.join(h.root, verifyArgs(h, r)[1]!), CPMM_ACTIVE_WINDOW_RESULT_FILES.decisionState)
     .state as Doc;
 
+/** Rehash a copy so verification tests semantics rather than a failed file hash. */
+function alteredResultArgs(
+  h: Harness,
+  r: CpmmActiveWindowCliResult,
+  label: string,
+  edits: Record<string, (doc: Doc) => void>,
+): string[] {
+  const args = verifyArgs(h, r);
+  const dir = path.join(h.root, args[1]!);
+  const copy = `${dir}-${label}`;
+  cpSync(dir, copy, { recursive: true });
+  const manifestFile = CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest;
+  const manifest = readDoc(copy, manifestFile);
+  for (const [file, edit] of Object.entries(edits)) {
+    if (file === manifestFile) {
+      edit(manifest);
+      continue;
+    }
+    const doc = readDoc(copy, file);
+    edit(doc);
+    const text = `${JSON.stringify(doc, null, 2)}\n`;
+    writeFileSync(path.join(copy, file), text);
+    const entry = (manifest.files as Doc[]).find((f) => f.path === file)!;
+    Object.assign(entry, { sha256: sha(text), bytes: Buffer.byteLength(text) });
+  }
+  writeFileSync(path.join(copy, manifestFile), `${JSON.stringify(manifest, null, 2)}\n`);
+  args[1] = path.relative(h.root, copy);
+  return args;
+}
+
 describe("V2 offline rehearsal (real CLI, synthetic transports)", () => {
   it("V2R00: the dry-run advertises the exact rehearsed profile", async () => {
     const h = harness({});
@@ -869,25 +899,13 @@ describe("V2 offline rehearsal (real CLI, synthetic transports)", () => {
       Object.values(CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS),
     );
 
-    // Rehash the copy so this tests semantics against the bound source, not a failed file hash.
-    const dir = path.join(h.root, args[1]!);
-    const copy = `${dir}-contradiction`;
-    cpSync(dir, copy, { recursive: true });
-    const stateFile = CPMM_ACTIVE_WINDOW_RESULT_FILES.decisionState;
-    const doc = readDoc(copy, stateFile);
-    doc.state.ownerQueue.transitionPrefixAsOfDecision[4].queueDepth = 8;
-    const text = `${JSON.stringify(doc, null, 2)}\n`;
-    writeFileSync(path.join(copy, stateFile), text);
-    const manifest = readDoc(copy, CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest);
-    const entry = (manifest.files as Doc[]).find((f) => f.path === stateFile)!;
-    Object.assign(entry, { sha256: sha(text), bytes: Buffer.byteLength(text) });
-    writeFileSync(
-      path.join(copy, CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest),
-      `${JSON.stringify(manifest, null, 2)}\n`,
-    );
-    args[1] = path.relative(h.root, copy);
+    const altered = alteredResultArgs(h, r, "contradiction", {
+      [CPMM_ACTIVE_WINDOW_RESULT_FILES.decisionState]: (doc) => {
+        doc.state.ownerQueue.transitionPrefixAsOfDecision[4].queueDepth = 8;
+      },
+    });
     for (const flags of [[], ["--analysis-credentials"]]) {
-      const contradicted = await runCpmmActiveWindowCli([...args, ...flags], verifyDeps(h).deps);
+      const contradicted = await runCpmmActiveWindowCli([...altered, ...flags], verifyDeps(h).deps);
       expect(contradicted.exitCode).toBe(X.EVIDENCE_NOT_VERIFIED);
       expect(reportOf(contradicted).verifier.status).toBe("DECISION_STATE_INCONSISTENT");
     }
@@ -939,9 +957,8 @@ describe("V2 offline rehearsal (real CLI, synthetic transports)", () => {
     },
   );
 
-  it.each(["burst", "clock"] as const)(
-    "V2R03: %s work at actual D is not erased by later completion",
-    async (kind) => {
+  describe("V2R03: pending at actual D", () => {
+    async function runPending(kind: "burst" | "clock") {
       const deferred =
         kind === "burst"
           ? burst(7, E_REL + 3_000).map((a, i) => ({
@@ -972,6 +989,16 @@ describe("V2 offline rehearsal (real CLI, synthetic transports)", () => {
         {},
         "v2",
       );
+      return { h, r, clockAdmission };
+    }
+
+    let pendingBurst: Awaited<ReturnType<typeof runPending>>;
+    beforeAll(async () => {
+      pendingBurst = await runPending("burst");
+    });
+    const files = CPMM_ACTIVE_WINDOW_RESULT_FILES;
+    it.each(["burst", "clock"] as const)("%s seals a consistent refusal", async (kind) => {
+      const { h, r, clockAdmission } = kind === "burst" ? pendingBurst : await runPending("clock");
       const state = decisionOf(h, r);
       const d = state.decisionTimeMs as number;
       expect(state.readiness.kind).toBe("FRESHNESS_DEADLINE");
@@ -992,27 +1019,111 @@ describe("V2 offline rehearsal (real CLI, synthetic transports)", () => {
           (t) => t.kind === "ACCOUNT_SETTLED" && t.atMs > d,
         ),
       ).toBe(true);
-      // Characterization for the review packet: an honestly recorded refusal is
-      // sealed, but the result verifier classifies the decision as inconsistent.
-      expect(r.exitCode).toBe(X.EVIDENCE_NOT_VERIFIED);
+      const args = verifyArgs(h, r);
+      expect(readDoc(path.join(h.root, args[1]!), files.manifest).outcome).toBe("DECIDED_REFUSED");
+      expect(ownerOf(h, r).connectionRunClean).toBe(true);
+      const refusals = ["OWNER_NOT_QUIESCENT", "COMPLETED_AFTER_DECISION"];
+      expect(r.exitCode).toBe(X.OK);
       expect(reportOf(r)).toMatchObject({
-        outcome: "EVIDENCE_NOT_VERIFIED",
-        firstFailure: { phase: "RESULT", code: "RESULT_DECISION_STATE_INCONSISTENT" },
-        resultBundle: { sealed: true, verification: "DECISION_STATE_INCONSISTENT" },
-        verifiedAfterCapture: { paperOnlyFlowEligible: "NOT_VERIFIED", counts: null },
+        outcome: "DECIDED_REFUSED",
+        firstFailure: { phase: "VERIFICATION", code: "COMPLETED_AFTER_DECISION" },
+        runtime: { run: { status: "SUCCEEDED" } },
+        resultBundle: { sealed: true, verification: "VERIFIED", verificationCodes: [] },
+        verifiedAfterCapture: {
+          paperOnlyFlowEligible: false,
+          counts: null,
+          refusals: expect.arrayContaining(refusals),
+        },
       });
       const verified = await runCpmmActiveWindowCli(
-        [...verifyArgs(h, r), "--analysis-credentials"],
+        [...args, "--analysis-credentials"],
         verifyDeps(h).deps,
       );
-      expect(verified.exitCode).toBe(X.EVIDENCE_NOT_VERIFIED);
+      expect(verified.exitCode).toBe(X.OK);
       expect(reportOf(verified).verifier).toMatchObject({
-        status: "DECISION_STATE_INCONSISTENT",
+        status: "VERIFIED",
         outcome: "DECIDED_REFUSED",
-        codes: ["COMPLETED_AFTER_DECISION", "OWNER_NOT_QUIESCENT"],
+        codes: [],
       });
-    },
-  );
+      expect(reportOf(verified).verifiedAfterCapture).toMatchObject({
+        decisionStateChecks: "CONSISTENT",
+        paperFlowEligibleAsOfDecision: false,
+        counts: null,
+        refusals: expect.arrayContaining(refusals),
+      });
+      const limited = await runCpmmActiveWindowCli(args, verifyDeps(h).deps);
+      expect(limited.exitCode).toBe(X.EVIDENCE_LIMITED);
+      expect(reportOf(limited)).toMatchObject({
+        verifier: {
+          status: "ANALYSIS_UNAVAILABLE",
+          outcome: "DECIDED_REFUSED",
+          codes: ["ANALYSIS_CREDENTIALS_NOT_SUPPLIED"],
+        },
+        verifiedAfterCapture: "NOT_AVAILABLE",
+      });
+    });
+
+    it.each([
+      [
+        "false READY",
+        "QUEUE_READINESS",
+        (s: Doc) => {
+          s.readiness.kind = "READY";
+        },
+      ],
+      [
+        "altered prefix",
+        "QUEUE_FRONTIER",
+        (s: Doc) => {
+          s.ownerQueue.transitionPrefixAsOfDecision[0].slot++;
+        },
+      ],
+      [
+        "altered counter",
+        "QUEUE_FRONTIER",
+        (s: Doc) => {
+          s.ownerQueue.outstandingAtDecision--;
+        },
+      ],
+      [
+        "altered timestamp",
+        "QUEUE_TRANSITION_TIME",
+        (s: Doc) => {
+          s.ownerQueue.transitionPrefixAsOfDecision[0].atMs = s.decisionTimeMs + 1;
+        },
+      ],
+    ] as const)("rejects %s in either verify mode", async (label, code, edit) => {
+      const { h, r } = pendingBurst;
+      const altered = alteredResultArgs(h, r, label.replaceAll(" ", "-"), {
+        [files.decisionState]: (doc) => edit(doc.state),
+      });
+      for (const flags of [[], ["--analysis-credentials"]]) {
+        const v = await runCpmmActiveWindowCli([...altered, ...flags], verifyDeps(h).deps);
+        expect(v.exitCode).toBe(X.EVIDENCE_NOT_VERIFIED);
+        expect(reportOf(v).verifier.status).toBe("DECISION_STATE_INCONSISTENT");
+        expect(reportOf(v).verifier.codes).toContain(`DECISION_STATE_INCONSISTENT:${code}`);
+      }
+    });
+
+    it("rejects internally aligned eligibility claims in either verify mode", async () => {
+      const { h, r } = pendingBurst;
+      const outcome = "DECIDED_PAPER_FLOW_ELIGIBLE";
+      const counts = { buys: 1, sells: 0, flowRatio: 1, unit: "SWAP_EVENTS" };
+      const claims = alteredResultArgs(h, r, "eligible", {
+        [files.manifest]: (m) => Object.assign(m, { outcome, paperOnlyFlowEligible: true, counts }),
+        [files.lifecycle]: (l) => {
+          l.outcome = outcome;
+        },
+        [files.verified]: (v) => Object.assign(v, { paperFlowEligibleAsOfDecision: true, counts }),
+      });
+      for (const flags of [[], ["--analysis-credentials"]]) {
+        const v = await runCpmmActiveWindowCli([...claims, ...flags], verifyDeps(h).deps);
+        expect(v.exitCode).toBe(X.EVIDENCE_NOT_VERIFIED);
+        expect(reportOf(v).verifier.status).toBe("CLAIMS_INCONSISTENT");
+        expect(reportOf(v).verifier.codes).toContain("OUTCOME_INCONSISTENT");
+      }
+    });
+  });
 
   it("V2R04: transition retention exhausts with duplicate handoffs, without more RPC or proof of readiness", async () => {
     const first = { n: 1, at: 20_000 };

@@ -1281,7 +1281,7 @@ describe("Step 7 CPMM active-window composition (contract C01–C30)", () => {
   });
 
   it("Stage C: queued and active work at D cannot borrow post-D completions", async () => {
-    const { r } = await compose({
+    const { h, r } = await compose({
       over: { limits: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2 },
       arrivals: [
         { n: 1, at: 30_000 },
@@ -1301,10 +1301,19 @@ describe("Step 7 CPMM active-window composition (contract C01–C30)", () => {
     if (state?.version !== 2) throw new Error("missing queue decision");
     expect(state.ownerQueue.outstandingAtDecision).toBeGreaterThan(0);
     expect(state.ownerQueue.queuedAtDecision).toBeGreaterThan(0);
-    expect(r.paperOnlyFlowEligible).toBe(false);
-    expect(r.verifiedAfterCapture!.decisionStateChecks!.failures).toEqual(
-      expect.arrayContaining(["OWNER_NOT_QUIESCENT", "COMPLETED_AFTER_DECISION"]),
-    );
+    expect(r).toMatchObject({
+      outcome: "DECIDED_REFUSED",
+      paperOnlyFlowEligible: false,
+      counts: null,
+      verifiedAfterCapture: {
+        decisionStateChecks: {
+          status: "CONSISTENT",
+          failures: [],
+          eligibilityBlockers: ["COMPLETED_AFTER_DECISION", "OWNER_NOT_QUIESCENT"],
+        },
+      },
+    });
+    expect(verifyResult(h, r).status).toBe("VERIFIED");
   });
 
   it("Stage C: work admitted synchronously by the decision clock is captured at D", async () => {
@@ -1330,7 +1339,11 @@ describe("Step 7 CPMM active-window composition (contract C01–C30)", () => {
       ownerQueue: { outstandingAtDecision: 1 },
     });
     expect(r.paperOnlyFlowEligible).toBe(false);
-    expect(r.verifiedAfterCapture!.decisionStateChecks!.failures).toContain("OWNER_NOT_QUIESCENT");
+    expect(r.verifiedAfterCapture!.decisionStateChecks).toMatchObject({
+      status: "CONSISTENT",
+      failures: [],
+      eligibilityBlockers: expect.arrayContaining(["OWNER_NOT_QUIESCENT"]),
+    });
   });
 
   it("Stage C: overflow, expiry and cancellation cannot yield a decision", async () => {

@@ -792,13 +792,15 @@ function verifyObservationRole(
 
 export interface CpmmDecisionStateChecks {
   readonly status: "CONSISTENT" | "INCONSISTENT";
-  /** Fixed codes, sorted. */
+  /** Evidence contradictions or insufficient proof, sorted. */
   readonly failures: readonly string[];
   /** Information only: the interval the sealed evidence constrains the decision time to. */
   readonly consistentDecisionInterval: {
     readonly lowerMs: number;
     readonly upperMs: number | null;
   };
+  /** V2 only, when the recorded cut establishes a reason not to grant eligibility. */
+  readonly eligibilityBlockers?: readonly string[];
 }
 
 const DISPATCH_FIELDS = [
@@ -818,6 +820,7 @@ function checkDecisionQueue(
   obs: unknown,
   D: number,
   fail: Set<string>,
+  block: Set<string>,
   lower: (t: unknown) => void,
   upper: (t: unknown) => void,
 ): ReadonlySet<unknown> {
@@ -911,7 +914,7 @@ function checkDecisionQueue(
       const kind = own(t, "kind");
       const id = own(t, "notificationSequence");
       if (kind === "ACCOUNT_SETTLED" && (active.has(id) || queued.has(id)))
-        fail.add("COMPLETED_AFTER_DECISION");
+        block.add("COMPLETED_AFTER_DECISION");
       if (
         proofAvailable &&
         (kind === "DIRECT_ACCOUNT_START" || kind === "DEQUEUED_ACCOUNT_START")
@@ -927,7 +930,7 @@ function checkDecisionQueue(
     own(q, "outstandingAtDecision") !== 0 ||
     own(q, "queuedAtDecision") !== 0 ||
     arr(own(state, "ledgerRecords")).some((r) => own(r, "disposition") === "PENDING");
-  if (pending) fail.add("OWNER_NOT_QUIESCENT");
+  if (pending) block.add("OWNER_NOT_QUIESCENT");
   const readiness = get(state, "readiness", "kind");
   if (
     (readiness !== "READY" && readiness !== "FRESHNESS_DEADLINE") ||
@@ -947,6 +950,7 @@ export function checkCpmmActiveWindowDecisionState(
   matched: readonly string[],
 ): CpmmDecisionStateChecks {
   const fail = new Set<string>();
+  const block = new Set<string>();
   let lowerMs = 0;
   let upperMs: number | null = null;
   const lower = (t: unknown) => {
@@ -966,7 +970,7 @@ export function checkCpmmActiveWindowDecisionState(
     }
     const obs = own(loaded, "observation");
     const epoch = own(obs, "epoch");
-    const laterStarts = checkDecisionQueue(state, obs, D, fail, lower, upper);
+    const laterStarts = checkDecisionQueue(state, obs, D, fail, block, lower, upper);
     // 2-4. The session window.
     const sealed = arr(own(obs, "sessionWindow")).filter(isRec);
     const W0 = own(state, "observationLedgerStart");
@@ -1119,6 +1123,7 @@ export function checkCpmmActiveWindowDecisionState(
     status: fail.size === 0 ? "CONSISTENT" : "INCONSISTENT",
     failures: [...fail].sort(),
     consistentDecisionInterval: { lowerMs, upperMs },
+    ...(block.size > 0 ? { eligibilityBlockers: [...block].sort() } : {}),
   };
 }
 
@@ -1245,6 +1250,10 @@ export function computeCpmmActiveWindowVerification(input: CpmmActiveWindowVerif
   let stateChecks: CpmmDecisionStateChecks | null = null;
   let eligible = false;
   let counts: unknown = null;
+  const recordDecisionChecks = (checks: CpmmDecisionStateChecks): void => {
+    for (const f of checks.failures) refusals.add(f);
+    for (const b of checks.eligibilityBlockers ?? []) refusals.add(b);
+  };
   const checkQueueWithoutAnalysis =
     notEvaluated === "ANALYSIS_CREDENTIALS_NOT_SUPPLIED" &&
     (queueEvidence || own(input.decisionState, "version") === 2);
@@ -1267,7 +1276,7 @@ export function computeCpmmActiveWindowVerification(input: CpmmActiveWindowVerif
       }
       if (checkQueueWithoutAnalysis) {
         stateChecks = checkCpmmActiveWindowDecisionState(input.decisionState, loaded, []);
-        for (const f of stateChecks.failures) refusals.add(f);
+        recordDecisionChecks(stateChecks);
       } else {
         const rec = evaluateCpmmWindowReconciliation(loaded, { decisionTimeMs: D as number });
         const events = readCpmmObservationTransactionEvents(dir("OBSERVATION")!, {
@@ -1287,7 +1296,7 @@ export function computeCpmmActiveWindowVerification(input: CpmmActiveWindowVerif
         );
         stateChecks = checkCpmmActiveWindowDecisionState(input.decisionState, loaded, matched);
         for (const r of flow.refusals) refusals.add(r);
-        for (const f of stateChecks.failures) refusals.add(f);
+        recordDecisionChecks(stateChecks);
         if (flow.status !== "PAPER_FLOW_ELIGIBLE") refusals.add("PAPER_FLOW_REFUSED");
         eligible = refusals.size === 0 && flow.markers.paperOnlyFlowEligible === true;
         counts = eligible ? plain(flow.counts) : null;
@@ -1711,6 +1720,16 @@ export function verifyCpmmActiveWindowResult(
       [...codes].some((c) => c.startsWith("SOURCE_") || c.startsWith("ROLE_"));
     const claimProblem = (): boolean =>
       [...codes].some((c) => c.startsWith("CLAIM_") || c === "OUTCOME_INCONSISTENT");
+    const sealed = docs[CPMM_ACTIVE_WINDOW_RESULT_FILES.verified];
+    // V2's bound decision evidence can disprove eligibility even without transaction analysis.
+    if (
+      (section.decisionStateChecks?.eligibilityBlockers?.length ?? 0) > 0 &&
+      (outcome === "DECIDED_PAPER_FLOW_ELIGIBLE" ||
+        own(manifest, "paperOnlyFlowEligible") === true ||
+        own(sealed, "paperFlowEligibleAsOfDecision") === true)
+    ) {
+      codes.add("OUTCOME_INCONSISTENT");
+    }
     if (secrets.length === 0) {
       codes.add("ANALYSIS_CREDENTIALS_NOT_SUPPLIED");
       const decisionFailures = section.decisionStateChecks?.failures ?? [];
@@ -1728,7 +1747,6 @@ export function verifyCpmmActiveWindowResult(
         null,
       );
     }
-    const sealed = docs[CPMM_ACTIVE_WINDOW_RESULT_FILES.verified];
     if (JSON.stringify(sealed) !== JSON.stringify(section)) codes.add("RECOMPUTATION_MISMATCH");
     // Eligible counts must equal the recomputation exactly.
     if (

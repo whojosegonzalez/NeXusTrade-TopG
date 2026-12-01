@@ -207,13 +207,18 @@ it("Stage C: a complete frontier without confirmed schema 5 queue proof never ve
     };
     if (status === "STRUCTURALLY_CONSISTENT" && queueProofAvailable) {
       expect(check(decision, l).status).toBe("CONSISTENT");
+      expect(check(decision, l)).not.toHaveProperty("eligibilityBlockers");
       for (const kind of ["READY", "FRESHNESS_DEADLINE"]) {
         const pending = {
           ...decision,
           readiness: { kind, polls: 1 },
           ledgerRecords: [{ ...state().ledgerRecords[0], disposition: "PENDING" }],
         };
-        expect(check(pending, l).failures).toContain("OWNER_NOT_QUIESCENT");
+        expect(checkCpmmActiveWindowDecisionState(pending, l, [])).toMatchObject({
+          status: kind === "READY" ? "INCONSISTENT" : "CONSISTENT",
+          failures: kind === "READY" ? ["DECISION_STATE_INCONSISTENT:QUEUE_READINESS"] : [],
+          eligibilityBlockers: ["OWNER_NOT_QUIESCENT"],
+        });
       }
     } else {
       expect(check(decision, l).failures).toContain(
@@ -221,6 +226,10 @@ it("Stage C: a complete frontier without confirmed schema 5 queue proof never ve
       );
     }
   }
+});
+
+it("keeps the serialized V1 decision check unchanged", () => {
+  expect(Object.keys(check(state()))).toEqual(["status", "failures", "consistentDecisionInterval"]);
 });
 
 describe("Step 7 CPMM active-window result evidence (RE01–RE08)", () => {
