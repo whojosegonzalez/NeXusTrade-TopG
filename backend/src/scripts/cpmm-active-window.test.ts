@@ -1614,10 +1614,27 @@ describe("Step 7 CPMM active-window CLI offline rehearsal (RH01–RH05)", () => 
     expect(satRep.verifiedAfterCapture.paperOnlyFlowEligible).toBe(false);
     expect(satRep.verifiedAfterCapture.counts).toBeNull();
     expect(satRep.runtime.run.status).toBe("SUCCEEDED");
+    expect(satRep.runtime.run.httpAttempts).toBe(29);
     expect(satRep.runtime.run.httpAttempts).toBeLessThanOrEqual(30);
     expect(satRep.runtime.run.webSocketConnections).toBe(1);
+    const acqCalls = hSat.calls.filter((c) => c.method === "getMultipleAccounts");
+    const sigCalls = hSat.calls.filter((c) => c.method === "getSignaturesForAddress");
+    const bootCalls = sigCalls.filter(
+      (c) => !("minContextSlot" in (c.params[1] as Record<string, unknown>)),
+    );
+    const enumPageCalls = sigCalls.filter(
+      (c) => "minContextSlot" in (c.params[1] as Record<string, unknown>),
+    );
     const txCalls = hSat.calls.filter((c) => c.method === "getTransaction");
+    const slotCalls = hSat.calls.filter((c) => c.method === "getSlot");
+    const blockTimeCalls = hSat.calls.filter((c) => c.method === "getBlockTime");
+    expect(acqCalls).toHaveLength(2);
+    expect(bootCalls).toHaveLength(1);
     expect(txCalls).toHaveLength(22);
+    expect(slotCalls).toHaveLength(1);
+    expect(blockTimeCalls).toHaveLength(1);
+    expect(enumPageCalls).toHaveLength(2);
+    expect(hSat.calls).toHaveLength(29);
     const rpcCalls = hSat.calls;
     for (let i = 1; i < rpcCalls.length; i++) {
       expect(rpcCalls[i]!.at - rpcCalls[i - 1]!.at).toBeGreaterThanOrEqual(2_500);
@@ -1725,7 +1742,7 @@ describe("Step 7 CPMM active-window CLI offline rehearsal (RH01–RH05)", () => 
     expect(rep.runtime.run.webSocketConnections).toBe(1);
   });
 
-  it("RH04: HTTP 429 causes zero retries, late activity stops cleanly, and secret-bearing payloads are redacted", async () => {
+  it("RH04: HTTP 429 causes zero retries, late activity stops cleanly, and unread 429 body is never disclosed", async () => {
     const arrivalsLate: Arrival[] = [
       { n: 1, at: 30_000 },
       { n: 2, at: E_REL + 25_000, late: true },
