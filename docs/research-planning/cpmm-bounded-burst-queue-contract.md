@@ -1,6 +1,6 @@
 # Step 7 Contract: Bounded Pre-Handoff Burst Queue (`CpmmPoolConnectionOwner`)
 
-**Status**: **Implementation-ready design contract** (prepared at `cpmm-active-window-02` post-review; **no runtime code changed, no live execution or operator packet authorized**).
+**Status**: **Stage A implemented offline on `codex/step7-bounded-queue-owner`** (branched from `c79ca5466fc32fe00640bdb6f47c27bb17743643`; `CpmmPoolConnectionOwner.ts` + `CpmmPoolConnectionOwner.test.ts` updated with opt-in FIFO queue disabled by default; run-core, evidence schemas, composition profiles, CLI selectors, and component pins left untouched for Stages B–C; **no live execution or operator packet authorized**).
 
 ---
 
@@ -63,35 +63,47 @@ Distinguish normal draining from abnormal termination cleanly:
 ### 3.3 Decision Readiness & Snapshot Consistency (`D`)
 
 - **Read-only owner accessor**:
-  - `CpmmPoolConnectionOwner.getReadinessSnapshot(): CpmmOwnerReadinessSnapshot` returns a frozen plain snapshot (`outstanding`, `queued`, `maxQueueDepthObserved`, `enqueued`, `dequeued`, `queueTimeout`, `queueAborted`, `intakeStopped`, `terminalCause`).
-  - Wired via `cpmm-pool-observation-run.ts` (`startDuringObservation` / `CpmmRunDuringObservationContext.ownerStatus()`). (When running standalone observation CLI without composition, unused).
-- **Checking readiness at the actual decision boundary `D`**:
-  - During Phase 6 polling in `cpmm-active-window-composition.ts`, `poll` checks:
-    `ownerSnap.outstanding === 0 && ownerSnap.queued === 0 && !ledger.records().some(r => r.epoch === epoch && r.disposition === "PENDING")`.
-  - Inside `capture(ctx, er, requestedKind, polls)`: **synchronously after reading `const D = ctx.session.now()`** (and checking clock + open `collector.epochReport`), re-read `const ownerAtD = ctx.ownerStatus()` and `ledger.records()` **before finalizing `readiness.kind`**. If `ownerAtD.queued > 0 || ownerAtD.outstanding > 0 || pendingLedger > 0`, `kind` MUST be `"FRESHNESS_DEADLINE"` (never misreport `"READY"` if a notification arrived between polling and `D`), and readiness refuses `"READY"`.
-- **Decision-state snapshot (`CPMM_ACTIVE_WINDOW_DECISION_STATE` v2) & verifier checks**:
+  - `CpmmPoolConnectionOwner.getReadinessSnapshot(): CpmmOwnerReadinessSnapshot` returns a deeply frozen, side-effect-free plain snapshot **without reading the clock, pumping work, mutating state, or calling transports/collectors/ledgers**: `{ phase, settled, intakeStopped, terminalCause, terminalCode, queueEnabled, envelopesAccepted, activeOutstanding, queued, maxQueuedResolutions, maxQueueDepthObserved, enqueued, directStarts, dequeued, oldestQueuedReceivedAtMs, oldestQueuedAtMs, oldestQueuedExpiresAtMs, accountAttempts, accountThrew, accountRejected, settledCounts, unprocessedTotal, transitionsObserved, transitionsRetainedCount, transitionsDropped, transitionsTruncated, transitionPrefix }`.
+  - Stage B wires `ownerStatus()` into `CpmmRunDuringObservationContext` in `cpmm-pool-observation-run.ts` (deferred from Stage A).
+- **Checking readiness at the actual decision boundary `D` (Stage B/C contract)**:
+  - During Phase 6 polling in `cpmm-active-window-composition.ts`, `poll` checks `ownerSnap.activeOutstanding === 0 && ownerSnap.queued === 0 && !ledger.records().some(r => r.epoch === epoch && r.disposition === "PENDING")`.
+  - Inside `capture(ctx, er, requestedKind, polls)`: **synchronously after reading `const D = ctx.session.now()`** (and checking clock + open `collector.epochReport`, with zero `await` in between), re-read `const ownerAtD = ctx.ownerStatus()` and `ledger.records()`. If `ownerAtD.queued > 0 || ownerAtD.activeOutstanding > 0 || pendingLedger > 0`, `readiness.kind` MUST be `"FRESHNESS_DEADLINE"` (and pending owner/ledger work prevents paper-flow eligibility regardless of what readiness label was written).
+- **Decision-state snapshot (`CPMM_ACTIVE_WINDOW_DECISION_STATE` v2) & verifier checks (Stage B/C contract)**:
   - Version `1` remains untouched for queue-disabled / historical runs.
-  - When queue is enabled, snapshot carries `version: 2` and `ownerQueue`:
-    `{ outstandingAtDecision, queuedAtDecision, enqueuedAsOfDecision, dequeuedAsOfDecision, queueTimeoutAsOfDecision, queueAbortedAsOfDecision }`.
-  - Sealed `owner-report.json` carries `handoff.queue` (summary metrics + bounded queue transition log `dequeueTransitions` up to `maxRetainedQueueTransitions`, e.g., `24`).
-  - `checkCpmmActiveWindowDecisionState` (for `version === 2`):
-    - If `readiness.kind === "READY"` and (`ownerQueue.queuedAtDecision !== 0 || ownerQueue.outstandingAtDecision !== 0`), add `DECISION_STATE_INCONSISTENT:OWNER_NOT_QUIESCENT`.
-    - Cross-check `enqueuedAsOfDecision <= sealed.handoff.queue.enqueued`, `dequeuedAsOfDecision <= sealed.handoff.queue.dequeued`, and verify that every sealed queued arrival with `receivedAtMs < D` was either accounted in `ledgerRecords` as of `D` (settled/present at `D`) or accounted in sealed transitions AFTER `D` (`dequeuedAtMs >= D`), catching `DECISION_STATE_INCONSISTENT:QUEUE_FRONTIER` / `RECORD_NOT_IN_DECISION_STATE`.
+  - When queue is enabled, Stage B/C snapshot captures `version: 2` and `ownerQueue`:
+    `{ outstandingAtDecision, queuedAtDecision, enqueuedAsOfDecision, directStartsAsOfDecision, dequeuedAsOfDecision, lastTransitionSeqAsOfDecision, transitionsTruncatedAtDecision, transitionPrefixAsOfDecision }`.
+  - Sealed `owner-report.json` carries `handoff.queue` (summary metrics, concrete `maxRetainedTransitions` bound of `128` for V2, `transitionsObserved`, `transitionsRetainedCount`, `transitionsDropped`, `transitionsComplete`, `frontierComplete`, and bounded `transitions`).
+  - `checkCpmmActiveWindowDecisionState` (for `version === 2` in Stage C):
+    1. **Exact transition prefix check at `D`**: Verify `transitionPrefixAsOfDecision` equals `sealed.handoff.queue.transitions.slice(0, lastTransitionSeqAsOfDecision)` field-for-field (`seq`, `kind`, `frameSequence`, `notificationSequence`, `signature`, `slot`, `receivedAtMs`, `atMs`), all prefix transitions satisfy `atMs <= D`, all sealed suffix entries (`seq > lastTransitionSeqAsOfDecision`) satisfy `atMs >= D`, and no truncation occurred (`sealed.handoff.queue.transitionsComplete === true && transitionsTruncatedAtDecision === false && frontierComplete === true`; otherwise refuse with `DECISION_STATE_INCONSISTENT:QUEUE_TRANSITION_TRUNCATED`).
+    2. **Pending work blocks eligibility regardless of readiness label**: Reject eligibility (`OWNER_NOT_QUIESCENT` / `COMPLETED_AFTER_DECISION`) whenever `outstandingAtDecision > 0`, `queuedAtDecision > 0`, any ledger record at `D` is `PENDING`, any transition in the prefix is an unsettled `ENQUEUED`/`DIRECT_ACCOUNT_START`/`DEQUEUED_ACCOUNT_START` lacking `ACCOUNT_SETTLED` with `atMs <= D`, or `readiness.kind === "READY"` disagrees with pending counts.
+    3. **Post-`D` completions never retroactively establish earlier readiness**: Any operation admitted before/at `D` whose `ACCOUNT_SETTLED` transition carries `atMs > D` confirms work remained unsettled at `D` and blocks readiness/eligibility as of `D`.
 
-### 3.4 Disjoint Accounting, Order, Failures, Duplicates & Bounded Retention
+### 3.4 Disjoint Accounting, Order, Failures, Duplicates, Transition Log & Bounded Retention
 
+- **Concrete transition-log bound (`maxRetainedTransitions = 128` for V2)**:
+  - When queue mode is enabled (`pendingQueue` option provided with positive safe integer `maxRetainedTransitions`), `CpmmPoolConnectionOwner` records an immutable transition entry for every owner/queue transition, carrying a strictly monotonic `seq` (`1, 2, 3, ...`, incremented for every emitted event even past retention capacity) and stable identity (`frameSequence`, `notificationSequence`, `signature`, `slot`, `receivedAtMs`, `atMs`):
+    - `ENQUEUED` (`queuedAtMs`, `expiresAtMs`, `queueDepth`)
+    - `DIRECT_ACCOUNT_START` (`queueDepth: 0`)
+    - `DEQUEUED_ACCOUNT_START` (`queuedAtMs`, `waitMs`, `queueDepthAfter`)
+    - `ACCOUNT_SETTLED` (`outcome`: `"RECORDED" | "DUPLICATE" | "INVALID" | "CAPACITY_REFUSED"`, `disposition`, `queued`)
+    - `ACCOUNT_THREW` (`queued`)
+    - `ACCOUNT_REJECTED` (`queued`)
+    - `ABANDONED` (`reason`: `"CAPACITY" | "INTAKE_STOPPED" | "OWNERSHIP_LOST" | "QUEUE_TIMEOUT" | "QUEUE_ABORTED" | "QUEUE_DRAIN_EXPIRED"`, `queuedAtMs`, `waitMs`)
+- **Truthful retention exhaustion (transitions & unprocessed)**:
+  - If `transitions.length >= maxRetainedTransitions`, stop appending transitions, increment `transitionsDropped`, set `transitionsComplete = false` and `frontierComplete = false`, and append uncertainty `"QUEUE_TRANSITION_TRUNCATED"`.
+  - If `retained.length >= maxRetainedUnprocessed`, stop appending unprocessed records, increment `unprocessed.dropped`, set `frontierComplete = false`, and append `"UNPROCESSED_ENVELOPES"`.
+  - Downstream stages MUST NEVER claim a complete transition frontier or complete unprocessed retention whenever `transitionsDropped > 0` or `unprocessed.dropped > 0`.
 - **Exact disjoint partition of `envelopesAccepted`**:
-  Every envelope classified `"NOTIFICATION_ACCEPTED"` increments `envelopesAccepted` once and occupies **at most one** live or terminal state:
+  Every envelope classified `"NOTIFICATION_ACCEPTED"` increments `envelopesAccepted` once and occupies **exactly one** live or terminal state:
   - Live non-terminal states: `pendingQueue.length` (queued pre-handoff) or `activeOutstanding` (`ledger.account()` in flight).
   - Terminal ledger-called (`accountAttempts`): `accountThrew` (sync throw) | `accountRejected` (Promise reject) | `settled.recorded` (`INGESTED` | `INGESTION_INCOMPLETE` | `POLICY_PENDING` | `UNRESOLVED`) | `settled.duplicate` | `settled.invalid` | `settled.capacityRefused`.
   - Terminal pre-handoff unprocessed (`unprocessedTotal`): `capacity` | `intakeStopped` | `ownershipLost` | `queueTimeout` | `queueAborted` | `queueDrainExpired`.
   - **Conservation invariant**:
-    - At any moment cleanly drained/settled: `envelopesAccepted === accountAttempts + unprocessedTotal` (plus `0` queued, `0` active), where `accountAttempts === accountThrew + accountRejected + settled.recorded + settled.duplicate + settled.invalid + settled.capacityRefused + outstandingAtSettlement`.
+    - Throughout and at settlement: `envelopesAccepted === pendingQueue.length + accountAttempts + unprocessedTotal`, where `accountAttempts === activeOutstanding + accountThrew + accountRejected + settled.recorded + settled.duplicate + settled.invalid + settled.capacityRefused`.
 - **Preservation of FIFO, `receivedAtMs`, duplicates & failed transactions**:
-  - No deduplication and no error filtering occurs inside `CpmmPoolConnectionOwner`'s queue. Duplicate signatures and `err !== null` frames enter FIFO strictly in arrival order, preserving original `frameSequence`, `signature`, `slot`, and `receivedAtMs`, then flow through `ledger.account()` -> `adapter` -> `PaperRequestSession` identically to unqueued arrivals (`settled.duplicate`, `notifiedTransactionError`, `blockingFrames` preserved accurately).
-- **Retention sizing (`>= 9`) & truthful exhaustion**:
-  - A full `8`-entry queue plus the `9th` overflowing arrival (`PROCESSING_OVERFLOW:QUEUE_FULL`) yields up to `9` simultaneous unprocessed records. Therefore, queued profiles MUST enforce `maxRetainedUnprocessed >= maxQueuedResolutions + 1` (profile `V2` sets **`maxRetainedUnprocessed = 16`**).
-  - If `this.retained.length >= this.limits.maxRetainedUnprocessed`, stop appending, increment `unprocessed.dropped` (`>= 1`), record `UNPROCESSED_ENVELOPES`, and fail retention/replayability checks cleanly (`replayableCaptureEstablished = false`); never silently drop or misreport `dropped: 0`.
+  - No deduplication and no error filtering occurs inside `CpmmPoolConnectionOwner`'s queue. Duplicate signatures and `err !== null` frames enter FIFO strictly in arrival order, preserving original `frameSequence`, `notification.sequence`, `signature`, `slot`, and `receivedAtMs`, then flow through `ledger.account()` -> `adapter` -> `PaperRequestSession` identically to unqueued arrivals (`settled.duplicate`, `notifiedTransactionError`, `blockingFrames` preserved accurately).
+- **Unprocessed retention sizing (`>= 9`)**:
+  - A full `8`-entry queue plus the `9th` overflowing arrival (`PROCESSING_OVERFLOW:QUEUE_FULL`) produces `9` simultaneous unprocessed records. Therefore, queued configurations enforce `limits.maxRetainedUnprocessed >= pendingQueue.maxQueuedResolutions + 1` at owner construction (V2 sets `maxRetainedUnprocessed = 16`).
 
 ### 3.5 Budget Enforcement Separation (Adapter `22` vs Session `30`)
 
@@ -142,6 +154,6 @@ Distinguish normal draining from abnormal termination cleanly:
 
 ## 6. Proposed Implementation Stages
 
-1. **Stage A — Owner & Recorder Core (`CpmmPoolConnectionOwner.ts`, `CpmmPoolConnectionOwner.test.ts`)**: Implement opt-in FIFO queue, `armWake` expiry, `getReadinessSnapshot()`, explicit unprocessed accounting, and unit test suite with legacy default disabled unchanged. Commit & verify unit tests.
+1. **Stage A — Owner & Recorder Core (`CpmmPoolConnectionOwner.ts`, `CpmmPoolConnectionOwner.test.ts`) — _Complete on `codex/step7-bounded-queue-owner`_**: Opt-in FIFO queue (`pendingQueue`), autonomous `armWake` expiry, side-effect-free `getReadinessSnapshot()`, explicit unprocessed accounting (`CAPACITY`, `INTAKE_STOPPED`, `OWNERSHIP_LOST`, `QUEUE_TIMEOUT`, `QUEUE_ABORTED`, `QUEUE_DRAIN_EXPIRED`), legacy default disabled unchanged (`"queue" in report.handoff === false`), and `64`-test offline unit suite (`O1`–`O38f` + `Q1`–`Q9`) verified (`hasLostOwnership()` aligned with `checkOwnership()` so unrecorded-rejection counter inconsistency never wedges queue drain). Note: committing Stage A makes `CPMM_OBSERVATION_COMPONENT_VERSIONS.owner` stale relative to the new owner commit until Stage C refreshes pins.
 2. **Stage B — Observation Run & Schema 5 Evidence (`cpmm-pool-observation-run.ts`, `cpmm-pool-observation-evidence.ts`, `cpmm-pool-observation*.test.ts`)**: Wire opt-in queue limits, `ownerStatus()` hook, schema `5` conservation checks, and baseline vs queued integration runs while verifying `V1` and schemas `1–4` stay unchanged.
 3. **Stage C — Active-Window Composition & Result Verification (`cpmm-active-window-composition.ts`, `cpmm-active-window-result-evidence.ts`, `cpmm-active-window.ts`, tests)**: Add `PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2`, boundary readiness check at `D`, `version: 2` decision-state verifier checks, and refresh component pins so CLI + `CL12` + full historical bundle verification pass offline.

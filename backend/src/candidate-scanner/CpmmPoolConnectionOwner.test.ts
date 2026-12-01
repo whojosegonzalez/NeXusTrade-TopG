@@ -22,6 +22,8 @@ import {
   CpmmPoolConnectionOwner,
   type CpmmConnectionOwnerLimits,
   type CpmmConnectionRunReport,
+  type CpmmOwnerPendingQueueOptions,
+  type CpmmOwnerReadinessSnapshot,
   type CpmmOwnerTransport,
 } from "./CpmmPoolConnectionOwner.js";
 import {
@@ -540,6 +542,7 @@ interface Env {
 
 interface EnvOptions {
   limits?: Partial<CpmmConnectionOwnerLimits>;
+  pendingQueue?: CpmmOwnerPendingQueueOptions;
   collectorLimits?: Partial<CpmmCollectorLimits>;
   fake?: FakeOptions;
   factory?: (e: Env) => unknown;
@@ -547,6 +550,7 @@ interface EnvOptions {
   collectorBinding?: CpmmAdapterBinding;
   ledgerWrap?: (real: CpmmResolutionAccountingLedger, e: Env) => unknown;
   lifetimeMs?: number;
+  requestTimeoutMs?: number;
   noOpen?: boolean;
   ignoreClear?: boolean;
   /** The tracker reads the advancing virtual clock instead of a fixed instant. */
@@ -591,7 +595,7 @@ function env(o: EnvOptions = {}): Env {
     limits: {
       lifetimeMs: o.lifetimeMs ?? 600_000,
       maxHttpAttempts: 40,
-      requestTimeoutMs: 10_000,
+      requestTimeoutMs: o.requestTimeoutMs ?? 10_000,
       lanes: {
         SOLANA_RPC: lane(40, 2_500, 200_000),
         RUGCHECK: lane(0, 1, 1),
@@ -701,6 +705,7 @@ function env(o: EnvOptions = {}): Env {
     subscribeRequestId: SUB_REQ,
     unsubscribeRequestId: UNSUB_REQ,
     limits: { ...OWNER_LIMITS, ...o.limits },
+    ...(o.pendingQueue ? { pendingQueue: o.pendingQueue } : {}),
   });
   return e;
 }
@@ -754,7 +759,12 @@ function expectConserved(e: Env, r: CpmmConnectionRunReport): void {
     expect(e.collector.counters().frames).toBe(i.passedToCollector);
     expect(h.envelopesAccepted).toBe(r.collector.notificationsAccepted);
   }
-  const unprocessed = u.capacity + u.intakeStopped + u.ownershipLost;
+  const qU = h.queue
+    ? h.queue.unprocessed.queueTimeout +
+      h.queue.unprocessed.queueAborted +
+      h.queue.unprocessed.queueDrainExpired
+    : 0;
+  const unprocessed = u.capacity + u.intakeStopped + u.ownershipLost + qU;
   expect(h.envelopesAccepted).toBe(unprocessed + h.accountAttempts);
   expect(h.accountAttempts).toBe(
     h.accountThrew +
@@ -766,6 +776,26 @@ function expectConserved(e: Env, r: CpmmConnectionRunReport): void {
       h.outstandingAtSettlement,
   );
   expect(u.retained.length + u.dropped).toBe(unprocessed);
+  if (h.queue) {
+    expect(h.queue.enabled).toBe(true);
+    expect(h.queue.pendingAtSettlement).toBe(0);
+    expect(h.queue.directStarts + h.queue.dequeued).toBe(h.accountAttempts);
+    expect(h.queue.transitionsRetainedCount).toBe(h.queue.transitions.length);
+    expect(h.queue.transitionsObserved).toBe(
+      h.queue.transitionsRetainedCount + h.queue.transitionsDropped,
+    );
+    expect(h.queue.transitionsComplete).toBe(h.queue.transitionsDropped === 0);
+    expect(h.queue.frontierComplete).toBe(
+      h.queue.transitionsDropped === 0 &&
+        u.dropped === 0 &&
+        r.ownership.collectorIntact &&
+        r.ownership.ledgerEpochIntact &&
+        !r.uncertainties.includes("CLOCK_INVALID") &&
+        !r.uncertainties.includes("CLOCK_REGRESSED"),
+    );
+  } else {
+    expect("queue" in h).toBe(false);
+  }
   expect(r.ownership.ledgerExternalOccurrences).toBeGreaterThanOrEqual(0);
   const o = r.outgoing;
   expect(o.applicationFramesReserved).toBeLessThanOrEqual(2);
@@ -2564,6 +2594,572 @@ describe("CPMM pool connection owner (synthetic, offline)", () => {
     expect(JSON.stringify(r)).toBe(snapshot);
     expect(JSON.stringify(await e.owner.run())).toBe(snapshot);
     expect(e.owner.lateEvents()).toMatchObject({ abort: 0, sessionStop: 1, message: 0 });
+  });
+});
+
+describe("CPMM pool connection owner pending queue (Stage A, synthetic, offline)", () => {
+  const QUEUE_V2: CpmmOwnerPendingQueueOptions = {
+    maxQueuedResolutions: 8,
+    maxQueueWaitMs: 20_000,
+    maxRetainedTransitions: 128,
+  };
+  const QUEUE_LIMITS = { maxRetainedUnprocessed: 9 };
+
+  it("Q1: validates opt-in options/retention bounds, keeps snapshots pure, and preserves legacy disabled shape", async () => {
+    const e = env();
+    const base = () => ({
+      session: e.session,
+      collector: e.collector,
+      ledger: e.ledger,
+      binding: e.adapter.getBinding(),
+      transportFactory: () => new FakeTransport(),
+      timers: e.timers,
+      epoch: 1,
+      subscribeRequestId: SUB_REQ,
+      unsubscribeRequestId: UNSUB_REQ,
+      limits: { ...OWNER_LIMITS, ...QUEUE_LIMITS },
+    });
+    const badQueue: [Record<string, unknown>, RegExp][] = [
+      [{ pendingQueue: {} }, /pendingQueue must be exactly/],
+      [{ pendingQueue: { ...QUEUE_V2, extra: 1 } }, /pendingQueue must be exactly/],
+      [{ pendingQueue: { ...QUEUE_V2, maxQueuedResolutions: 0 } }, /maxQueuedResolutions/],
+      [{ pendingQueue: { ...QUEUE_V2, maxQueueWaitMs: 1.5 } }, /maxQueueWaitMs/],
+      [{ pendingQueue: { ...QUEUE_V2, maxRetainedTransitions: -1 } }, /maxRetainedTransitions/],
+      [
+        {
+          limits: { ...OWNER_LIMITS, maxRetainedUnprocessed: 8 },
+          pendingQueue: QUEUE_V2,
+        },
+        /maxRetainedUnprocessed must be >= pendingQueue\.maxQueuedResolutions \+ 1/,
+      ],
+    ];
+    for (const [over, re] of badQueue) {
+      expect(
+        () => new CpmmPoolConnectionOwner({ ...base(), ...over } as never),
+        String(re),
+      ).toThrow(re);
+    }
+
+    // Pure initial snapshot reads zero clocks/timers/factories.
+    const spyNow = vi.spyOn(e.session, "now");
+    const timersBefore = e.timerCount();
+    const queuedOwner = new CpmmPoolConnectionOwner({ ...base(), pendingQueue: QUEUE_V2 });
+    const snap0: CpmmOwnerReadinessSnapshot = queuedOwner.getReadinessSnapshot();
+    expectPlainFrozen(snap0);
+    expect(snap0).toMatchObject({
+      phase: "BEFORE_TRANSPORT",
+      settled: false,
+      intakeStopped: false,
+      queueEnabled: true,
+      activeOutstanding: 0,
+      queued: 0,
+      maxQueuedResolutions: 8,
+      transitionsObserved: 0,
+      transitionsTruncated: false,
+    });
+    expect(spyNow).not.toHaveBeenCalled();
+    expect(e.factoryCalls).toBe(0);
+    expect(e.timerCount()).toBe(timersBefore);
+
+    // Queue disabled by default: legacy direct overflow and legacy report shape.
+    const legacy = env({ limits: { maxOutstandingResolutions: 4 } });
+    const p = (await openAndAck(legacy)).p;
+    expect(legacy.owner.getReadinessSnapshot().queueEnabled).toBe(false);
+    const heldCalls = Array.from({ length: 4 }, () => held());
+    for (let i = 1; i <= 4; i++) {
+      await note(legacy, i, { at: RECEIVED_AT, responder: heldCalls[i - 1]!.responder });
+    }
+    await note(legacy, 5, { at: RECEIVED_AT + 10, responder: null });
+    const legacyReport = await p;
+    expect(legacyReport.terminal).toMatchObject({
+      cause: "PROCESSING_OVERFLOW",
+      code: "OUTSTANDING_LIMIT",
+    });
+    expect("queue" in legacyReport.handoff).toBe(false);
+    expectConserved(legacy, legacyReport);
+  });
+
+  it("Q2: drains captured cpmm-active-window-02 burst cadence cleanly under 4-active / 2.5s pacing", async () => {
+    const e = env({
+      limits: { ...QUEUE_LIMITS, observationMs: 60_000, maxPings: 6 },
+      pendingQueue: QUEUE_V2,
+    });
+    const p = (await openAndAck(e)).p;
+    const t0 = RECEIVED_AT;
+    const h1 = held();
+    // Arrival 1..7 arrive within 243 ms: 1..4 take active slots (1..5,7 swap, 6 POLICY_PENDING no-target),
+    // while 5..7 enqueue (max depth = 3) before slot 1 finishes.
+    await e.to(t0);
+    e.script.push(h1.responder);
+    e.t.message(notif({ sig: signatureOf(1) }));
+    for (const [idx, dt, isNoTarget] of [
+      [2, 48, false],
+      [3, 96, false],
+      [4, 144, false],
+      [5, 192, false],
+      [6, 240, true],
+      [7, 243, false],
+    ] as const) {
+      await e.to(t0 + dt);
+      e.script.push(okTx(idx, isNoTarget ? [] : undefined));
+      e.t.message(notif({ sig: signatureOf(idx) }));
+    }
+    await flush();
+    const mid = e.owner.getReadinessSnapshot();
+    expect(mid.activeOutstanding).toBe(4);
+    expect(mid.queued).toBe(3);
+    expect(mid.maxQueueDepthObserved).toBe(3);
+    expect(mid.directStarts).toBe(4);
+    expect(mid.enqueued).toBe(3);
+
+    // Resolve held #1 at t0 + 300 ms; real PaperRequestSession 2,500 ms pacing spaces the rest.
+    h1.result(txResult(signatureOf(1)));
+    await e.to(t0 + 18_000);
+    expect(e.owner.getReadinessSnapshot()).toMatchObject({
+      activeOutstanding: 0,
+      queued: 0,
+      dequeued: 3,
+      transitionsTruncated: false,
+    });
+
+    const nomEnd60 = OBS_START + 60_000;
+    await e.to(nomEnd60);
+    e.t.message(unsubAck());
+    await e.to(nomEnd60 + 10);
+    const r = await p;
+    expect(r.terminal.cause).toBe("OBSERVATION_COMPLETED");
+    expect(r.drain.status).toBe("COMPLETED");
+    expect(r.connectionRunClean).toBe(true);
+    expect(r.events.recordsOwned).toBe(7);
+    expect(r.events.byDisposition.INGESTED).toBe(6);
+    expect(r.events.byDisposition.POLICY_PENDING).toBe(1);
+    expect(r.handoff.queue).toMatchObject({
+      enabled: true,
+      enqueued: 3,
+      directStarts: 4,
+      dequeued: 3,
+      maxDepthObserved: 3,
+      pendingAtSettlement: 0,
+      transitionsComplete: true,
+      frontierComplete: true,
+      unprocessed: { queueTimeout: 0, queueAborted: 0, queueDrainExpired: 0 },
+    });
+    const dequeuedSigs = r.handoff
+      .queue!.transitions.filter((t) => t.kind === "DEQUEUED_ACCOUNT_START")
+      .map((t) => t.signature);
+    expect(dequeuedSigs).toEqual([signatureOf(5), signatureOf(6), signatureOf(7)]);
+    expectConserved(e, r);
+  });
+
+  it("Q3: admits 4 active + 8 queued without overflow and trips QUEUE_FULL on the 13th retention-cleanly", async () => {
+    const e = env({ limits: QUEUE_LIMITS, pendingQueue: QUEUE_V2 });
+    const p = (await openAndAck(e)).p;
+    const heldCalls = Array.from({ length: 4 }, () => held());
+    for (let i = 1; i <= 4; i++) {
+      await note(e, i, { at: RECEIVED_AT, responder: heldCalls[i - 1]!.responder });
+    }
+    for (let i = 5; i <= 12; i++) {
+      await note(e, i, { at: RECEIVED_AT + i, responder: null });
+    }
+    expect(e.owner.getReadinessSnapshot()).toMatchObject({
+      activeOutstanding: 4,
+      queued: 8,
+      maxQueueDepthObserved: 8,
+      directStarts: 4,
+      enqueued: 8,
+    });
+    // 13th arrival (9th queued) overflows cleanly and retains all 1+8 = 9 unprocessed records.
+    await note(e, 13, { at: RECEIVED_AT + 20, responder: null });
+    const r = await p;
+    expect(r.terminal).toMatchObject({ cause: "PROCESSING_OVERFLOW", code: "QUEUE_FULL" });
+    expect(r.drain.status).toBe("ABORTED");
+    expect(r.handoff.unprocessed.capacity).toBe(1);
+    expect(r.handoff.unprocessed.dropped).toBe(0);
+    expect(r.handoff.unprocessed.retained.length).toBe(9);
+    expect(r.handoff.unprocessed.retained[0]).toMatchObject({
+      signature: signatureOf(13),
+      reason: "CAPACITY",
+    });
+    expect(r.handoff.unprocessed.retained.slice(1).map((x) => [x.signature, x.reason])).toEqual(
+      Array.from({ length: 8 }, (_, i) => [signatureOf(5 + i), "QUEUE_ABORTED"]),
+    );
+    expect(r.handoff.queue).toMatchObject({
+      enqueued: 8,
+      directStarts: 4,
+      dequeued: 0,
+      maxDepthObserved: 8,
+      pendingAtSettlement: 0,
+      frontierComplete: true,
+      unprocessed: { queueTimeout: 0, queueAborted: 8, queueDrainExpired: 0 },
+    });
+    expectConserved(e, r);
+  });
+
+  it("Q4: enforces FIFO non-overtaking and preserves receivedAtMs, duplicates, and failed-tx claims", async () => {
+    const e = env({ limits: QUEUE_LIMITS, pendingQueue: QUEUE_V2 });
+    const p = (await openAndAck(e)).p;
+    const T = OBS_START + 1_000;
+    const h0 = held();
+    await note(e, 1, { at: T, responder: h0.responder });
+    for (let i = 2; i <= 4; i++) {
+      await note(e, i, { at: T + i, responder: okTx(i) });
+    }
+    // Queue sig5 (duplicate of sig1), sig6 (failed notification), and sig7 (new ok swap).
+    await e.to(T + 10);
+    e.t.message(notif({ sig: signatureOf(1) })); // frame 6 queued (duplicate)
+    await e.to(T + 20);
+    e.t.message(notif({ sig: signatureOf(6), err: { InstructionError: [0, { Custom: 9 }] } }));
+    await e.to(T + 30);
+    e.t.message(notif({ sig: signatureOf(7) }));
+    await flush();
+
+    // Free slot 1 while queue is non-empty: sig1-dup dequeues first; sig6 & sig7 remain queued ahead of sig8.
+    e.script.push(okTx(6, [swapIx("BUY")], true));
+    e.script.push(okTx(7));
+    h0.result(txResult(signatureOf(1)));
+    await e.to(T + 2_000);
+    await note(e, 8, { at: T + 2_010, responder: okTx(8) });
+    expect(e.owner.getReadinessSnapshot().dequeued).toBeGreaterThanOrEqual(2);
+
+    await e.to(T + 20_000);
+    await finishNormally(e);
+    const r = await p;
+
+    const starts = r.handoff
+      .queue!.transitions.filter(
+        (t) => t.kind === "DEQUEUED_ACCOUNT_START" || t.kind === "DIRECT_ACCOUNT_START",
+      )
+      .map((t) => `${t.kind}:${t.frameSequence}:${t.signature}`);
+    expect(starts).toEqual([
+      `DIRECT_ACCOUNT_START:2:${signatureOf(1)}`,
+      `DIRECT_ACCOUNT_START:3:${signatureOf(2)}`,
+      `DIRECT_ACCOUNT_START:4:${signatureOf(3)}`,
+      `DIRECT_ACCOUNT_START:5:${signatureOf(4)}`,
+      `DEQUEUED_ACCOUNT_START:6:${signatureOf(1)}`,
+      `DEQUEUED_ACCOUNT_START:7:${signatureOf(6)}`,
+      `DEQUEUED_ACCOUNT_START:8:${signatureOf(7)}`,
+      `DEQUEUED_ACCOUNT_START:9:${signatureOf(8)}`,
+    ]);
+    const settledDup = r.handoff.queue!.transitions.find(
+      (t) => t.kind === "ACCOUNT_SETTLED" && t.frameSequence === 6,
+    );
+    expect(settledDup).toMatchObject({ outcome: "DUPLICATE", receivedAtMs: T + 10 });
+    expect(r.handoff.settled).toMatchObject({ recorded: 7, duplicate: 1 });
+    expect(r.collector).toMatchObject({
+      notificationsWithTransactionError: 1,
+      collectionClean: false,
+    });
+    expect(r.connectionRunClean).toBe(false);
+    expectConserved(e, r);
+  });
+
+  it("Q5: expires stalled queue entries autonomously at now >= expiresAtMs (including delayed timers)", async () => {
+    // Case A: exact expiry at T + 20_000 with zero frames or HTTP completions.
+    const a = env({ limits: QUEUE_LIMITS, pendingQueue: QUEUE_V2, requestTimeoutMs: 25_000 });
+    const pa = (await openAndAck(a)).p;
+    const ha = Array.from({ length: 4 }, () => held());
+    for (let i = 1; i <= 4; i++) {
+      await note(a, i, { at: OBS_START + 1_000, responder: ha[i - 1]!.responder });
+    }
+    await note(a, 5, { at: OBS_START + 1_000, responder: null });
+    await note(a, 6, { at: OBS_START + 2_000, responder: null });
+    await a.to(OBS_START + 21_000);
+    const ra = await pa;
+    expect(ra.terminal).toMatchObject({
+      cause: "PROCESSING_OVERFLOW",
+      code: "QUEUE_WAIT_TIMEOUT",
+      atMs: OBS_START + 21_000,
+    });
+    expect(ra.handoff.unprocessed.retained).toEqual([
+      {
+        frameSequence: 6,
+        signature: signatureOf(5),
+        slot: SLOT,
+        receivedAtMs: OBS_START + 1_000,
+        reason: "QUEUE_TIMEOUT",
+      },
+      {
+        frameSequence: 7,
+        signature: signatureOf(6),
+        slot: SLOT,
+        receivedAtMs: OBS_START + 2_000,
+        reason: "QUEUE_ABORTED",
+      },
+    ]);
+    expect(ra.handoff.queue).toMatchObject({
+      maxWaitMsObserved: 20_000,
+      unprocessed: { queueTimeout: 1, queueAborted: 1, queueDrainExpired: 0 },
+    });
+    expectConserved(a, ra);
+
+    // Case B: delayed timer delivery jumps past expiry; expiry still wins without reset.
+    const b = env({ limits: QUEUE_LIMITS, pendingQueue: QUEUE_V2, requestTimeoutMs: 25_000 });
+    const pb = (await openAndAck(b)).p;
+    const hb = Array.from({ length: 4 }, () => held());
+    for (let i = 1; i <= 4; i++) {
+      await note(b, i, { at: OBS_START + 1_000, responder: hb[i - 1]!.responder });
+    }
+    await note(b, 5, { at: OBS_START + 1_000, responder: null });
+    await b.jump(OBS_START + 21_500);
+    const rb = await pb;
+    expect(rb.terminal).toMatchObject({
+      cause: "PROCESSING_OVERFLOW",
+      code: "QUEUE_WAIT_TIMEOUT",
+      atMs: OBS_START + 21_500,
+    });
+    expect(rb.handoff.queue).toMatchObject({
+      maxWaitMsObserved: 20_500,
+      unprocessed: { queueTimeout: 1, queueAborted: 0, queueDrainExpired: 0 },
+    });
+    expectConserved(b, rb);
+  });
+
+  it("Q6: drains admitted queued work on normal completion and expires cleanly at drainDeadlineMs", async () => {
+    // Normal completion: 4 held + 2 queued right before NOMINAL_END; intake stops, late frame refused, queue drains.
+    const a = env({ limits: QUEUE_LIMITS, pendingQueue: QUEUE_V2, fake: { honorDispose: false } });
+    const pa = (await openAndAck(a)).p;
+    const h0 = held();
+    await note(a, 1, { at: NOMINAL_END - 500, responder: h0.responder });
+    for (let i = 2; i <= 4; i++) {
+      await note(a, i, { at: NOMINAL_END - 400 + i, responder: okTx(i) });
+    }
+    await note(a, 5, { at: NOMINAL_END - 200, responder: null });
+    await note(a, 6, { at: NOMINAL_END - 100, responder: null });
+    await finishAtNominalEnd(a);
+    // Intake is closed; post-stop message must not enqueue or reopen intake.
+    a.t.message(notif({ sig: signatureOf(7) }));
+    await flush();
+    expect(a.owner.getReadinessSnapshot()).toMatchObject({
+      phase: "DRAINING",
+      intakeStopped: true,
+      activeOutstanding: 4,
+      queued: 2,
+    });
+
+    a.script.push(okTx(5), okTx(6));
+    h0.result(txResult(signatureOf(1)));
+    await a.to(INTAKE_END + 14_000);
+    const ra = await pa;
+    expect(ra.terminal).toMatchObject({
+      cause: "OBSERVATION_COMPLETED",
+      code: "UNSUBSCRIBE_RESPONSE",
+    });
+    expect(ra.intake.framesAfterIntake).toBe(1);
+    expect(ra.drain).toEqual({ status: "COMPLETED", outstandingAtDeadline: 0 });
+    expect(ra.handoff.queue).toMatchObject({
+      enqueued: 2,
+      dequeued: 2,
+      directStarts: 4,
+      pendingAtSettlement: 0,
+      frontierComplete: true,
+    });
+    expectConserved(a, ra);
+
+    // Drain deadline expired with queued work left: marks DRAIN_EXPIRED and QUEUE_DRAIN_EXPIRED.
+    const b = env({
+      limits: { ...QUEUE_LIMITS, drainMs: 3_000 },
+      pendingQueue: QUEUE_V2,
+      requestTimeoutMs: 25_000,
+    });
+    const pb = (await openAndAck(b)).p;
+    const hb = Array.from({ length: 4 }, () => held());
+    for (let i = 1; i <= 4; i++) {
+      await note(b, i, { at: NOMINAL_END - 200, responder: hb[i - 1]!.responder });
+    }
+    await note(b, 5, { at: NOMINAL_END - 100, responder: null });
+    await finishAtNominalEnd(b);
+    await b.jump(INTAKE_END + 3_000);
+    const rb = await pb;
+    expect(rb.terminal.cause).toBe("OBSERVATION_COMPLETED");
+    expect(rb.drain).toEqual({ status: "EXPIRED", outstandingAtDeadline: 4 });
+    expect(rb.uncertainties).toContain("DRAIN_EXPIRED");
+    expect(rb.handoff.queue).toMatchObject({
+      enqueued: 1,
+      dequeued: 0,
+      unprocessed: { queueTimeout: 0, queueAborted: 0, queueDrainExpired: 1 },
+    });
+    expect(rb.handoff.unprocessed.retained[0]).toMatchObject({
+      signature: signatureOf(5),
+      reason: "QUEUE_DRAIN_EXPIRED",
+    });
+    expectConserved(b, rb);
+  });
+
+  it("Q7: abnormal termination (cancel, session stop, ownership loss, clock failure) halts dequeuing and abandons queue", async () => {
+    const setupQueued = async (at = OBS_START + 1_000, opts: EnvOptions = {}) => {
+      const e = env({
+        limits: QUEUE_LIMITS,
+        pendingQueue: QUEUE_V2,
+        requestTimeoutMs: 25_000,
+        ...opts,
+      });
+      const p = (await openAndAck(e)).p;
+      const h = Array.from({ length: 4 }, () => held());
+      for (let i = 1; i <= 4; i++) {
+        await note(e, i, { at, responder: h[i - 1]!.responder });
+      }
+      await note(e, 5, { at: at + 10, responder: null });
+      await note(e, 6, { at: at + 20, responder: null });
+      return { e, p, h };
+    };
+
+    // AbortSignal cancellation
+    const cancelled = await setupQueued();
+    cancelled.e.abort.abort();
+    await cancelled.e.to(OBS_START + 6_000);
+    const rCancel = await cancelled.p;
+    expect(rCancel.terminal.cause).toBe("CANCELLED");
+    expect(rCancel.handoff.queue).toMatchObject({
+      dequeued: 0,
+      unprocessed: { queueTimeout: 0, queueAborted: 2, queueDrainExpired: 0 },
+    });
+    expectConserved(cancelled.e, rCancel);
+
+    // Session stop
+    const stopped = await setupQueued();
+    stopped.e.session.stop("OPERATOR_STOP");
+    await stopped.e.to(OBS_START + 6_000);
+    const rStop = await stopped.p;
+    expect(rStop.terminal.cause).toBe("SESSION_STOPPED");
+    expect(rStop.handoff.queue).toMatchObject({
+      dequeued: 0,
+      unprocessed: { queueAborted: 2 },
+    });
+    expectConserved(stopped.e, rStop);
+
+    // Ledger epoch ownership loss
+    const lost = await setupQueued();
+    lost.e.ledger.openEpoch({ epoch: 2, observationStartMs: OBS_START });
+    await lost.e.to(OBS_START + 12_000);
+    const rLost = await lost.p;
+    expect(rLost.terminal.cause).toBe("EPOCH_OWNERSHIP_LOST");
+    expect(rLost.handoff.unprocessed.ownershipLost).toBe(2);
+    expect(rLost.handoff.queue!.frontierComplete).toBe(false);
+    expectConserved(lost.e, rLost);
+
+    // Mid-drain clock failure halts drain & abandons remaining queued entries
+    const oc = { invalid: false };
+    const clk = await setupQueued(NOMINAL_END - 500, { ownerClock: oc });
+    await finishAtNominalEnd(clk.e);
+    oc.invalid = true;
+    clk.e.t.emit("error"); // wake while draining
+    await flush();
+    await clk.e.to(INTAKE_END + 20_000);
+    const rClock = await clk.p;
+    expect(rClock.terminal.cause).toBe("OBSERVATION_COMPLETED");
+    expect(rClock.drain.status).toBe("ABORTED");
+    expect(rClock.uncertainties).toContain("CLOCK_INVALID");
+    expect(rClock.handoff.queue).toMatchObject({
+      dequeued: 0,
+      frontierComplete: false,
+      unprocessed: { queueAborted: 2 },
+    });
+    expectConserved(clk.e, rClock);
+  });
+
+  it("Q8: handles synchronous ledger throw, promise rejection, and re-entrant arrival safely", async () => {
+    let throwFirst = true;
+    let rejectSecond = true;
+    let reentered = false;
+    const e = env({
+      limits: { ...OWNER_LIMITS, ...QUEUE_LIMITS, maxOutstandingResolutions: 1 },
+      pendingQueue: QUEUE_V2,
+      ledgerWrap: (real, x) => ({
+        openEpoch: (v: never) => real.openEpoch(v),
+        epochs: () => real.epochs(),
+        counters: () => real.counters(),
+        getBinding: () => real.getBinding(),
+        account: (v: CpmmNotificationEnvelope, g: CpmmLifecycleGate) => {
+          if (throwFirst) {
+            throwFirst = false;
+            throw new Error("sync ledger boom");
+          }
+          if (!reentered) {
+            reentered = true;
+            x.t.message(notif({ sig: signatureOf(3) }));
+          }
+          if (rejectSecond) {
+            rejectSecond = false;
+            return Promise.reject(new Error("async ledger reject"));
+          }
+          return real.account(v, g);
+        },
+      }),
+    });
+    const p = (await openAndAck(e)).p;
+    // Frame 1 throws sync -> immediate reclaim, frame 2 starts async reject and re-enters frame 3 (queued!)
+    await note(e, 1, { at: RECEIVED_AT, responder: null });
+    await note(e, 2, { at: RECEIVED_AT + 10, responder: okTx(3) });
+    await e.to(RECEIVED_AT + 5_000);
+    await finishNormally(e);
+    const r = await p;
+
+    expect(r.handoff.accountAttempts).toBe(3);
+    expect(r.handoff.accountThrew).toBe(1);
+    expect(r.handoff.accountRejected).toBe(1);
+    expect(r.handoff.settled.recorded).toBe(1);
+    expect(r.uncertainties).toContain("ACCOUNT_CALL_FAILED");
+    const kinds = r.handoff.queue!.transitions.map((t) => t.kind);
+    expect(kinds).toContain("ACCOUNT_THREW");
+    expect(kinds).toContain("ACCOUNT_REJECTED");
+    expect(kinds).toContain("DEQUEUED_ACCOUNT_START");
+    expect(kinds).toContain("ACCOUNT_SETTLED");
+    expectConserved(e, r);
+  });
+
+  it("Q9: marks QUEUE_TRANSITION_TRUNCATED and frontierComplete:false cleanly on transition-bound or clock regression", async () => {
+    const e = env({
+      limits: QUEUE_LIMITS,
+      pendingQueue: { maxQueuedResolutions: 8, maxQueueWaitMs: 20_000, maxRetainedTransitions: 4 },
+    });
+    const p = (await openAndAck(e)).p;
+    const T = OBS_START + 1_000;
+    const h0 = held();
+    await note(e, 1, { at: T, responder: h0.responder });
+    for (let i = 2; i <= 4; i++) {
+      await note(e, i, { at: T + i, responder: okTx(i) });
+    }
+    await note(e, 5, { at: T + 10, responder: null });
+    const spyNow = vi.spyOn(e.session, "now");
+    const callsBefore = spyNow.mock.calls.length;
+    const mid = e.owner.getReadinessSnapshot();
+    expect(spyNow.mock.calls.length).toBe(callsBefore);
+    expectPlainFrozen(mid);
+    expect(mid.transitionsRetainedCount).toBe(4);
+    expect(mid.transitionsDropped).toBeGreaterThanOrEqual(1);
+    expect(mid.transitionsTruncated).toBe(true);
+    expect(mid.transitionPrefix.length).toBe(4);
+
+    e.script.push(okTx(5));
+    h0.result(txResult(signatureOf(1)));
+    await e.to(T + 15_000);
+    await finishNormally(e);
+    const r = await p;
+
+    expect(r.uncertainties).toContain("QUEUE_TRANSITION_TRUNCATED");
+    expect(r.connectionRunClean).toBe(false);
+    expect(r.handoff.queue).toMatchObject({
+      transitionsRetainedCount: 4,
+      transitionsComplete: false,
+      frontierComplete: false,
+    });
+    expect(r.handoff.queue!.transitionsDropped).toBeGreaterThan(0);
+    expect(r.handoff.queue!.transitions.map((t) => t.seq)).toEqual([1, 2, 3, 4]);
+    expectConserved(e, r);
+
+    // Clock regression without transition truncation still forces frontierComplete: false.
+    const c = env({ limits: QUEUE_LIMITS, pendingQueue: QUEUE_V2 });
+    const pc = (await openAndAck(c)).p;
+    await note(c, 1, { at: OBS_START + 1_000, responder: okTx(1) });
+    await c.to(NOMINAL_END);
+    c.state.override.push(NOMINAL_END, NOMINAL_END - 1);
+    c.t.message(unsubAck());
+    await c.to(NOMINAL_END + 10);
+    const rc = await pc;
+    expect(rc.uncertainties).toContain("CLOCK_REGRESSED");
+    expect(rc.handoff.queue!.transitionsComplete).toBe(true);
+    expect(rc.handoff.queue!.frontierComplete).toBe(false);
+    expectConserved(c, rc);
   });
 });
 

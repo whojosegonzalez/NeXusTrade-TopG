@@ -22,6 +22,7 @@
 import type {
   CpmmAccountResult,
   CpmmAccountingDisposition,
+  CpmmNotificationEnvelope,
   CpmmResolutionAccountingLedger,
 } from "./CpmmResolutionAccountingLedger.js";
 import type {
@@ -90,6 +91,12 @@ export interface CpmmConnectionOwnerLimits {
   readonly cleanupTimeoutMs: number;
 }
 
+export interface CpmmOwnerPendingQueueOptions {
+  readonly maxQueuedResolutions: number;
+  readonly maxQueueWaitMs: number;
+  readonly maxRetainedTransitions: number;
+}
+
 export interface CpmmConnectionOwnerOptions {
   /** Already opened by its owner; never opened, stopped or dispatched through here. */
   readonly session: PaperRequestSession;
@@ -107,6 +114,8 @@ export interface CpmmConnectionOwnerOptions {
   readonly subscribeRequestId: number;
   readonly unsubscribeRequestId: number;
   readonly limits: CpmmConnectionOwnerLimits;
+  /** Opt-in pre-handoff FIFO queue for burst handling; omitted keeps legacy direct overflow. */
+  readonly pendingQueue?: CpmmOwnerPendingQueueOptions | undefined;
 }
 
 export type CpmmOwnerPhase =
@@ -156,7 +165,9 @@ export type CpmmOwnerUncertainty =
   | "CANCELLED_AFTER_TERMINAL"
   | "SESSION_STOPPED_AFTER_TERMINAL"
   | "CLOCK_INVALID"
-  | "CLOCK_REGRESSED";
+  | "CLOCK_REGRESSED"
+  | "QUEUE_WAIT_TIMEOUT"
+  | "QUEUE_TRANSITION_TRUNCATED";
 
 export type CpmmLocalOutcome = "NOT_ATTEMPTED" | "THREW" | "COMPLETED" | "FAILED" | "UNRESOLVED";
 
@@ -178,12 +189,100 @@ export interface CpmmControlAttempts {
   readonly unresolved: number;
 }
 
+export type CpmmUnprocessedReason =
+  | "CAPACITY"
+  | "INTAKE_STOPPED"
+  | "OWNERSHIP_LOST"
+  | "QUEUE_TIMEOUT"
+  | "QUEUE_ABORTED"
+  | "QUEUE_DRAIN_EXPIRED";
+
 export interface CpmmUnprocessedEnvelope {
   readonly frameSequence: number;
   readonly signature: string;
   readonly slot: number;
   readonly receivedAtMs: number;
-  readonly reason: "CAPACITY" | "INTAKE_STOPPED" | "OWNERSHIP_LOST";
+  readonly reason: CpmmUnprocessedReason;
+}
+
+export type CpmmOwnerQueueTransitionKind =
+  | "ENQUEUED"
+  | "DIRECT_ACCOUNT_START"
+  | "DEQUEUED_ACCOUNT_START"
+  | "ACCOUNT_SETTLED"
+  | "ACCOUNT_THREW"
+  | "ACCOUNT_REJECTED"
+  | "ABANDONED";
+
+export interface CpmmOwnerQueueTransition {
+  readonly seq: number;
+  readonly kind: CpmmOwnerQueueTransitionKind;
+  readonly atMs: number;
+  readonly frameSequence: number;
+  readonly notificationSequence: number;
+  readonly signature: string;
+  readonly slot: number;
+  readonly receivedAtMs: number;
+  readonly queuedAtMs: number | null;
+  readonly expiresAtMs: number | null;
+  readonly waitMs: number | null;
+  readonly queueDepth: number | null;
+  readonly disposition: CpmmAccountingDisposition | null;
+  readonly outcome: CpmmAccountResult["status"] | null;
+  readonly reason: CpmmUnprocessedReason | null;
+  readonly queued: boolean;
+}
+
+export interface CpmmOwnerQueueReport {
+  readonly enabled: true;
+  readonly limits: CpmmOwnerPendingQueueOptions;
+  readonly enqueued: number;
+  readonly directStarts: number;
+  readonly dequeued: number;
+  readonly maxDepthObserved: number;
+  readonly maxWaitMsObserved: number;
+  readonly pendingAtSettlement: number;
+  readonly unprocessed: {
+    readonly queueTimeout: number;
+    readonly queueAborted: number;
+    readonly queueDrainExpired: number;
+  };
+  readonly transitionsObserved: number;
+  readonly transitionsRetainedCount: number;
+  readonly transitionsDropped: number;
+  readonly transitionsComplete: boolean;
+  readonly frontierComplete: boolean;
+  readonly transitions: readonly CpmmOwnerQueueTransition[];
+}
+
+export interface CpmmOwnerReadinessSnapshot {
+  readonly phase: CpmmOwnerPhase;
+  readonly settled: boolean;
+  readonly intakeStopped: boolean;
+  readonly terminalCause: CpmmOwnerTerminalCause | null;
+  readonly terminalCode: string | null;
+  readonly queueEnabled: boolean;
+  readonly envelopesAccepted: number;
+  readonly activeOutstanding: number;
+  readonly queued: number;
+  readonly maxQueuedResolutions: number;
+  readonly maxQueueDepthObserved: number;
+  readonly enqueued: number;
+  readonly directStarts: number;
+  readonly dequeued: number;
+  readonly oldestQueuedReceivedAtMs: number | null;
+  readonly oldestQueuedAtMs: number | null;
+  readonly oldestQueuedExpiresAtMs: number | null;
+  readonly accountAttempts: number;
+  readonly accountThrew: number;
+  readonly accountRejected: number;
+  readonly settledCounts: Readonly<CpmmConnectionRunReport["handoff"]["settled"]>;
+  readonly unprocessedTotal: number;
+  readonly transitionsObserved: number;
+  readonly transitionsRetainedCount: number;
+  readonly transitionsDropped: number;
+  readonly transitionsTruncated: boolean;
+  readonly transitionPrefix: readonly CpmmOwnerQueueTransition[];
 }
 
 /** Summed over this run's own RECORDED (terminal) results; duplicates add nothing. */
@@ -282,6 +381,7 @@ export interface CpmmConnectionRunReport {
       readonly capacityRefused: number;
     };
     readonly outstandingAtSettlement: number;
+    readonly queue?: CpmmOwnerQueueReport;
   };
   readonly events: CpmmOwnedEventCounts;
   readonly ownership: {
@@ -518,7 +618,37 @@ const OPTION_KEYS = [
   "subscribeRequestId",
   "unsubscribeRequestId",
   "limits",
+  "pendingQueue",
 ] as const;
+
+const QUEUE_OPTION_KEYS = [
+  "maxQueuedResolutions",
+  "maxQueueWaitMs",
+  "maxRetainedTransitions",
+] as const;
+
+interface QueuedResolutionEntry {
+  readonly envelope: CpmmNotificationEnvelope;
+  readonly frameSequence: number;
+  readonly notificationSequence: number;
+  readonly signature: string;
+  readonly slot: number;
+  readonly receivedAtMs: number;
+  readonly queuedAtMs: number;
+  readonly expiresAtMs: number;
+}
+
+interface DispatchedResolutionContext {
+  readonly frameSequence: number;
+  readonly notificationSequence: number;
+  readonly signature: string;
+  readonly slot: number;
+  readonly receivedAtMs: number;
+  readonly queuedAtMs: number | null;
+  readonly expiresAtMs: number | null;
+  readonly dequeuedAtMs: number | null;
+  readonly queued: boolean;
+}
 
 const hasMethods = (o: unknown, names: readonly string[]): boolean =>
   o !== null &&
@@ -541,6 +671,7 @@ export class CpmmPoolConnectionOwner {
   private readonly subscribeRequestId: number;
   private readonly unsubscribeRequestId: number;
   private readonly limits: CpmmConnectionOwnerLimits;
+  private readonly queueConfig: CpmmOwnerPendingQueueOptions | null;
 
   // run
   private runPromise: Promise<CpmmConnectionRunReport> | null = null;
@@ -672,6 +803,19 @@ export class CpmmPoolConnectionOwner {
   private unprocCapacity = 0;
   private unprocIntake = 0;
   private unprocOwnership = 0;
+  private unprocQueueTimeout = 0;
+  private unprocQueueAborted = 0;
+  private unprocQueueDrainExpired = 0;
+  private pendingQueue: QueuedResolutionEntry[] = [];
+  private queueEnqueued = 0;
+  private directStarts = 0;
+  private queueDequeued = 0;
+  private maxQueueDepthObserved = 0;
+  private maxQueueWaitMsObserved = 0;
+  private queueTransitionSeq = 0;
+  private queueTransitions: CpmmOwnerQueueTransition[] = [];
+  private queueTransitionsDropped = 0;
+  private pumpingQueue = false;
   private retained: CpmmUnprocessedEnvelope[] = [];
   private dropped = 0;
   private attempts = 0;
@@ -726,7 +870,7 @@ export class CpmmPoolConnectionOwner {
       if (!(OPTION_KEYS as readonly string[]).includes(k)) fail(`unknown option ${k}`);
     }
     for (const k of OPTION_KEYS) {
-      if (k !== "signal" && !(k in o)) fail(`missing option ${k}`);
+      if (k !== "signal" && k !== "pendingQueue" && !(k in o)) fail(`missing option ${k}`);
     }
     if (!hasMethods(o.session, ["now", "isOpen", "getDeadlineMs", "getStopReason", "onStop"])) {
       fail("session must be a PaperRequestSession");
@@ -790,6 +934,25 @@ export class CpmmPoolConnectionOwner {
     ) {
       fail("maxControlPayloadBytes must be within 8..125");
     }
+    let queueConfig: CpmmOwnerPendingQueueOptions | null = null;
+    if (o.pendingQueue !== undefined) {
+      const q = readData(o.pendingQueue);
+      if (!q || Object.keys(q).length !== QUEUE_OPTION_KEYS.length) {
+        fail(`pendingQueue must be exactly ${QUEUE_OPTION_KEYS.join(", ")}`);
+      }
+      for (const k of QUEUE_OPTION_KEYS) {
+        if (!isSafePositive(q![k])) fail(`pendingQueue.${k} must be a positive safe integer`);
+      }
+      const cfg = Object.freeze({
+        maxQueuedResolutions: q!.maxQueuedResolutions as number,
+        maxQueueWaitMs: q!.maxQueueWaitMs as number,
+        maxRetainedTransitions: q!.maxRetainedTransitions as number,
+      });
+      if (limits.maxRetainedUnprocessed < cfg.maxQueuedResolutions + 1) {
+        fail("maxRetainedUnprocessed must be >= pendingQueue.maxQueuedResolutions + 1");
+      }
+      queueConfig = cfg;
+    }
     this.session = o.session as PaperRequestSession;
     this.collector = o.collector as CpmmPoolNotificationCollector;
     this.ledger = o.ledger as CpmmResolutionAccountingLedger;
@@ -804,6 +967,7 @@ export class CpmmPoolConnectionOwner {
     this.subscribeRequestId = o.subscribeRequestId as number;
     this.unsubscribeRequestId = o.unsubscribeRequestId as number;
     this.limits = limits;
+    this.queueConfig = queueConfig;
     this.holder = { run: null, late: this.late };
     this.gate = Object.freeze({
       signal: this.runAbort.signal,
@@ -823,6 +987,49 @@ export class CpmmPoolConnectionOwner {
 
   public lateEvents(): CpmmOwnerLateEvents {
     return Object.freeze({ ...this.late });
+  }
+
+  /** Pure, side-effect-free snapshot; never reads the clock, pumps work, or calls transports. */
+  public getReadinessSnapshot(): CpmmOwnerReadinessSnapshot {
+    const queueReport = this.finalReport?.handoff.queue;
+    const transitions = queueReport ? [...queueReport.transitions] : [...this.queueTransitions];
+    const head = this.pendingQueue[0] ?? null;
+    const unprocessedTotal =
+      this.unprocCapacity +
+      this.unprocIntake +
+      this.unprocOwnership +
+      this.unprocQueueTimeout +
+      this.unprocQueueAborted +
+      this.unprocQueueDrainExpired;
+    return deepFreeze({
+      phase: this.phase,
+      settled: this.settled,
+      intakeStopped: this.intakeStopped,
+      terminalCause: this.terminal ? this.terminal.cause : null,
+      terminalCode: this.terminal ? this.terminal.code : null,
+      queueEnabled: this.queueConfig !== null,
+      envelopesAccepted: this.envelopes,
+      activeOutstanding: this.outstanding,
+      queued: this.pendingQueue.length,
+      maxQueuedResolutions: this.queueConfig ? this.queueConfig.maxQueuedResolutions : 0,
+      maxQueueDepthObserved: this.maxQueueDepthObserved,
+      enqueued: this.queueEnqueued,
+      directStarts: this.directStarts,
+      dequeued: this.queueDequeued,
+      oldestQueuedReceivedAtMs: head ? head.receivedAtMs : null,
+      oldestQueuedAtMs: head ? head.queuedAtMs : null,
+      oldestQueuedExpiresAtMs: head ? head.expiresAtMs : null,
+      accountAttempts: this.attempts,
+      accountThrew: this.threw,
+      accountRejected: this.rejected,
+      settledCounts: { ...this.settledCounts },
+      unprocessedTotal,
+      transitionsObserved: this.queueTransitionSeq,
+      transitionsRetainedCount: transitions.length,
+      transitionsDropped: this.queueTransitionsDropped,
+      transitionsTruncated: this.queueTransitionsDropped > 0,
+      transitionPrefix: transitions,
+    });
   }
 
   // --- infrastructure ---------------------------------------------------------------------------
@@ -1279,11 +1486,15 @@ export class CpmmPoolConnectionOwner {
    * terminal cause a change ends the run; after one it is recorded as uncertainty.
    */
   private observe(now: number): void {
-    if ((this.clockInvalid || this.clockRegressed) && !this.terminal) {
-      this.terminate(
-        "OWNER_INTERNAL_ERROR",
-        this.clockInvalid ? "CLOCK_INVALID" : "CLOCK_REGRESSED",
-      );
+    if (this.clockInvalid || this.clockRegressed) {
+      if (!this.terminal) {
+        this.terminate(
+          "OWNER_INTERNAL_ERROR",
+          this.clockInvalid ? "CLOCK_INVALID" : "CLOCK_REGRESSED",
+        );
+      } else {
+        this.abortDrain();
+      }
     }
     this.checkOwnership();
     let stop: unknown = null;
@@ -1314,6 +1525,30 @@ export class CpmmPoolConnectionOwner {
   private enforce(now: number): void {
     this.observe(now);
     const d = this.deadlines;
+    if (
+      this.queueConfig !== null &&
+      this.pendingQueue.length > 0 &&
+      now >= this.pendingQueue[0]!.expiresAtMs
+    ) {
+      if (!this.terminal) {
+        this.terminate("PROCESSING_OVERFLOW", "QUEUE_WAIT_TIMEOUT");
+      } else if (this.drainStatus === "PENDING") {
+        if (d && now >= d.drainDeadlineMs) {
+          this.drainStatus = "EXPIRED";
+          this.outstandingAtDeadline = this.outstanding;
+          this.drainExpired = true;
+          this.uncertain("DRAIN_EXPIRED");
+          this.abandonQueue("QUEUE_DRAIN_EXPIRED", now);
+          this.abortGate();
+        } else {
+          this.drainStatus = "ABORTED";
+          this.outstandingAtDeadline = this.outstanding;
+          this.uncertain("QUEUE_WAIT_TIMEOUT");
+          this.abandonQueue("QUEUE_TIMEOUT", now);
+          this.abortGate();
+        }
+      }
+    }
     if (!this.terminal && d) {
       if (!this.acked && now >= d.ackDeadlineMs) {
         this.terminate("ACK_TIMEOUT", this.phase);
@@ -1330,6 +1565,7 @@ export class CpmmPoolConnectionOwner {
         this.stopIntake("INTAKE_DEADLINE");
       }
     }
+    this.pumpQueue(now);
     if (this.drainStatus === "PENDING" && d) {
       // The deadline is checked before completion is credited.
       if (now >= d.drainDeadlineMs) {
@@ -1337,8 +1573,9 @@ export class CpmmPoolConnectionOwner {
         this.outstandingAtDeadline = this.outstanding;
         this.drainExpired = true;
         this.uncertain("DRAIN_EXPIRED");
+        if (this.pendingQueue.length > 0) this.abandonQueue("QUEUE_DRAIN_EXPIRED", now);
         this.abortGate();
-      } else if (this.outstanding === 0) {
+      } else if (this.outstanding === 0 && this.pendingQueue.length === 0) {
         this.drainStatus = "COMPLETED";
       }
     }
@@ -1356,6 +1593,10 @@ export class CpmmPoolConnectionOwner {
   }
 
   private abortDrain(): void {
+    if (this.pendingQueue.length > 0) {
+      const reason = this.ownershipLost ? "OWNERSHIP_LOST" : "QUEUE_ABORTED";
+      this.abandonQueue(reason, this.lastNow);
+    }
     if (this.drainStatus === "PENDING") {
       this.drainStatus = "ABORTED";
       this.outstandingAtDeadline = this.outstanding;
@@ -1402,6 +1643,13 @@ export class CpmmPoolConnectionOwner {
     }
     if (this.drainStatus === "PENDING") due.push(d.drainDeadlineMs);
     if (this.drainStatus === "ABORTED") due.push(this.abortedBound(now));
+    if (
+      this.queueConfig !== null &&
+      this.pendingQueue.length > 0 &&
+      (!this.terminal || this.drainStatus === "PENDING")
+    ) {
+      due.push(this.pendingQueue[0]!.expiresAtMs);
+    }
     if (this.cleanupDeadline !== null && (this.cleanupStatus === "PENDING" || this.terminal)) {
       due.push(this.cleanupDeadline);
     }
@@ -1440,6 +1688,15 @@ export class CpmmPoolConnectionOwner {
     this.nextPingAt = null;
     this.pongDeadline = null;
     this.outstandingPing = null;
+    if (this.pendingQueue.length > 0) {
+      const reason =
+        cause === "EPOCH_OWNERSHIP_LOST"
+          ? "OWNERSHIP_LOST"
+          : cause === "PROCESSING_OVERFLOW" && code === "QUEUE_WAIT_TIMEOUT"
+            ? "QUEUE_TIMEOUT"
+            : "QUEUE_ABORTED";
+      this.abandonQueue(reason, now);
+    }
     this.drainStatus = this.outstanding > 0 ? "ABORTED" : "NOT_NEEDED";
     this.outstandingAtDeadline = this.outstanding;
     if (!this.intakeStopped && this.collectorOpened) this.stopIntake("TERMINAL");
@@ -1498,7 +1755,8 @@ export class CpmmPoolConnectionOwner {
       };
     }
     this.phase = "DRAINING";
-    this.drainStatus = this.outstanding > 0 ? "PENDING" : "COMPLETED";
+    this.drainStatus =
+      this.outstanding > 0 || this.pendingQueue.length > 0 ? "PENDING" : "COMPLETED";
     if (this.busy === 0) this.beginCleanup(at);
   }
 
@@ -1708,7 +1966,7 @@ export class CpmmPoolConnectionOwner {
     switch (r.disposition) {
       case "NOTIFICATION_ACCEPTED":
         this.envelopes = inc(this.envelopes);
-        this.handoff(r);
+        this.handoff(r, now);
         return;
       case "SUBSCRIBE_ACKNOWLEDGED":
         if (!this.acked) {
@@ -1755,13 +2013,43 @@ export class CpmmPoolConnectionOwner {
     }
   }
 
+  private recordTransition(entry: Omit<CpmmOwnerQueueTransition, "seq">): void {
+    const q = this.queueConfig;
+    if (!q) return;
+    this.queueTransitionSeq = inc(this.queueTransitionSeq);
+    if (this.queueTransitions.length < q.maxRetainedTransitions) {
+      this.queueTransitions.push(
+        Object.freeze({
+          seq: this.queueTransitionSeq,
+          ...entry,
+        }),
+      );
+    } else {
+      this.queueTransitionsDropped = inc(this.queueTransitionsDropped);
+      this.uncertain("QUEUE_TRANSITION_TRUNCATED");
+    }
+  }
+
   private unprocessed(
-    n: { frameSequence: number; signature: string; slot: number; receivedAtMs: number },
-    reason: CpmmUnprocessedEnvelope["reason"],
+    n: {
+      frameSequence: number;
+      sequence?: number;
+      signature: string;
+      slot: number;
+      receivedAtMs: number;
+    },
+    reason: CpmmUnprocessedReason,
+    atMs?: number,
+    queuedAtMs: number | null = null,
+    expiresAtMs: number | null = null,
+    waitMs: number | null = null,
   ): void {
     if (reason === "CAPACITY") this.unprocCapacity = inc(this.unprocCapacity);
     else if (reason === "INTAKE_STOPPED") this.unprocIntake = inc(this.unprocIntake);
-    else this.unprocOwnership = inc(this.unprocOwnership);
+    else if (reason === "OWNERSHIP_LOST") this.unprocOwnership = inc(this.unprocOwnership);
+    else if (reason === "QUEUE_TIMEOUT") this.unprocQueueTimeout = inc(this.unprocQueueTimeout);
+    else if (reason === "QUEUE_ABORTED") this.unprocQueueAborted = inc(this.unprocQueueAborted);
+    else this.unprocQueueDrainExpired = inc(this.unprocQueueDrainExpired);
     if (this.retained.length < this.limits.maxRetainedUnprocessed) {
       this.retained.push(
         Object.freeze({
@@ -1773,48 +2061,316 @@ export class CpmmPoolConnectionOwner {
         }),
       );
     } else this.dropped = inc(this.dropped);
+    if (this.queueConfig !== null) {
+      this.recordTransition({
+        kind: "ABANDONED",
+        atMs: atMs ?? this.lastNow,
+        frameSequence: n.frameSequence,
+        notificationSequence: n.sequence ?? n.frameSequence,
+        signature: n.signature,
+        slot: n.slot,
+        receivedAtMs: n.receivedAtMs,
+        queuedAtMs,
+        expiresAtMs,
+        waitMs,
+        queueDepth: this.pendingQueue.length,
+        disposition: null,
+        outcome: null,
+        reason,
+        queued: queuedAtMs !== null,
+      });
+    }
     this.uncertain("UNPROCESSED_ENVELOPES");
   }
 
-  /** Every accepted envelope reaches the ledger or is counted as explicitly unprocessed. */
-  private handoff(r: CpmmFrameResult): void {
-    if (r.status !== "ACCEPTED_NOTIFICATION") return;
-    const n = r.notification;
-    if (this.ownershipLost || !this.ownershipOk()) {
-      this.unprocessed(n, "OWNERSHIP_LOST");
-      this.checkOwnership();
-      return;
+  private abandonQueue(
+    defaultReason: "QUEUE_TIMEOUT" | "QUEUE_ABORTED" | "QUEUE_DRAIN_EXPIRED" | "OWNERSHIP_LOST",
+    now: number,
+  ): void {
+    const items = this.pendingQueue;
+    this.pendingQueue = [];
+    for (const item of items) {
+      const expired = now >= item.expiresAtMs;
+      const reason: CpmmUnprocessedReason =
+        defaultReason === "QUEUE_TIMEOUT"
+          ? expired
+            ? "QUEUE_TIMEOUT"
+            : "QUEUE_ABORTED"
+          : defaultReason;
+      const waitMs = Math.max(0, now - item.queuedAtMs);
+      this.maxQueueWaitMsObserved = Math.max(this.maxQueueWaitMsObserved, waitMs);
+      this.unprocessed(
+        {
+          frameSequence: item.frameSequence,
+          sequence: item.notificationSequence,
+          signature: item.signature,
+          slot: item.slot,
+          receivedAtMs: item.receivedAtMs,
+        },
+        reason,
+        now,
+        item.queuedAtMs,
+        item.expiresAtMs,
+        waitMs,
+      );
     }
-    if (this.terminal || this.intakeStopped) return this.unprocessed(n, "INTAKE_STOPPED");
-    if (this.outstanding >= this.limits.maxOutstandingResolutions) {
-      this.unprocessed(n, "CAPACITY");
-      this.terminate("PROCESSING_OVERFLOW", "OUTSTANDING_LIMIT");
-      return;
+  }
+
+  private hasLostOwnership(): boolean {
+    if (this.ownershipLost) return true;
+    const s = this.ownershipState();
+    return !s.collectorOk || !s.ledgerEpochOk || s.external > 0;
+  }
+
+  private canPumpQueue(now: number): boolean {
+    if (
+      this.queueConfig === null ||
+      this.settled ||
+      this.finalizing ||
+      this.hasLostOwnership() ||
+      this.clockInvalid ||
+      this.clockRegressed ||
+      this.sessionStopSeen ||
+      this.cancelSeen ||
+      this.runAbort.signal.aborted
+    ) {
+      return false;
     }
+    if (!this.terminal) return true;
+    return (
+      this.terminal.cause === "OBSERVATION_COMPLETED" &&
+      this.drainStatus === "PENDING" &&
+      this.deadlines !== null &&
+      now < this.deadlines.drainDeadlineMs
+    );
+  }
+
+  private pumpQueue(initialNow: number): void {
+    if (this.queueConfig === null || this.pumpingQueue) return;
+    this.pumpingQueue = true;
+    let now = initialNow;
+    try {
+      while (
+        this.pendingQueue.length > 0 &&
+        this.outstanding < this.limits.maxOutstandingResolutions &&
+        this.canPumpQueue(now)
+      ) {
+        const head = this.pendingQueue[0]!;
+        if (now >= head.expiresAtMs) {
+          if (!this.terminal) {
+            this.terminate("PROCESSING_OVERFLOW", "QUEUE_WAIT_TIMEOUT");
+          } else if (this.drainStatus === "PENDING") {
+            this.drainStatus = "ABORTED";
+            this.outstandingAtDeadline = this.outstanding;
+            this.uncertain("QUEUE_WAIT_TIMEOUT");
+            this.abandonQueue("QUEUE_TIMEOUT", now);
+            this.abortGate();
+          }
+          break;
+        }
+        this.pendingQueue.shift();
+        this.queueDequeued = inc(this.queueDequeued);
+        const waitMs = Math.max(0, now - head.queuedAtMs);
+        this.maxQueueWaitMsObserved = Math.max(this.maxQueueWaitMsObserved, waitMs);
+        const ctx: DispatchedResolutionContext = {
+          frameSequence: head.frameSequence,
+          notificationSequence: head.notificationSequence,
+          signature: head.signature,
+          slot: head.slot,
+          receivedAtMs: head.receivedAtMs,
+          queuedAtMs: head.queuedAtMs,
+          expiresAtMs: head.expiresAtMs,
+          dequeuedAtMs: now,
+          queued: true,
+        };
+        this.recordTransition({
+          kind: "DEQUEUED_ACCOUNT_START",
+          atMs: now,
+          frameSequence: head.frameSequence,
+          notificationSequence: head.notificationSequence,
+          signature: head.signature,
+          slot: head.slot,
+          receivedAtMs: head.receivedAtMs,
+          queuedAtMs: head.queuedAtMs,
+          expiresAtMs: head.expiresAtMs,
+          waitMs,
+          queueDepth: this.pendingQueue.length,
+          disposition: null,
+          outcome: null,
+          reason: null,
+          queued: true,
+        });
+        this.dispatchToLedger(head.envelope, ctx);
+        now = this.readNow();
+      }
+    } finally {
+      this.pumpingQueue = false;
+    }
+  }
+
+  private dispatchToLedger(
+    envelope: CpmmNotificationEnvelope,
+    ctx: DispatchedResolutionContext,
+  ): void {
     // Reserve the slot before the external call.
     this.attempts = inc(this.attempts);
     this.outstanding++;
+    this.callouts = inc(this.callouts);
     let p: Promise<CpmmAccountResult>;
     this.accountCallsInProgress++;
     try {
-      p = this.ledger.account(r.envelope, this.gate);
+      p = this.ledger.account(envelope, this.gate);
     } catch {
       this.accountCallsInProgress--;
       this.threw = inc(this.threw);
       this.outstanding--;
       this.uncertain("ACCOUNT_CALL_FAILED");
+      if (this.queueConfig !== null) {
+        this.recordTransition({
+          kind: "ACCOUNT_THREW",
+          atMs: this.lastNow,
+          frameSequence: ctx.frameSequence,
+          notificationSequence: ctx.notificationSequence,
+          signature: ctx.signature,
+          slot: ctx.slot,
+          receivedAtMs: ctx.receivedAtMs,
+          queuedAtMs: ctx.queuedAtMs,
+          expiresAtMs: ctx.expiresAtMs,
+          waitMs:
+            ctx.queuedAtMs !== null && ctx.dequeuedAtMs !== null
+              ? Math.max(0, ctx.dequeuedAtMs - ctx.queuedAtMs)
+              : null,
+          queueDepth: this.pendingQueue.length,
+          disposition: null,
+          outcome: null,
+          reason: null,
+          queued: ctx.queued,
+        });
+      }
       this.checkOwnership();
       return;
     }
     this.accountCallsInProgress--;
     this.checkOwnership();
     Promise.resolve(p).then(
-      (res) => this.onAccountSettled(res),
-      () => this.onAccountRejected(),
+      (res) => this.onAccountSettled(res, ctx),
+      () => this.onAccountRejected(ctx),
     );
   }
 
-  private onAccountSettled(res: CpmmAccountResult): void {
+  /** Every accepted envelope reaches the ledger or is counted as explicitly unprocessed. */
+  private handoff(r: CpmmFrameResult, now: number): void {
+    if (r.status !== "ACCEPTED_NOTIFICATION") return;
+    const n = r.notification;
+    if (this.ownershipLost || !this.ownershipOk()) {
+      this.unprocessed(n, "OWNERSHIP_LOST", now);
+      this.checkOwnership();
+      return;
+    }
+    if (this.terminal || this.intakeStopped) {
+      this.unprocessed(n, "INTAKE_STOPPED", now);
+      return;
+    }
+    if (this.queueConfig === null) {
+      if (this.outstanding >= this.limits.maxOutstandingResolutions) {
+        this.unprocessed(n, "CAPACITY", now);
+        this.terminate("PROCESSING_OVERFLOW", "OUTSTANDING_LIMIT");
+        return;
+      }
+      this.dispatchToLedger(r.envelope, {
+        frameSequence: n.frameSequence,
+        notificationSequence: n.sequence,
+        signature: n.signature,
+        slot: n.slot,
+        receivedAtMs: n.receivedAtMs,
+        queuedAtMs: null,
+        expiresAtMs: null,
+        dequeuedAtMs: null,
+        queued: false,
+      });
+      return;
+    }
+    // Queue enabled: check head expiry before admitting or overtaking queued work.
+    if (this.pendingQueue.length > 0 && now >= this.pendingQueue[0]!.expiresAtMs) {
+      this.terminate("PROCESSING_OVERFLOW", "QUEUE_WAIT_TIMEOUT");
+      this.unprocessed(n, "INTAKE_STOPPED", now);
+      return;
+    }
+    // Existing queued work cannot be overtaken by new arrivals.
+    if (this.pendingQueue.length > 0 || this.outstanding >= this.limits.maxOutstandingResolutions) {
+      if (this.pendingQueue.length >= this.queueConfig.maxQueuedResolutions) {
+        this.unprocessed(n, "CAPACITY", now);
+        this.terminate("PROCESSING_OVERFLOW", "QUEUE_FULL");
+        return;
+      }
+      const expiresAtMs = safeAdd(now, this.queueConfig.maxQueueWaitMs)!;
+      const entry: QueuedResolutionEntry = {
+        envelope: r.envelope,
+        frameSequence: n.frameSequence,
+        notificationSequence: n.sequence,
+        signature: n.signature,
+        slot: n.slot,
+        receivedAtMs: n.receivedAtMs,
+        queuedAtMs: now,
+        expiresAtMs,
+      };
+      this.pendingQueue.push(entry);
+      this.queueEnqueued = inc(this.queueEnqueued);
+      if (this.pendingQueue.length > this.maxQueueDepthObserved) {
+        this.maxQueueDepthObserved = this.pendingQueue.length;
+      }
+      this.recordTransition({
+        kind: "ENQUEUED",
+        atMs: now,
+        frameSequence: n.frameSequence,
+        notificationSequence: n.sequence,
+        signature: n.signature,
+        slot: n.slot,
+        receivedAtMs: n.receivedAtMs,
+        queuedAtMs: now,
+        expiresAtMs,
+        waitMs: 0,
+        queueDepth: this.pendingQueue.length,
+        disposition: null,
+        outcome: null,
+        reason: null,
+        queued: true,
+      });
+      return;
+    }
+    this.directStarts = inc(this.directStarts);
+    const ctx: DispatchedResolutionContext = {
+      frameSequence: n.frameSequence,
+      notificationSequence: n.sequence,
+      signature: n.signature,
+      slot: n.slot,
+      receivedAtMs: n.receivedAtMs,
+      queuedAtMs: null,
+      expiresAtMs: null,
+      dequeuedAtMs: null,
+      queued: false,
+    };
+    this.recordTransition({
+      kind: "DIRECT_ACCOUNT_START",
+      atMs: now,
+      frameSequence: n.frameSequence,
+      notificationSequence: n.sequence,
+      signature: n.signature,
+      slot: n.slot,
+      receivedAtMs: n.receivedAtMs,
+      queuedAtMs: null,
+      expiresAtMs: null,
+      waitMs: null,
+      queueDepth: 0,
+      disposition: null,
+      outcome: null,
+      reason: null,
+      queued: false,
+    });
+    this.dispatchToLedger(r.envelope, ctx);
+  }
+
+  private onAccountSettled(res: CpmmAccountResult, ctx: DispatchedResolutionContext): void {
     if (this.settled) {
       this.late.accountSettlement = inc(this.late.accountSettlement);
       return;
@@ -1828,10 +2384,12 @@ export class CpmmPoolConnectionOwner {
         return;
       }
       this.outstanding--;
+      let disposition: CpmmAccountingDisposition | null = null;
       switch (res.status) {
         case "RECORDED": {
           this.settledCounts.recorded = inc(this.settledCounts.recorded);
           const rec = res.record;
+          disposition = rec.disposition;
           this.events.recordsOwned = inc(this.events.recordsOwned);
           this.events.byDisposition[rec.disposition] = inc(
             this.events.byDisposition[rec.disposition],
@@ -1852,11 +2410,34 @@ export class CpmmPoolConnectionOwner {
         default:
           this.settledCounts.capacityRefused = inc(this.settledCounts.capacityRefused);
       }
+      if (this.queueConfig !== null) {
+        const settleAt = this.readNow();
+        this.recordTransition({
+          kind: "ACCOUNT_SETTLED",
+          atMs: settleAt,
+          frameSequence: ctx.frameSequence,
+          notificationSequence: ctx.notificationSequence,
+          signature: ctx.signature,
+          slot: ctx.slot,
+          receivedAtMs: ctx.receivedAtMs,
+          queuedAtMs: ctx.queuedAtMs,
+          expiresAtMs: ctx.expiresAtMs,
+          waitMs:
+            ctx.queuedAtMs !== null && ctx.dequeuedAtMs !== null
+              ? Math.max(0, ctx.dequeuedAtMs - ctx.queuedAtMs)
+              : null,
+          queueDepth: this.pendingQueue.length,
+          disposition,
+          outcome: res.status,
+          reason: null,
+          queued: ctx.queued,
+        });
+      }
       this.advance();
     });
   }
 
-  private onAccountRejected(): void {
+  private onAccountRejected(ctx: DispatchedResolutionContext): void {
     if (this.settled) {
       this.late.accountSettlement = inc(this.late.accountSettlement);
       return;
@@ -1870,6 +2451,29 @@ export class CpmmPoolConnectionOwner {
       this.outstanding--;
       this.rejected = inc(this.rejected);
       this.uncertain("ACCOUNT_CALL_FAILED");
+      if (this.queueConfig !== null) {
+        const rejectAt = this.readNow();
+        this.recordTransition({
+          kind: "ACCOUNT_REJECTED",
+          atMs: rejectAt,
+          frameSequence: ctx.frameSequence,
+          notificationSequence: ctx.notificationSequence,
+          signature: ctx.signature,
+          slot: ctx.slot,
+          receivedAtMs: ctx.receivedAtMs,
+          queuedAtMs: ctx.queuedAtMs,
+          expiresAtMs: ctx.expiresAtMs,
+          waitMs:
+            ctx.queuedAtMs !== null && ctx.dequeuedAtMs !== null
+              ? Math.max(0, ctx.dequeuedAtMs - ctx.queuedAtMs)
+              : null,
+          queueDepth: this.pendingQueue.length,
+          disposition: null,
+          outcome: null,
+          reason: null,
+          queued: ctx.queued,
+        });
+      }
       this.advance();
     });
   }
@@ -2026,6 +2630,9 @@ export class CpmmPoolConnectionOwner {
     }
     // The actual settlement instant, read after the finalization bookkeeping above.
     this.settledAt = this.readNow();
+    if (this.pendingQueue.length > 0) {
+      this.abandonQueue("QUEUE_ABORTED", this.settledAt);
+    }
     if (this.deadlines !== null && this.settledAt > this.deadlines.runCeilingMs) {
       this.uncertain("DEADLINE_OVERRUN");
     }
@@ -2038,6 +2645,8 @@ export class CpmmPoolConnectionOwner {
     this.holder.run = null;
     this.transport = null;
     this.retained = [];
+    this.pendingQueue = [];
+    this.queueTransitions = [];
     this.subscribeText = "";
     this.outstandingPing = null;
     const resolve = this.resolveRun;
@@ -2077,7 +2686,13 @@ export class CpmmPoolConnectionOwner {
     const unsubscribe = attempt(this.unsubscribe);
     const pings = control(this.pings);
     const pongReplies = control(this.pongReplies);
-    const unprocessedTotal = this.unprocCapacity + this.unprocIntake + this.unprocOwnership;
+    const unprocessedTotal =
+      this.unprocCapacity +
+      this.unprocIntake +
+      this.unprocOwnership +
+      this.unprocQueueTimeout +
+      this.unprocQueueAborted +
+      this.unprocQueueDrainExpired;
     const clean =
       terminal.cause === "OBSERVATION_COMPLETED" &&
       this.intakeTrigger === "UNSUBSCRIBE_RESPONSE" &&
@@ -2097,6 +2712,7 @@ export class CpmmPoolConnectionOwner {
       this.threw === 0 &&
       this.rejected === 0 &&
       this.outstanding === 0 &&
+      this.pendingQueue.length === 0 &&
       cleanupStatus === "SETTLED" &&
       this.collectorIntact &&
       this.ledgerEpochIntact &&
@@ -2161,6 +2777,37 @@ export class CpmmPoolConnectionOwner {
         accountRejected: this.rejected,
         settled: { ...this.settledCounts },
         outstandingAtSettlement: this.outstanding,
+        ...(this.queueConfig === null
+          ? {}
+          : {
+              queue: {
+                enabled: true as const,
+                limits: { ...this.queueConfig },
+                enqueued: this.queueEnqueued,
+                directStarts: this.directStarts,
+                dequeued: this.queueDequeued,
+                maxDepthObserved: this.maxQueueDepthObserved,
+                maxWaitMsObserved: this.maxQueueWaitMsObserved,
+                pendingAtSettlement: this.pendingQueue.length,
+                unprocessed: {
+                  queueTimeout: this.unprocQueueTimeout,
+                  queueAborted: this.unprocQueueAborted,
+                  queueDrainExpired: this.unprocQueueDrainExpired,
+                },
+                transitionsObserved: this.queueTransitionSeq,
+                transitionsRetainedCount: this.queueTransitions.length,
+                transitionsDropped: this.queueTransitionsDropped,
+                transitionsComplete: this.queueTransitionsDropped === 0,
+                frontierComplete:
+                  this.queueTransitionsDropped === 0 &&
+                  this.dropped === 0 &&
+                  !this.clockInvalid &&
+                  !this.clockRegressed &&
+                  this.collectorIntact &&
+                  this.ledgerEpochIntact,
+                transitions: [...this.queueTransitions],
+              },
+            }),
       },
       events: {
         recordsOwned: this.events.recordsOwned,
