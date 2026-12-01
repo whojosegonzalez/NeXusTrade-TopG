@@ -12677,3 +12677,17 @@ Queried strictly via non-credentialed public market endpoints (`api-v3.raydium.i
    - **Budget/Burst Concerns**: Deepest liquidity (`~$2.50M`), `0.25%` fee, and `18+`-month history, but the observed `m5 = 27` concentrated sell burst (`24` sells from `3` sellers) exceeds `22` retrievals inside `300 s`, showing high sensitivity to hitting the `22`-retrieval and `4`-outstanding-handoff ceilings.
 
 - **Recommendation**: Propose **`CEO` / `WSOL`** (`BEkAQKhTwmozKZcswjDmpq7eg1Gk4hm3nfoH6XgPHAPb`, candidate mint `FfpFYBVWHHHmAvh67A1xrQxZNGvURSvMzUjyFNPfLoat`) for **one separately reviewed single-page metadata check** (`cpmm-pool-activity-check.ts`), without creating an operator packet or promising future activity or eligibility. See runbook §27.
+
+#### 8.38.41 Activity-Check Capture `cpmm-activity-check-03` Result (`STEADY/WSOL`, Approval Consumed)
+
+**Status**: **`cpmm-activity-check-03` reviewed offline; `.tmp/runbooks/cpmm-activity-check-03-operator.ps1` approval consumed.** Following refreshed public DexScreener metadata (`2026-12-01T02:13:16Z`) reporting five-minute swaps of `CEO 20`, `STEADY 10`, and `USELESS 14` (preserving the §8.38.40 shortlist as a dated historical observation; those counts do not establish total address activity, clustering, or capture suitability), the offline packet for `STEADY/WSOL` was prepared at commit `492a7a7768fbcd864229f787f2ecb5b0da0dd3e7` (`SHA-256 20e83e32ab83658c10852b5a9ab5e06a0c58f64df707f8c816edd8346a4c25fa`) and executed cleanly after separate operator approval.
+
+- **Target & Sealed Bundle**:
+  - Pool `FA2wage4WKTwYgtPmkaxsegNYze7Anje4bYzZLHyMTkA` (`STEADY/WSOL`), context candidate mint `AvvXpCVph4PtJ5urfhetPkdZYh8o4uW7CawUA2MK8hFT`.
+  - Output directory `data/research/cpmm-activity-checks/cpmm-activity-check-03`, manifest `evidence-manifest.json` SHA-256 `7b20f101b7fdbba2d8738bee5360f30e9ac912f5d738fe3b9d28f86198045b01` (`2/2` listed files verified with `0` missing / `0` mismatched: `plan.json` SHA-256 `19ef39e3f27bd8eeba52c31439077d63057db11b49261238ad33270120abb4b0`; `activity.json` SHA-256 `47b0152e54800ee9dc404add1b3ddd3a3978f0c5377a8ae1ce21cc43d34d1b32`).
+- **Independently Verified Offline Findings**:
+  - Credential-free `--verify` exited `0`: `Integrity: OK`, outcome `PAGE_RECEIVED` (`pageObtained: true`), and computed reanalysis `REPRODUCED`.
+  - Check ran `2026-12-01T03:06:39.316Z`–`03:06:39.458Z` (`142 ms` duration, HTTP `200`, `bodyState: COMPLETE`).
+  - `20` successful records (`err: null`), `0` failed records, `0` null-`blockTime` records, `truncatedHistory: POTENTIALLY_TRUNCATED`.
+  - Returned timestamps span `310` seconds (`2026-12-01T03:01:20.000Z`–`03:06:30.000Z`, `slot` `476006577`..`476008027`), newest record age at check start `9` seconds (`newestAgeAtCheckStartSec: 9`), `20` distinct slots (`maxPerSlot = 1`), with `6` records clustered inside a `10`-second span (`03:01:42Z`–`03:01:52Z`) and a `113`-second gap (`03:03:29Z`–`03:05:22Z`).
+  - **Non-certifications**: These are address-activity metadata observations only—not decoded swaps, not streaming notification arrival times, not complete history (`POTENTIALLY_TRUNCATED`), and not certified capture suitability (the sample shows both a `113 s` quiet gap > `60 s` and a `6`-in-`10 s` burst > `4` outstanding handoffs; all nine `nonCertifications` flags remain literal `false`). See runbook §28.
