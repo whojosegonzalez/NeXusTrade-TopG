@@ -551,6 +551,7 @@ function env(
     /** Stage B: the ledger window starts, and the recorder observes, only from `markStart()`. */
     deferStart?: boolean | undefined;
     pendingQueue?: CpmmOwnerPendingQueueOptions | undefined;
+    adapterLimits?: Partial<typeof ADAPTER_LIMITS> | undefined;
     wrapLedger?:
       | ((ledger: CpmmResolutionAccountingLedger) => CpmmResolutionAccountingLedger)
       | undefined;
@@ -622,6 +623,7 @@ function env(
     rpcUrl: RPC_URL,
     secrets: [RPC_URL, SECRET],
     ...ADAPTER_LIMITS,
+    ...(transport.adapterLimits ?? {}),
     maxSupportedTransactionVersion: transport.maxSupportedTransactionVersion ?? 0,
   });
   const ledger = new CpmmResolutionAccountingLedger({
@@ -8408,10 +8410,19 @@ describe("Stage B: Schema 5 queue evidence verification (Q1-Q4)", () => {
   interface QueueRunOpts {
     label: string;
     arrivals?: number;
+    arrivalSignatures?: readonly number[];
     maxOutstanding?: number;
+    adapterMaxTracked?: number;
     pendingQueue?: CpmmOwnerPendingQueueOptions;
     maxRetainedUnprocessed?: number;
-    mode?: "drain" | "timeout_delay" | "throw" | "reject";
+    mode?:
+      | "drain"
+      | "timeout_delay"
+      | "throw"
+      | "reject"
+      | "ownership"
+      | "ownership_mixed"
+      | "cancel";
     stallFirstUntilMs?: number;
   }
 
@@ -8431,11 +8442,16 @@ describe("Stage B: Schema 5 queue evidence verification (Q1-Q4)", () => {
     const acq = await sealAcquisition("success", `acq-${opts.label}`);
     let releaseFirst: (() => void) | null = null;
     let acqReq = 0;
+    const abortCtrl = opts.mode === "cancel" ? new AbortController() : undefined;
 
     const e = env(undefined, undefined, {
       maxSupportedTransactionVersion: 1,
       ownerLimits: ownerOverrides,
       pendingQueue: pq,
+      ...(opts.adapterMaxTracked === undefined
+        ? {}
+        : { adapterLimits: { maxTrackedSignatures: opts.adapterMaxTracked } }),
+      ...(abortCtrl === undefined ? {} : { signal: abortCtrl.signal }),
       wrapLedger:
         opts.mode === "throw" || opts.mode === "reject"
           ? (inner) => {
@@ -8463,33 +8479,56 @@ describe("Stage B: Schema 5 queue evidence verification (Q1-Q4)", () => {
     e.c.message(ackFrame());
     await flush();
 
-    const arrivals = opts.arrivals ?? 3;
-    for (let i = 1; i <= arrivals; i++) {
-      e.script.push(async ({ id }) => {
-        const idx = ++acqReq;
-        const mode = opts.mode ?? "drain";
-        if (idx === 1 && mode !== "drain") {
-          await new Promise<void>((res) => {
-            releaseFirst = res;
-          });
-        } else if (idx === 1 && opts.stallFirstUntilMs !== undefined) {
-          await new Promise<void>((res) => e.timers.setTimeout(res, opts.stallFirstUntilMs!));
-        } else {
-          await new Promise<void>((res) => e.timers.setTimeout(res, 100));
-        }
-        return new Response(
-          JSON.stringify({ jsonrpc: "2.0", id, result: txResult(signatureOf(i)) }),
-          {
-            status: 200,
-          },
-        );
-      });
-      await e.to(RECEIVED_AT + (i - 1) * 10);
-      e.c.message(notif(i));
+    const sigs =
+      opts.arrivalSignatures ?? Array.from({ length: opts.arrivals ?? 3 }, (_, idx) => idx + 1);
+    const seenSig = new Set<number>();
+    for (let i = 0; i < sigs.length; i++) {
+      const sigNum = sigs[i]!;
+      const needsScript =
+        !seenSig.has(sigNum) &&
+        (opts.adapterMaxTracked === undefined || seenSig.size < opts.adapterMaxTracked);
+      seenSig.add(sigNum);
+      if (needsScript) {
+        e.script.push(async ({ id }) => {
+          const idx = ++acqReq;
+          const mode = opts.mode ?? "drain";
+          if (idx === 1 && mode !== "drain") {
+            await new Promise<void>((res) => {
+              releaseFirst = res;
+            });
+          } else if (idx === 1 && opts.stallFirstUntilMs !== undefined) {
+            await new Promise<void>((res) => e.timers.setTimeout(res, opts.stallFirstUntilMs!));
+          } else {
+            await new Promise<void>((res) => e.timers.setTimeout(res, 100));
+          }
+          return new Response(
+            JSON.stringify({ jsonrpc: "2.0", id, result: txResult(signatureOf(sigNum)) }),
+            { status: 200 },
+          );
+        });
+      }
+      await e.to(RECEIVED_AT + i * 10);
+      e.c.message(notif(sigNum));
       await flush();
     }
 
-    if (opts.mode === "timeout_delay") {
+    if (opts.mode === "ownership" || opts.mode === "ownership_mixed") {
+      e.ledger.openEpoch({ epoch: 2, observationStartMs: e.clock.now });
+      if (opts.mode === "ownership_mixed") {
+        await e.to(RECEIVED_AT + sigs.length * 10);
+        e.c.message(notif(sigs.length + 1));
+      } else {
+        e.c.emit("ping", Buffer.from([1]));
+      }
+      await flush();
+      (releaseFirst as (() => void) | null)?.();
+      await e.to(NOMINAL_END + 40_000);
+    } else if (opts.mode === "cancel") {
+      abortCtrl!.abort();
+      await flush();
+      (releaseFirst as (() => void) | null)?.();
+      await e.to(NOMINAL_END + 40_000);
+    } else if (opts.mode === "timeout_delay") {
       // Simulate delayed timer delivery: jump clock 500ms beyond queued expiry, then wake advancing.
       const delayedAt = RECEIVED_AT + 10 + pq.maxQueueWaitMs + 500;
       e.clock.now = delayedAt;
@@ -8798,6 +8837,351 @@ describe("Stage B: Schema 5 queue evidence verification (Q1-Q4)", () => {
     expect(vm.rederivation.components!.ownerQueue!.status).toBe("MISMATCH");
     expect(vm.rederivation.components!.ownerQueue!.findings).toContain(
       "MISMATCH:QUEUE_NOTIFICATION_IDENTITY",
+    );
+  });
+
+  it("Q5 (REVIEW): genuine ownership loss with queued notifications is MISSING_EVIDENCE, not contradictory", async () => {
+    const b = await buildQueueBundle({ label: "review-own", arrivals: 3, mode: "ownership" });
+    expect(b.report.terminal.cause).toBe("EPOCH_OWNERSHIP_LOST");
+    expect(b.report.handoff.unprocessed.ownershipLost).toBe(2);
+    const v = verify5(b.dir, b.acqDir);
+    expect(v.integrity.ok).toBe(true);
+    expect(v.rederivation.components!.ownerQueue).toMatchObject({
+      status: "MISSING_EVIDENCE",
+      queueProofAvailable: false,
+      frontierComplete: false,
+    });
+    expect(v.rederivation.components!.ownerQueue!.findings).not.toContain(
+      "MISMATCH:QUEUE_ENVELOPE_CONSERVATION",
+    );
+    expect(v.rederivation.components!.ownerQueue!.findings).not.toContain(
+      "MISMATCH:QUEUE_CONSERVATION",
+    );
+  });
+
+  it("Q6 (REVIEW): transition times cannot precede the notifications they claim to process", async () => {
+    const b = await buildQueueBundle({
+      label: "review-time",
+      arrivals: 3,
+      stallFirstUntilMs: 250,
+    });
+    const c = copyOf(b.dir);
+    reseal(c, CPMM_EVIDENCE_FILES.ownerReport, (doc) => {
+      const rv = (doc.report as Record<string, unknown>).value as Record<string, unknown>;
+      const q = (rv.handoff as Record<string, unknown>).queue as Record<string, unknown>;
+      for (const t of q.transitions as Record<string, unknown>[]) {
+        t.atMs = (t.atMs as number) - 100_000;
+        if (t.queuedAtMs !== null) t.queuedAtMs = (t.queuedAtMs as number) - 100_000;
+        if (t.expiresAtMs !== null) t.expiresAtMs = (t.expiresAtMs as number) - 100_000;
+      }
+    });
+    const v = verify5(c, b.acqDir);
+    expect(v.integrity.ok).toBe(true);
+    expect(v.rederivation.components!.ownerQueue!.status).toBe("MISMATCH");
+    expect(v.rederivation.implementedComponents).toBe("MISMATCH");
+  });
+
+  it("Q7 (REVIEW): a claimed completion cannot precede its retained HTTP response", async () => {
+    const b = await buildQueueBundle({
+      label: "review-settle-time",
+      arrivals: 1,
+      stallFirstUntilMs: 250,
+    });
+    const baseline = verify5(b.dir, b.acqDir);
+    expect(baseline.rederivation.implementedComponents).toBe("REPRODUCED");
+    const c = copyOf(b.dir);
+    let claimed = 0;
+    reseal(c, CPMM_EVIDENCE_FILES.ownerReport, (doc) => {
+      const rv = (doc.report as Record<string, unknown>).value as Record<string, unknown>;
+      const q = (rv.handoff as Record<string, unknown>).queue as Record<string, unknown>;
+      const t = (q.transitions as Record<string, unknown>[]).find(
+        (x) => x.kind === "ACCOUNT_SETTLED",
+      )!;
+      t.atMs = t.receivedAtMs;
+      claimed = t.atMs as number;
+    });
+    const index = readJson(c, CPMM_EVIDENCE_FILES.exchangeIndex) as {
+      exchanges: { path: string }[];
+    };
+    const ex = readJson(c, index.exchanges[0]!.path) as { entry: { completedAtMs: number } };
+    expect(ex.entry.completedAtMs).toBeGreaterThan(claimed);
+    const v = verify5(c, b.acqDir);
+    expect(v.integrity.ok).toBe(true);
+    expect(v.rederivation.components!.ownerQueue!.status).toBe("MISMATCH");
+    expect(v.rederivation.implementedComponents).toBe("MISMATCH");
+  });
+
+  it("Q8: chronology controls preserve duplicates settling before first HTTP completion, cancellations, and no-HTTP outcomes", async () => {
+    // 1. Legitimate duplicate settles BEFORE the first occurrence's stalled HTTP exchange completes.
+    const dup = await buildQueueBundle({
+      label: "q8-dup",
+      maxOutstanding: 2,
+      arrivalSignatures: [1, 1],
+      stallFirstUntilMs: 250,
+    });
+    const vDup = verify5(dup.dir, dup.acqDir);
+    expect(vDup.integrity).toEqual({ ok: true, problems: [] });
+    expect(vDup.rederivation.implementedComponents).toBe("REPRODUCED");
+    expect(vDup.rederivation.components!.ownerQueue).toMatchObject({
+      status: "STRUCTURALLY_CONSISTENT",
+      queueProofAvailable: true,
+      frontierComplete: true,
+      coverage: { timing: true },
+    });
+
+    // 2. Caller cancellation during active HTTP aborts cleanly (CANCELLED_IN_FLIGHT + QUEUE_ABORTED).
+    const cancel = await buildQueueBundle({ label: "q8-cancel", arrivals: 3, mode: "cancel" });
+    expect(cancel.report.terminal.cause).toBe("CANCELLED");
+    const vCancel = verify5(cancel.dir, cancel.acqDir);
+    expect(vCancel.integrity).toEqual({ ok: true, problems: [] });
+    expect(vCancel.rederivation.components!.ownerQueue).toMatchObject({
+      status: "STRUCTURALLY_CONSISTENT",
+      queueProofAvailable: true,
+      frontierComplete: true,
+      coverage: { timing: true },
+    });
+
+    // 3. Outcomes requiring no HTTP request/response (TRACKING_CAPACITY_REACHED) verify cleanly.
+    const noHttp = await buildQueueBundle({
+      label: "q8-no-http",
+      arrivals: 2,
+      adapterMaxTracked: 1,
+      stallFirstUntilMs: 250,
+    });
+    const vNoHttp = verify5(noHttp.dir, noHttp.acqDir);
+    expect(vNoHttp.integrity).toEqual({ ok: true, problems: [] });
+    expect(vNoHttp.rederivation.implementedComponents).toBe("REPRODUCED");
+    expect(vNoHttp.rederivation.components!.ownerQueue).toMatchObject({
+      status: "STRUCTURALLY_CONSISTENT",
+      queueProofAvailable: true,
+      frontierComplete: true,
+      checked: { dispatches: 2, settlements: 2, ledgerCallsCompared: 2 },
+      coverage: { timing: true },
+    });
+  });
+
+  it("Q9: missing timing limits queue proof while isolated chronology mutations fail as MISMATCH even in truncated logs", async () => {
+    const base = await buildQueueBundle({
+      label: "q9-base",
+      arrivals: 3,
+      stallFirstUntilMs: 250,
+    });
+
+    // Missing HTTP completion timestamp limits proof and coverage.timing cleanly.
+    const noCompleted = copyOf(base.dir);
+    reseal(noCompleted, CPMM_EVIDENCE_FILES.sessionLedger, (doc) => {
+      const entries = (doc.window as Record<string, unknown>).value as Record<string, unknown>[];
+      entries[0]!.completedAtMs = null;
+      entries[0]!.bodyComplete = false;
+    });
+    reseal(noCompleted, "exchanges/000001.json", (doc) => {
+      (doc.entry as Record<string, unknown>).completedAtMs = null;
+      (doc.entry as Record<string, unknown>).bodyComplete = false;
+      doc.bodyState = "NOT_READ";
+      doc.observedBodyBytes = null;
+      doc.body = null;
+    });
+    const vMissingEx = verify5(noCompleted, base.acqDir);
+    expect(vMissingEx.integrity).toEqual({ ok: true, problems: [] });
+    expect(vMissingEx.rederivation.components!.ownerQueue).toMatchObject({
+      status: "MISSING_EVIDENCE",
+      queueProofAvailable: false,
+      coverage: { timing: false },
+    });
+    expect(vMissingEx.rederivation.components!.ownerQueue!.findings).toContain(
+      "MISSING_EVIDENCE:QUEUE_EXCHANGE_TIMING_UNAVAILABLE",
+    );
+
+    // Dropped collector notifications also limit proof and coverage.timing.
+    const noNotes = copyOf(base.dir);
+    reseal(noNotes, CPMM_EVIDENCE_FILES.collector, (doc) => {
+      const notesVal = (doc.notifications as Record<string, unknown>).value as unknown[];
+      notesVal.pop();
+      for (const sec of ["counters", "epochReport"] as const) {
+        const mr = ((doc[sec] as Record<string, unknown>).value as Record<string, unknown>)
+          .metadataRetention as Record<string, unknown>;
+        mr.notificationRecordsRetained = notesVal.length;
+        mr.notificationRecordsDropped = 1;
+        mr.complete = false;
+      }
+    });
+    const vNoNotes = verify5(noNotes, base.acqDir);
+    expect(vNoNotes.integrity).toEqual({ ok: true, problems: [] });
+    expect(vNoNotes.rederivation.components!.ownerQueue).toMatchObject({
+      status: "MISSING_EVIDENCE",
+      queueProofAvailable: false,
+      coverage: { collectorNotificationsComplete: false, timing: false },
+    });
+
+    // Isolated chronology mutations on full bundle:
+    const expectChronologyMismatch = (
+      label: string,
+      mutate: (c: string) => void,
+      expectedFinding: string,
+    ) => {
+      const c = copyOf(base.dir);
+      mutate(c);
+      const v = verify5(c, base.acqDir);
+      expect(v.integrity, label).toEqual({ ok: true, problems: [] });
+      expect(v.rederivation.components!.ownerQueue!.status, label).toBe("MISMATCH");
+      expect(v.rederivation.components!.ownerQueue!.findings, label).toContain(expectedFinding);
+    };
+
+    expectChronologyMismatch(
+      "atMs < receivedAtMs",
+      (c) =>
+        reseal(c, CPMM_EVIDENCE_FILES.ownerReport, (doc) => {
+          const rv = (doc.report as Record<string, unknown>).value as Record<string, unknown>;
+          const q = (rv.handoff as Record<string, unknown>).queue as Record<string, unknown>;
+          const t = (q.transitions as Record<string, unknown>[])[0]!;
+          t.atMs = (t.receivedAtMs as number) - 1;
+        }),
+      "MISMATCH:QUEUE_TRANSITION_BEFORE_RECEIPT",
+    );
+
+    expectChronologyMismatch(
+      "queuedAtMs < receivedAtMs",
+      (c) =>
+        reseal(c, CPMM_EVIDENCE_FILES.ownerReport, (doc) => {
+          const rv = (doc.report as Record<string, unknown>).value as Record<string, unknown>;
+          const q = (rv.handoff as Record<string, unknown>).queue as Record<string, unknown>;
+          const t = (q.transitions as Record<string, unknown>[]).find(
+            (x) => x.kind === "ENQUEUED",
+          )!;
+          t.atMs = (t.receivedAtMs as number) - 1;
+          t.queuedAtMs = t.atMs;
+          t.expiresAtMs = (t.queuedAtMs as number) + 20_000;
+        }),
+      "MISMATCH:QUEUE_ENQUEUE_BEFORE_RECEIPT",
+    );
+
+    expectChronologyMismatch(
+      "atMs > settledAtMs",
+      (c) =>
+        reseal(c, CPMM_EVIDENCE_FILES.ownerReport, (doc) => {
+          const rv = (doc.report as Record<string, unknown>).value as Record<string, unknown>;
+          const q = (rv.handoff as Record<string, unknown>).queue as Record<string, unknown>;
+          const ts = q.transitions as Record<string, unknown>[];
+          ts[ts.length - 1]!.atMs = (rv.settledAtMs as number) + 1;
+        }),
+      "MISMATCH:QUEUE_LIFECYCLE_TIMING",
+    );
+
+    expectChronologyMismatch(
+      "exchange dispatchedAtMs < dispatch transition atMs",
+      (c) => {
+        reseal(c, CPMM_EVIDENCE_FILES.sessionLedger, (doc) => {
+          const entries = (doc.window as Record<string, unknown>).value as Record<
+            string,
+            unknown
+          >[];
+          entries[0]!.dispatchedAtMs = (entries[0]!.dispatchedAtMs as number) - 1;
+        });
+        reseal(c, "exchanges/000001.json", (doc) => {
+          (doc.entry as Record<string, unknown>).dispatchedAtMs =
+            ((doc.entry as Record<string, unknown>).dispatchedAtMs as number) - 1;
+        });
+      },
+      "MISMATCH:QUEUE_EXCHANGE_BEFORE_DISPATCH",
+    );
+
+    // Chronology contradictions MUST STILL fail as MISMATCH inside a truncated transition log.
+    const trunc = await buildQueueBundle({
+      label: "q9-trunc",
+      arrivals: 3,
+      maxOutstanding: 1,
+      pendingQueue: { maxQueuedResolutions: 8, maxQueueWaitMs: 20_000, maxRetainedTransitions: 4 },
+      stallFirstUntilMs: 250,
+    });
+    expect(trunc.report.handoff.queue!.transitionsDropped).toBeGreaterThan(0);
+    expect(trunc.report.handoff.queue!.transitions.some((t) => t.kind === "ACCOUNT_SETTLED")).toBe(
+      true,
+    );
+    const truncTamper = copyOf(trunc.dir);
+    reseal(truncTamper, CPMM_EVIDENCE_FILES.ownerReport, (doc) => {
+      const rv = (doc.report as Record<string, unknown>).value as Record<string, unknown>;
+      const q = (rv.handoff as Record<string, unknown>).queue as Record<string, unknown>;
+      const settledT = (q.transitions as Record<string, unknown>[]).find(
+        (x) => x.kind === "ACCOUNT_SETTLED",
+      )!;
+      settledT.atMs = settledT.receivedAtMs;
+    });
+    const vTrunc = verify5(truncTamper, trunc.acqDir);
+    expect(vTrunc.integrity).toEqual({ ok: true, problems: [] });
+    expect(vTrunc.rederivation.components!.ownerQueue!.status).toBe("MISMATCH");
+    expect(vTrunc.rederivation.components!.ownerQueue!.findings).toContain(
+      "MISMATCH:QUEUE_SETTLEMENT_BEFORE_EXCHANGE",
+    );
+  });
+
+  it("Q10: mixed queued and never-queued ownership loss and truncated ownership-loss conservation", async () => {
+    const mixed = await buildQueueBundle({
+      label: "q10-mixed",
+      arrivals: 3,
+      mode: "ownership_mixed",
+    });
+    expect(mixed.report.terminal.cause).toBe("EPOCH_OWNERSHIP_LOST");
+    expect(mixed.report.handoff.unprocessed.ownershipLost).toBe(3); // 2 queued + 1 never-queued
+    const vMixed = verify5(mixed.dir, mixed.acqDir);
+    expect(vMixed.integrity).toEqual({ ok: true, problems: [] });
+    expect(vMixed.rederivation.components!.ownerQueue).toMatchObject({
+      status: "MISSING_EVIDENCE",
+      queueProofAvailable: false,
+      frontierComplete: false,
+      findings: ["MISSING_EVIDENCE:QUEUE_FRONTIER_INCOMPLETE"],
+    });
+
+    // Tampering queued -> false on a queued OWNERSHIP_LOST abandonment is still caught.
+    const flipped = copyOf(mixed.dir);
+    reseal(flipped, CPMM_EVIDENCE_FILES.ownerReport, (doc) => {
+      const rv = (doc.report as Record<string, unknown>).value as Record<string, unknown>;
+      const q = (rv.handoff as Record<string, unknown>).queue as Record<string, unknown>;
+      const ab = (q.transitions as Record<string, unknown>[]).find(
+        (t) => t.kind === "ABANDONED" && t.queued === true && t.reason === "OWNERSHIP_LOST",
+      )!;
+      ab.queued = false;
+      ab.queuedAtMs = null;
+      ab.expiresAtMs = null;
+      ab.waitMs = null;
+      ab.queueDepth = 1;
+    });
+    expect(verify5(flipped, mixed.acqDir).rederivation.components!.ownerQueue!.status).toBe(
+      "MISMATCH",
+    );
+
+    // Truncated transitions on ownership_mixed must preserve valid partition without false mismatch,
+    // while still flagging impossible conservation totals.
+    const truncOwn = await buildQueueBundle({
+      label: "q10-trunc",
+      arrivals: 3,
+      mode: "ownership_mixed",
+      pendingQueue: { maxQueuedResolutions: 8, maxQueueWaitMs: 20_000, maxRetainedTransitions: 3 },
+    });
+    expect(truncOwn.report.handoff.queue!.transitionsDropped).toBeGreaterThan(0);
+    const vTruncOwn = verify5(truncOwn.dir, truncOwn.acqDir);
+    expect(vTruncOwn.integrity).toEqual({ ok: true, problems: [] });
+    expect(vTruncOwn.rederivation.components!.ownerQueue).toMatchObject({
+      status: "MISSING_EVIDENCE",
+      queueProofAvailable: false,
+      frontierComplete: false,
+    });
+    expect(vTruncOwn.rederivation.components!.ownerQueue!.findings).not.toContain(
+      "MISMATCH:QUEUE_CONSERVATION",
+    );
+    expect(vTruncOwn.rederivation.components!.ownerQueue!.findings).not.toContain(
+      "MISMATCH:QUEUE_ENVELOPE_CONSERVATION",
+    );
+
+    const badPartition = copyOf(truncOwn.dir);
+    reseal(badPartition, CPMM_EVIDENCE_FILES.ownerReport, (doc) => {
+      const rv = (doc.report as Record<string, unknown>).value as Record<string, unknown>;
+      const q = (rv.handoff as Record<string, unknown>).queue as Record<string, unknown>;
+      q.enqueued = (q.enqueued as number) + 2;
+    });
+    const vBad = verify5(badPartition, truncOwn.acqDir);
+    expect(vBad.rederivation.components!.ownerQueue!.status).toBe("MISMATCH");
+    expect(vBad.rederivation.components!.ownerQueue!.findings).toContain(
+      "MISMATCH:QUEUE_ENVELOPE_CONSERVATION",
     );
   });
 });

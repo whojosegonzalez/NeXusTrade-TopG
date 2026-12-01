@@ -6767,12 +6767,67 @@ interface SimActiveItem extends SimQueuedItem {
 }
 
 interface SimDispatchEntry {
+  readonly index: number;
   readonly notificationSequence: number;
   readonly signature: string;
   readonly receivedAtMs: number;
+  readonly dispatchAtMs: number;
   settledKind: "ACCOUNT_SETTLED" | "ACCOUNT_THREW" | "ACCOUNT_REJECTED" | null;
   outcome: unknown;
   disposition: unknown;
+}
+
+interface QueueExchangeTiming {
+  readonly dispatchedAtMs: number | null;
+  readonly completedAtMs: number | null;
+  ambiguous: boolean;
+}
+
+function collectExchangeTimingBySig(docs: Map<string, Record<string, unknown>>): {
+  readonly bySig: ReadonlyMap<string, QueueExchangeTiming>;
+  readonly sessionWindowComplete: boolean;
+} {
+  const bySig = new Map<string, QueueExchangeTiming>();
+  const seenSeq = new Set<number>();
+  const recordEntry = (entry: unknown): void => {
+    if (
+      !isRec(entry) ||
+      entry.purpose !== CPMM_TX_PURPOSE ||
+      typeof entry.requestedIdentity !== "string"
+    ) {
+      return;
+    }
+    const prev = bySig.get(entry.requestedIdentity);
+    if (prev !== undefined) {
+      prev.ambiguous = true;
+      return;
+    }
+    bySig.set(entry.requestedIdentity, {
+      dispatchedAtMs: isInt(entry.dispatchedAtMs) ? entry.dispatchedAtMs : null,
+      completedAtMs: isInt(entry.completedAtMs) ? entry.completedAtMs : null,
+      ambiguous: false,
+    });
+  };
+  const sealedIndex = get(docs.get(CPMM_EVIDENCE_FILES.exchangeIndex), "exchanges");
+  if (Array.isArray(sealedIndex)) {
+    for (const x of sealedIndex) {
+      const entry = get(docs.get(get(x, "path") as string), "entry");
+      if (isRec(entry) && isInt(entry.seq)) seenSeq.add(entry.seq);
+      recordEntry(entry);
+    }
+  }
+  const sessionDoc = docs.get(CPMM_EVIDENCE_FILES.sessionLedger);
+  const obsWindow = sessionDoc !== undefined ? observationWindow(sessionDoc) : undefined;
+  if (obsWindow !== undefined && obsWindow.status !== "UNAVAILABLE") {
+    const windowEntries = get(sessionDoc, "window", "value");
+    if (Array.isArray(windowEntries)) {
+      for (const w of windowEntries) {
+        if (isRec(w) && isInt(w.seq) && seenSeq.has(w.seq)) continue;
+        recordEntry(w);
+      }
+    }
+  }
+  return { bySig, sessionWindowComplete: obsWindow?.status === "CONSISTENT" };
 }
 
 function sameIdentity(
@@ -6984,31 +7039,18 @@ function checkOwnerQueueStructure(
     f.add("MISMATCH", "QUEUE_FRONTIER_COMPLETENESS");
   }
 
-  // Conservation equations across counters.
-  const queueUnprocTotal = qUnproc.queueTimeout + qUnproc.queueAborted + qUnproc.queueDrainExpired;
-  const nonQueueUnprocTotal =
-    (unproc.capacity as number) +
-    (unproc.intakeStopped as number) +
-    (unproc.ownershipLost as number);
-  const allUnprocTotal = queueUnprocTotal + nonQueueUnprocTotal;
+  // Fixed-category conservation equations (ownershipLost split between queued and never-queued
+  // is resolved after replaying transitions).
+  const queueOnlyOther = qUnproc.queueTimeout + qUnproc.queueAborted + qUnproc.queueDrainExpired;
+  const nonQueueOther = (unproc.capacity as number) + (unproc.intakeStopped as number);
+  const ownershipLostTotal = unproc.ownershipLost as number;
+  const allUnprocTotal = queueOnlyOther + nonQueueOther + ownershipLostTotal;
   if (q.pendingAtSettlement !== 0) f.add("MISMATCH", "QUEUE_PENDING_AT_SETTLEMENT");
   if ((q.maxDepthObserved as number) > maxQueuedResolutions) {
     f.add("MISMATCH", "QUEUE_DEPTH_EXCEEDED");
   }
   if ((q.directStarts as number) + (q.dequeued as number) !== handoff.accountAttempts) {
     f.add("MISMATCH", "QUEUE_ATTEMPT_CONSERVATION");
-  }
-  if (
-    (q.enqueued as number) + (q.directStarts as number) + nonQueueUnprocTotal !==
-    handoff.envelopesAccepted
-  ) {
-    f.add("MISMATCH", "QUEUE_ENVELOPE_CONSERVATION");
-  }
-  if (
-    (q.dequeued as number) + queueUnprocTotal + (q.pendingAtSettlement as number) !==
-    q.enqueued
-  ) {
-    f.add("MISMATCH", "QUEUE_CONSERVATION");
   }
   if (allUnprocTotal !== retainedUnproc.length + (unproc.dropped as number)) {
     f.add("MISMATCH", "QUEUE_UNPROCESSED_CONSERVATION");
@@ -7028,7 +7070,7 @@ function checkOwnerQueueStructure(
     f.add("MISMATCH", "QUEUE_SETTLEMENT_CONSERVATION");
   }
 
-  // Collector notification lookup.
+  // Collector notification, ledger records/settlements, and exchange timing lookups.
   const collectorNoteBySeq = new Map<number, Record<string, unknown>>();
   if (collectorNotes !== undefined) {
     for (const n of collectorNotes) {
@@ -7042,6 +7084,23 @@ function checkOwnerQueueStructure(
       f.add("MISMATCH", "QUEUE_ENVELOPE_NOTIFICATION_COUNT");
     }
   }
+  const ledgerDoc = docs.get(CPMM_EVIDENCE_FILES.ledger);
+  const ledgerRecordsRaw =
+    get(ledgerDoc, "records", "status") === "READ" ? get(ledgerDoc, "records", "value") : undefined;
+  const ledgerRecordBySig = new Map<string, Record<string, unknown>>();
+  if (Array.isArray(ledgerRecordsRaw)) {
+    for (const r of ledgerRecordsRaw) {
+      if (isRec(r) && typeof r.signature === "string") ledgerRecordBySig.set(r.signature, r);
+    }
+  }
+  const accountCalls = ledgerCalls.filter((c) => c.kind === "ACCOUNT_CALL");
+  const settlementByCall = new Map<number, Record<string, unknown>>();
+  for (const c of ledgerCalls) {
+    if (c.kind === "ACCOUNT_SETTLEMENT" && positiveInt(c.call)) {
+      settlementByCall.set(c.call as number, c);
+    }
+  }
+  const { bySig: exchangeBySig, sessionWindowComplete } = collectExchangeTimingBySig(docs);
 
   // Replay the transition prefix step by step.
   const simQueue: SimQueuedItem[] = [];
@@ -7062,8 +7121,18 @@ function checkOwnerQueueStructure(
   let simSettledInvalid = 0;
   let simSettledCapacity = 0;
   let notificationsCompared = 0;
+  let exchangeTimingMissing = false;
   const deadlines = isRec(report.deadlines) ? (report.deadlines as Record<string, number>) : null;
+  const startedAtMs = deadlines === null ? null : (deadlines.startedAtMs ?? null);
+  const intakeEndMs = deadlines === null ? null : (deadlines.intakeEndMs ?? null);
   const drainDeadlineMs = deadlines === null ? null : (deadlines.drainDeadlineMs ?? null);
+  const settledAtMs = report.settledAtMs as number;
+  const openedAtMs = get(report, "transport", "openedAtMs");
+  const intakeStoppedAtMs = get(report, "intake", "stoppedAtMs");
+
+  if (!clockUncertain && deadlines === null && transitions.length > 0) {
+    f.add("MISMATCH", "QUEUE_LIFECYCLE_TIMING");
+  }
 
   for (let i = 0; i < transitions.length; i++) {
     const raw = transitions[i];
@@ -7073,8 +7142,39 @@ function checkOwnerQueueStructure(
     }
     if (raw.seq !== i + 1) f.add("MISMATCH", "QUEUE_TRANSITION_SEQUENCE");
     const atMs = raw.atMs as number;
-    if (!clockUncertain && prevAtMs !== null && atMs < prevAtMs) {
-      f.add("MISMATCH", "QUEUE_TRANSITION_TIME_REGRESSION");
+    if (!clockUncertain) {
+      if (prevAtMs !== null && atMs < prevAtMs) {
+        f.add("MISMATCH", "QUEUE_TRANSITION_TIME_REGRESSION");
+      }
+      if (atMs < (raw.receivedAtMs as number)) {
+        f.add("MISMATCH", "QUEUE_TRANSITION_BEFORE_RECEIPT");
+      }
+      if (raw.queuedAtMs !== null && (raw.queuedAtMs as number) < (raw.receivedAtMs as number)) {
+        f.add("MISMATCH", "QUEUE_ENQUEUE_BEFORE_RECEIPT");
+      }
+      if (
+        startedAtMs !== null &&
+        (atMs < startedAtMs ||
+          atMs > settledAtMs ||
+          (raw.queuedAtMs !== null &&
+            ((raw.queuedAtMs as number) < startedAtMs || (raw.queuedAtMs as number) > settledAtMs)))
+      ) {
+        f.add("MISMATCH", "QUEUE_LIFECYCLE_TIMING");
+      }
+      if (isInt(openedAtMs) && atMs < openedAtMs) {
+        f.add("MISMATCH", "QUEUE_LIFECYCLE_TIMING");
+      }
+      if (
+        (raw.kind === "ENQUEUED" || raw.kind === "DIRECT_ACCOUNT_START") &&
+        ((startedAtMs !== null &&
+          intakeEndMs !== null &&
+          ((raw.receivedAtMs as number) < startedAtMs ||
+            (raw.receivedAtMs as number) >= intakeEndMs)) ||
+          (isInt(intakeStoppedAtMs) &&
+            ((raw.receivedAtMs as number) > intakeStoppedAtMs || atMs > intakeStoppedAtMs)))
+      ) {
+        f.add("MISMATCH", "QUEUE_LIFECYCLE_TIMING");
+      }
     }
     prevAtMs = atMs;
 
@@ -7167,9 +7267,11 @@ function checkOwnerQueueStructure(
           waitMs: null,
         });
         dispatchLog.push({
+          index: dispatchLog.length,
           notificationSequence: notifSeq,
           signature: identity.signature,
           receivedAtMs: identity.receivedAtMs,
+          dispatchAtMs: atMs,
           settledKind: null,
           outcome: null,
           disposition: null,
@@ -7217,9 +7319,11 @@ function checkOwnerQueueStructure(
           waitMs: raw.waitMs as number | null,
         });
         dispatchLog.push({
+          index: dispatchLog.length,
           notificationSequence: notifSeq,
           signature: identity.signature,
           receivedAtMs: identity.receivedAtMs,
+          dispatchAtMs: atMs,
           settledKind: null,
           outcome: null,
           disposition: null,
@@ -7248,6 +7352,9 @@ function checkOwnerQueueStructure(
         if (raw.reason !== null || raw.queueDepth !== simQueue.length) {
           f.add("MISMATCH", "QUEUE_OUTCOME_FIELDS");
         }
+        const entry = dispatchLog.find(
+          (d) => d.notificationSequence === notifSeq && d.settledKind === null,
+        );
         if (raw.kind === "ACCOUNT_SETTLED") {
           if (
             !ACCOUNT_RESULT_STATUSES.has(raw.outcome) ||
@@ -7257,8 +7364,61 @@ function checkOwnerQueueStructure(
           ) {
             f.add("MISMATCH", "QUEUE_OUTCOME_FIELDS");
           }
-          if (raw.outcome === "RECORDED") simSettledRecorded++;
-          else if (raw.outcome === "DUPLICATE") simSettledDuplicate++;
+          if (raw.outcome === "RECORDED") {
+            simSettledRecorded++;
+            // Only the first RECORDED settlement may dispatch HTTP; DUPLICATE, INVALID,
+            // CAPACITY_REFUSED, ACCOUNT_THREW, ACCOUNT_REJECTED, and !requiresDispatch facts do not.
+            const matchedCall =
+              ledgerCallsComplete &&
+              ownership.ledgerEpochIntact === true &&
+              entry !== undefined &&
+              entry.index < accountCalls.length
+                ? accountCalls[entry.index]
+                : undefined;
+            const matchedSettlement =
+              matchedCall !== undefined && positiveInt(matchedCall.call)
+                ? settlementByCall.get(matchedCall.call as number)
+                : undefined;
+            const matchedRecord = ledgerRecordBySig.get(identity.signature);
+            const factKind =
+              matchedSettlement !== undefined && typeof matchedSettlement.factKind === "string"
+                ? matchedSettlement.factKind
+                : matchedRecord !== undefined && typeof matchedRecord.factKind === "string"
+                  ? matchedRecord.factKind
+                  : null;
+            const factCode =
+              matchedSettlement !== undefined && typeof matchedSettlement.factKind === "string"
+                ? matchedSettlement.factCode
+                : matchedRecord !== undefined
+                  ? matchedRecord.factCode
+                  : null;
+            if (factKind === null) {
+              exchangeTimingMissing = true;
+            } else if (requiresDispatch(factKind, factCode)) {
+              const ex = exchangeBySig.get(identity.signature);
+              if (ex === undefined) {
+                if (sessionWindowComplete) f.add("MISMATCH", "QUEUE_EXCHANGE_MISSING");
+                else exchangeTimingMissing = true;
+              } else if (ex.ambiguous) {
+                f.add("MISMATCH", "QUEUE_EXCHANGE_AMBIGUOUS");
+              } else if (ex.dispatchedAtMs === null || ex.completedAtMs === null) {
+                exchangeTimingMissing = true;
+              } else if (!clockUncertain) {
+                if (ex.completedAtMs < ex.dispatchedAtMs) {
+                  f.add("MISMATCH", "QUEUE_EXCHANGE_TIMING_REGRESSION");
+                }
+                if (ex.dispatchedAtMs < identity.receivedAtMs) {
+                  f.add("MISMATCH", "QUEUE_EXCHANGE_BEFORE_RECEIPT");
+                }
+                if (entry !== undefined && ex.dispatchedAtMs < entry.dispatchAtMs) {
+                  f.add("MISMATCH", "QUEUE_EXCHANGE_BEFORE_DISPATCH");
+                }
+                if (atMs < ex.completedAtMs) {
+                  f.add("MISMATCH", "QUEUE_SETTLEMENT_BEFORE_EXCHANGE");
+                }
+              }
+            }
+          } else if (raw.outcome === "DUPLICATE") simSettledDuplicate++;
           else if (raw.outcome === "INVALID") simSettledInvalid++;
           else if (raw.outcome === "CAPACITY_REFUSED") simSettledCapacity++;
         } else {
@@ -7268,9 +7428,6 @@ function checkOwnerQueueStructure(
           if (raw.kind === "ACCOUNT_THREW") simThrew++;
           else simRejected++;
         }
-        const entry = dispatchLog.find(
-          (d) => d.notificationSequence === notifSeq && d.settledKind === null,
-        );
         if (entry !== undefined) {
           entry.settledKind = raw.kind;
           entry.outcome = raw.outcome;
@@ -7358,7 +7515,30 @@ function checkOwnerQueueStructure(
   }
 
   const abandonedByReason = (r: string) => abandonedLog.filter((a) => a.reason === r).length;
+  const prefixQueuedOwnershipLost = abandonedLog.filter(
+    (a) => a.reason === "OWNERSHIP_LOST" && a.queued === true,
+  ).length;
+  const prefixNonQueuedOwnershipLost = abandonedLog.filter(
+    (a) => a.reason === "OWNERSHIP_LOST" && a.queued === false,
+  ).length;
   if (transitionsComplete) {
+    if (prefixQueuedOwnershipLost + prefixNonQueuedOwnershipLost !== ownershipLostTotal) {
+      f.add("MISMATCH", "QUEUE_UNPROCESSED_COUNT");
+    }
+    const queueUnprocTotal = queueOnlyOther + prefixQueuedOwnershipLost;
+    const nonQueueUnprocTotal = nonQueueOther + prefixNonQueuedOwnershipLost;
+    if (
+      (q.enqueued as number) + (q.directStarts as number) + nonQueueUnprocTotal !==
+      handoff.envelopesAccepted
+    ) {
+      f.add("MISMATCH", "QUEUE_ENVELOPE_CONSERVATION");
+    }
+    if (
+      (q.dequeued as number) + queueUnprocTotal + (q.pendingAtSettlement as number) !==
+      q.enqueued
+    ) {
+      f.add("MISMATCH", "QUEUE_CONSERVATION");
+    }
     if (simEnqueued !== q.enqueued) f.add("MISMATCH", "QUEUE_ENQUEUED_COUNT");
     if (simDirectStarts !== q.directStarts) f.add("MISMATCH", "QUEUE_DIRECT_STARTS_COUNT");
     if (simDequeued !== q.dequeued) f.add("MISMATCH", "QUEUE_DEQUEUED_COUNT");
@@ -7384,7 +7564,7 @@ function checkOwnerQueueStructure(
     if (
       abandonedByReason("CAPACITY") !== unproc.capacity ||
       abandonedByReason("INTAKE_STOPPED") !== unproc.intakeStopped ||
-      abandonedByReason("OWNERSHIP_LOST") !== unproc.ownershipLost ||
+      abandonedByReason("OWNERSHIP_LOST") !== ownershipLostTotal ||
       abandonedByReason("QUEUE_TIMEOUT") !== qUnproc.queueTimeout ||
       abandonedByReason("QUEUE_ABORTED") !== qUnproc.queueAborted ||
       abandonedByReason("QUEUE_DRAIN_EXPIRED") !== qUnproc.queueDrainExpired
@@ -7392,6 +7572,29 @@ function checkOwnerQueueStructure(
       f.add("MISMATCH", "QUEUE_UNPROCESSED_COUNT");
     }
   } else {
+    const impliedQueuedOL =
+      (q.enqueued as number) -
+      (q.dequeued as number) -
+      queueOnlyOther -
+      (q.pendingAtSettlement as number);
+    const impliedNonQueuedOL =
+      (handoff.envelopesAccepted as number) -
+      (q.enqueued as number) -
+      (q.directStarts as number) -
+      nonQueueOther;
+    if (
+      impliedQueuedOL < prefixQueuedOwnershipLost ||
+      impliedQueuedOL > ownershipLostTotal - prefixNonQueuedOwnershipLost
+    ) {
+      f.add("MISMATCH", "QUEUE_CONSERVATION");
+    }
+    if (
+      impliedNonQueuedOL < prefixNonQueuedOwnershipLost ||
+      impliedNonQueuedOL > ownershipLostTotal - prefixQueuedOwnershipLost ||
+      impliedQueuedOL + impliedNonQueuedOL !== ownershipLostTotal
+    ) {
+      f.add("MISMATCH", "QUEUE_ENVELOPE_CONSERVATION");
+    }
     if (
       simEnqueued > (q.enqueued as number) ||
       simDirectStarts > (q.directStarts as number) ||
@@ -7406,7 +7609,7 @@ function checkOwnerQueueStructure(
       simSettledCapacity > (settled.capacityRefused as number) ||
       abandonedByReason("CAPACITY") > (unproc.capacity as number) ||
       abandonedByReason("INTAKE_STOPPED") > (unproc.intakeStopped as number) ||
-      abandonedByReason("OWNERSHIP_LOST") > (unproc.ownershipLost as number) ||
+      abandonedByReason("OWNERSHIP_LOST") > ownershipLostTotal ||
       abandonedByReason("QUEUE_TIMEOUT") > qUnproc.queueTimeout ||
       abandonedByReason("QUEUE_ABORTED") > qUnproc.queueAborted ||
       abandonedByReason("QUEUE_DRAIN_EXPIRED") > qUnproc.queueDrainExpired
@@ -7418,13 +7621,6 @@ function checkOwnerQueueStructure(
   // Cross-check dispatchLog against recorder ledger calls (ACCOUNT_CALL + ACCOUNT_SETTLEMENT).
   let ledgerCallsCompared = 0;
   if (ledgerCallsComplete && ownership.ledgerEpochIntact === true) {
-    const accountCalls = ledgerCalls.filter((c) => c.kind === "ACCOUNT_CALL");
-    const settlementByCall = new Map<number, Record<string, unknown>>();
-    for (const c of ledgerCalls) {
-      if (c.kind === "ACCOUNT_SETTLEMENT" && positiveInt(c.call)) {
-        settlementByCall.set(c.call as number, c);
-      }
-    }
     if (handoff.accountAttempts !== accountCalls.length) {
       f.add("MISMATCH", "QUEUE_LEDGER_CALL_COUNT");
     }
@@ -7477,12 +7673,14 @@ function checkOwnerQueueStructure(
   }
   if (!collectorNotesComplete) f.add("MISSING_EVIDENCE", "COLLECTOR_NOTIFICATIONS_UNAVAILABLE");
   if (!ledgerCallsComplete) f.add("MISSING_EVIDENCE", "LEDGER_CALLS_INCOMPLETE");
+  if (exchangeTimingMissing) f.add("MISSING_EVIDENCE", "QUEUE_EXCHANGE_TIMING_UNAVAILABLE");
 
   const settlementsCount = transitions.filter(
     (t) =>
       isRec(t) &&
       (t.kind === "ACCOUNT_SETTLED" || t.kind === "ACCOUNT_THREW" || t.kind === "ACCOUNT_REJECTED"),
   ).length;
+  const timingComplete = !clockUncertain && collectorNotesComplete && !exchangeTimingMissing;
 
   return ownerQueueResult(
     f,
@@ -7495,14 +7693,14 @@ function checkOwnerQueueStructure(
       ledgerCallsCompared,
       notificationsCompared,
     },
-    Boolean(q.frontierComplete) && collectorNotesComplete && ledgerCallsComplete,
+    Boolean(q.frontierComplete) && collectorNotesComplete && ledgerCallsComplete && timingComplete,
     {
       ownerReportAvailable: true,
       transitionsComplete,
       unprocessedComplete,
       collectorNotificationsComplete: collectorNotesComplete,
       ledgerCallsComplete,
-      timing: !clockUncertain,
+      timing: timingComplete,
     },
     Boolean(q.frontierComplete),
   );
