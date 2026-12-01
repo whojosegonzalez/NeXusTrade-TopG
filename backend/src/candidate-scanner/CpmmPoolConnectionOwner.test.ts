@@ -3161,6 +3161,486 @@ describe("CPMM pool connection owner pending queue (Stage A, synthetic, offline)
     expect(rc.handoff.queue!.frontierComplete).toBe(false);
     expectConserved(c, rc);
   });
+
+  it("Q10: rechecks session stop, drainDeadlineMs, and clock failure during pump boundary reads", async () => {
+    // Case A: session.stop() triggered inside pump ownership read stops dequeuing & abandons queue.
+    let armedA = false;
+    let readsA = 0;
+    let firedA = false;
+    const ea = env({
+      limits: { ...QUEUE_LIMITS, maxOutstandingResolutions: 1 },
+      pendingQueue: QUEUE_V2,
+      ledgerWrap: (real, x) => ({
+        openEpoch: (v: never) => real.openEpoch(v),
+        epochs: () => {
+          const result = real.epochs();
+          const s = x.owner?.getReadinessSnapshot();
+          if (armedA && s?.activeOutstanding === 0 && s.queued > 0 && ++readsA === 2) {
+            firedA = true;
+            armedA = false;
+            x.session.stop("OWNERSHIP_READ_STOP");
+          }
+          return result;
+        },
+        counters: () => real.counters(),
+        getBinding: () => real.getBinding(),
+        account: (v: CpmmNotificationEnvelope, g: CpmmLifecycleGate) => real.account(v, g),
+      }),
+    });
+    const pa = (await openAndAck(ea)).p;
+    const ha = held();
+    await note(ea, 1, { at: RECEIVED_AT, responder: ha.responder });
+    await note(ea, 2, { at: RECEIVED_AT + 10, responder: okTx(2) });
+    armedA = true;
+    ha.result(txResult(signatureOf(1)));
+    await flush(20);
+    await ea.to(ea.state.now + 5_000);
+    const ra = await pa;
+    expect(firedA).toBe(true);
+    expect(ea.session.getLedgerLength()).toBe(1);
+    expect(ra.terminal.cause).toBe("SESSION_STOPPED");
+    expect(ra.cleanup.status).toBe("SETTLED");
+    expect(ra.handoff.queue).toMatchObject({
+      dequeued: 0,
+      unprocessed: { queueTimeout: 0, queueAborted: 1, queueDrainExpired: 0 },
+    });
+    expectConserved(ea, ra);
+
+    // Case B: drainDeadlineMs consumed inside ownership read during normal draining refuses dequeue.
+    let armedB = false;
+    let firedB = false;
+    const drainMs = 2_000;
+    const drainDeadline = INTAKE_END + drainMs;
+    const eb = env({
+      limits: { ...QUEUE_LIMITS, drainMs, maxOutstandingResolutions: 1 },
+      pendingQueue: QUEUE_V2,
+      requestTimeoutMs: 25_000,
+      ledgerWrap: (real, x) => ({
+        openEpoch: (v: never) => real.openEpoch(v),
+        epochs: () => {
+          const result = real.epochs();
+          const s = x.owner?.getReadinessSnapshot();
+          if (armedB && s?.activeOutstanding === 0 && s.queued > 0) {
+            armedB = false;
+            firedB = true;
+            x.state.now = drainDeadline;
+          }
+          return result;
+        },
+        counters: () => real.counters(),
+        getBinding: () => real.getBinding(),
+        account: (v: CpmmNotificationEnvelope, g: CpmmLifecycleGate) => real.account(v, g),
+      }),
+    });
+    const pb = (await openAndAck(eb)).p;
+    const hb = held();
+    await note(eb, 1, { at: NOMINAL_END - 200, responder: hb.responder });
+    await note(eb, 2, { at: NOMINAL_END - 100, responder: okTx(2) });
+    await finishAtNominalEnd(eb);
+    armedB = true;
+    hb.result(txResult(signatureOf(1)));
+    await flush(20);
+    await eb.to(drainDeadline + 5_000);
+    const rb = await pb;
+    expect(firedB).toBe(true);
+    expect(eb.session.getLedgerLength()).toBe(1);
+    expect(rb.terminal.cause).toBe("OBSERVATION_COMPLETED");
+    expect(rb.drain).toEqual({ status: "EXPIRED", outstandingAtDeadline: 0 });
+    expect(rb.uncertainties).toContain("DRAIN_EXPIRED");
+    expect(rb.cleanup.status).toBe("SETTLED");
+    expect(rb.handoff.queue).toMatchObject({
+      dequeued: 0,
+      unprocessed: { queueTimeout: 0, queueAborted: 0, queueDrainExpired: 1 },
+    });
+    expectConserved(eb, rb);
+  });
+
+  it("Q11: keeps snapshot counters and transitions coherent through fulfilled, rejected, and throwing callbacks", async () => {
+    let mode = 0;
+    const e = env({
+      limits: { ...QUEUE_LIMITS, maxOutstandingResolutions: 1 },
+      pendingQueue: QUEUE_V2,
+      ledgerWrap: (real) => ({
+        openEpoch: (v: never) => real.openEpoch(v),
+        epochs: () => real.epochs(),
+        counters: () => real.counters(),
+        getBinding: () => real.getBinding(),
+        account: (v: CpmmNotificationEnvelope, g: CpmmLifecycleGate) => {
+          mode++;
+          if (mode === 1) return real.account(v, g);
+          if (mode === 2) throw new Error("sync throw for snapshot coherence");
+          return Promise.reject(new Error("async reject for snapshot coherence"));
+        },
+      }),
+    });
+    const p = (await openAndAck(e)).p;
+    const realNow = e.session.now.bind(e.session);
+    const bad: unknown[] = [];
+    let observe = true;
+    vi.spyOn(e.session, "now").mockImplementation(() => {
+      const now = realNow();
+      if (observe) {
+        const s = e.owner.getReadinessSnapshot();
+        const balance = s.transitionPrefix.reduce(
+          (n, t) =>
+            n +
+            (t.kind === "DIRECT_ACCOUNT_START" || t.kind === "DEQUEUED_ACCOUNT_START"
+              ? 1
+              : t.kind === "ACCOUNT_SETTLED" ||
+                  t.kind === "ACCOUNT_THREW" ||
+                  t.kind === "ACCOUNT_REJECTED"
+                ? -1
+                : 0),
+          0,
+        );
+        const settledTotal =
+          s.settledCounts.recorded +
+          s.settledCounts.duplicate +
+          s.settledCounts.invalid +
+          s.settledCounts.capacityRefused;
+        const transitionSettled = s.transitionPrefix.filter(
+          (t) => t.kind === "ACCOUNT_SETTLED",
+        ).length;
+        const transitionThrew = s.transitionPrefix.filter((t) => t.kind === "ACCOUNT_THREW").length;
+        const transitionRejected = s.transitionPrefix.filter(
+          (t) => t.kind === "ACCOUNT_REJECTED",
+        ).length;
+        if (
+          balance !== s.activeOutstanding ||
+          settledTotal !== transitionSettled ||
+          s.accountThrew !== transitionThrew ||
+          s.accountRejected !== transitionRejected
+        ) {
+          bad.push({
+            active: s.activeOutstanding,
+            balance,
+            settledTotal,
+            transitionSettled,
+            threw: [s.accountThrew, transitionThrew],
+            rejected: [s.accountRejected, transitionRejected],
+            kinds: s.transitionPrefix.map((t) => t.kind),
+          });
+        }
+      }
+      return now;
+    });
+    await note(e, 1, { at: RECEIVED_AT, responder: okTx(1) });
+    await note(e, 2, { at: RECEIVED_AT + 10, responder: null });
+    await note(e, 3, { at: RECEIVED_AT + 20, responder: null });
+    observe = false;
+    await finishNormally(e);
+    const r = await p;
+    expect(bad).toEqual([]);
+    expect(r.handoff.accountThrew).toBe(1);
+    expect(r.handoff.accountRejected).toBe(1);
+    expect(r.handoff.settled.recorded).toBe(1);
+    expectConserved(e, r);
+  });
+
+  it("Q12: handles clock failures and reentrant cancellation during settlement/rejection callbacks without stranding cleanup", async () => {
+    const checkInvariant = (s: CpmmOwnerReadinessSnapshot) => {
+      const balance = s.transitionPrefix.reduce(
+        (n, t) =>
+          n +
+          (t.kind === "DIRECT_ACCOUNT_START" || t.kind === "DEQUEUED_ACCOUNT_START"
+            ? 1
+            : t.kind === "ACCOUNT_SETTLED" ||
+                t.kind === "ACCOUNT_THREW" ||
+                t.kind === "ACCOUNT_REJECTED"
+              ? -1
+              : 0),
+        0,
+      );
+      return balance === s.activeOutstanding;
+    };
+
+    // Case A: clock returns NaN inside onAccountSettled clock callback.
+    let corruptOnNextSettleRead = false;
+    let readsAfterResolve = 0;
+    const ea = env({
+      limits: { ...QUEUE_LIMITS, maxOutstandingResolutions: 1 },
+      pendingQueue: QUEUE_V2,
+      ledgerWrap: (real) => ({
+        openEpoch: (v: never) => real.openEpoch(v),
+        epochs: () => real.epochs(),
+        counters: () => real.counters(),
+        getBinding: () => real.getBinding(),
+        account: (v: CpmmNotificationEnvelope, g: CpmmLifecycleGate) =>
+          real.account(v, g).then((res) => {
+            corruptOnNextSettleRead = true;
+            return res;
+          }),
+      }),
+    });
+    const pa = (await openAndAck(ea)).p;
+    const ha = held();
+    await note(ea, 1, { at: RECEIVED_AT, responder: ha.responder });
+    const realNowA = ea.session.now.bind(ea.session);
+    const coherentA: boolean[] = [];
+    vi.spyOn(ea.session, "now").mockImplementation(() => {
+      coherentA.push(checkInvariant(ea.owner.getReadinessSnapshot()));
+      if (corruptOnNextSettleRead && ++readsAfterResolve === 2) {
+        corruptOnNextSettleRead = false;
+        return Number.NaN;
+      }
+      return realNowA();
+    });
+    ha.result(txResult(signatureOf(1)));
+    await flush(20);
+    await ea.to(ea.state.now + 5_000);
+    const ra = await pa;
+    expect(readsAfterResolve).toBeGreaterThanOrEqual(2);
+    expect(coherentA.every(Boolean)).toBe(true);
+    expect(ra.terminal).toMatchObject({ cause: "OWNER_INTERNAL_ERROR", code: "CLOCK_INVALID" });
+    expect(ra.uncertainties).toContain("CLOCK_INVALID");
+    expect(ra.cleanup.status).toBe("SETTLED");
+    expect(ra.handoff.settled.recorded).toBe(1);
+    expectConserved(ea, ra);
+
+    // Case B: clock regresses inside onAccountRejected clock callback.
+    let armRegress = false;
+    let rejectReads = 0;
+    const eb = env({
+      limits: { ...QUEUE_LIMITS, maxOutstandingResolutions: 1 },
+      pendingQueue: QUEUE_V2,
+      ledgerWrap: (real) => ({
+        openEpoch: (v: never) => real.openEpoch(v),
+        epochs: () => real.epochs(),
+        counters: () => real.counters(),
+        getBinding: () => real.getBinding(),
+        account: () => {
+          armRegress = true;
+          return Promise.reject(new Error("async reject"));
+        },
+      }),
+    });
+    const pb = (await openAndAck(eb)).p;
+    const realNowB = eb.session.now.bind(eb.session);
+    const coherentB: boolean[] = [];
+    vi.spyOn(eb.session, "now").mockImplementation(() => {
+      coherentB.push(checkInvariant(eb.owner.getReadinessSnapshot()));
+      const now = realNowB();
+      if (armRegress && ++rejectReads === 2) {
+        armRegress = false;
+        return now - 1;
+      }
+      return now;
+    });
+    await note(eb, 1, { at: RECEIVED_AT, responder: null });
+    await eb.to(eb.state.now + 5_000);
+    const rb = await pb;
+    expect(rejectReads).toBeGreaterThanOrEqual(2);
+    expect(coherentB.every(Boolean)).toBe(true);
+    expect(rb.terminal).toMatchObject({ cause: "OWNER_INTERNAL_ERROR", code: "CLOCK_REGRESSED" });
+    expect(rb.uncertainties).toContain("CLOCK_REGRESSED");
+    expect(rb.cleanup.status).toBe("SETTLED");
+    expect(rb.handoff.accountRejected).toBe(1);
+    expectConserved(eb, rb);
+
+    // Case C: reentrant abort.abort() inside onAccountSettled clock callback with queued item waiting.
+    let armAbort = false;
+    let settleReads = 0;
+    const ec = env({
+      limits: { ...QUEUE_LIMITS, maxOutstandingResolutions: 1 },
+      pendingQueue: QUEUE_V2,
+      ledgerWrap: (real) => ({
+        openEpoch: (v: never) => real.openEpoch(v),
+        epochs: () => real.epochs(),
+        counters: () => real.counters(),
+        getBinding: () => real.getBinding(),
+        account: (v: CpmmNotificationEnvelope, g: CpmmLifecycleGate) =>
+          real.account(v, g).then((res) => {
+            armAbort = true;
+            return res;
+          }),
+      }),
+    });
+    const pc = (await openAndAck(ec)).p;
+    const hc = held();
+    await note(ec, 1, { at: RECEIVED_AT, responder: hc.responder });
+    await note(ec, 2, { at: RECEIVED_AT + 10, responder: okTx(2) });
+    const realNowC = ec.session.now.bind(ec.session);
+    const coherentC: boolean[] = [];
+    vi.spyOn(ec.session, "now").mockImplementation(() => {
+      coherentC.push(checkInvariant(ec.owner.getReadinessSnapshot()));
+      if (armAbort && ++settleReads === 3) {
+        armAbort = false;
+        ec.abort.abort();
+      }
+      return realNowC();
+    });
+    hc.result(txResult(signatureOf(1)));
+    await flush(20);
+    await ec.to(ec.state.now + 5_000);
+    const rc = await pc;
+    expect(settleReads).toBeGreaterThanOrEqual(3);
+    expect(coherentC.every(Boolean)).toBe(true);
+    expect(ec.session.getLedgerLength()).toBe(1);
+    expect(rc.terminal.cause).toBe("CANCELLED");
+    expect(rc.cleanup.status).toBe("SETTLED");
+    expect(rc.handoff.settled.recorded).toBe(1);
+    expect(rc.handoff.queue).toMatchObject({
+      dequeued: 0,
+      unprocessed: { queueTimeout: 0, queueAborted: 1, queueDrainExpired: 0 },
+    });
+    expectConserved(ec, rc);
+  });
+});
+
+describe("REVIEW Stage A queue boundary checks", () => {
+  const q = { maxQueuedResolutions: 8, maxQueueWaitMs: 20_000, maxRetainedTransitions: 128 };
+  const lim = { maxRetainedUnprocessed: 9, maxOutstandingResolutions: 1 };
+
+  it("REVIEW cancellation during the pump ownership read abandons queued work without dequeue", async () => {
+    let armed = false;
+    let eligibleReads = 0;
+    let fired = false;
+    const e = env({
+      limits: lim,
+      pendingQueue: q,
+      ledgerWrap: (real, x) => ({
+        openEpoch: (v: never) => real.openEpoch(v),
+        epochs: () => {
+          const result = real.epochs();
+          const s = x.owner?.getReadinessSnapshot();
+          if (armed && s?.activeOutstanding === 0 && s.queued > 0 && ++eligibleReads === 2) {
+            fired = true;
+            armed = false;
+            x.abort.abort();
+          }
+          return result;
+        },
+        counters: () => real.counters(),
+        getBinding: () => real.getBinding(),
+        account: (v: CpmmNotificationEnvelope, g: CpmmLifecycleGate) => real.account(v, g),
+      }),
+    });
+    const p = (await openAndAck(e)).p;
+    const h = held();
+    await note(e, 1, { at: RECEIVED_AT, responder: h.responder });
+    await note(e, 2, { at: RECEIVED_AT + 10, responder: okTx(2) });
+    armed = true;
+    h.result(txResult(signatureOf(1)));
+    await flush(20);
+    if (!e.owner.getReadinessSnapshot().terminalCause) e.abort.abort();
+    await e.to(e.state.now + 5_000);
+    const r = await p;
+    expect(fired).toBe(true);
+    expect(e.session.getLedgerLength(), "queued work must not dispatch after external abort").toBe(
+      1,
+    );
+    expect(r.handoff.queue!.dequeued).toBe(0);
+    expect(r.terminal.cause).toBe("CANCELLED");
+    expect(r.cleanup.status).toBe("SETTLED");
+    expect(r.handoff.queue!.unprocessed).toEqual({
+      queueTimeout: 0,
+      queueAborted: 1,
+      queueDrainExpired: 0,
+    });
+    expect(r.handoff.unprocessed.retained[0]).toMatchObject({
+      signature: signatureOf(2),
+      reason: "QUEUE_ABORTED",
+    });
+    expectConserved(e, r);
+  });
+
+  it("REVIEW an ownership read consuming the remaining queue wait cannot dispatch an expired head", async () => {
+    let armed = false;
+    let fired = false;
+    let expiry = 0;
+    const e = env({
+      limits: lim,
+      pendingQueue: q,
+      ledgerWrap: (real, x) => ({
+        openEpoch: (v: never) => real.openEpoch(v),
+        epochs: () => {
+          const result = real.epochs();
+          const s = x.owner?.getReadinessSnapshot();
+          if (armed && s?.activeOutstanding === 0 && s.queued > 0) {
+            armed = false;
+            fired = true;
+            x.state.now = expiry;
+          }
+          return result;
+        },
+        counters: () => real.counters(),
+        getBinding: () => real.getBinding(),
+        account: (v: CpmmNotificationEnvelope, g: CpmmLifecycleGate) => real.account(v, g),
+      }),
+    });
+    const p = (await openAndAck(e)).p;
+    const h = held();
+    await note(e, 1, { at: OBS_START + 1_000, responder: h.responder });
+    await note(e, 2, { at: OBS_START + 1_010, responder: okTx(2) });
+    expiry = e.owner.getReadinessSnapshot().oldestQueuedExpiresAtMs!;
+    armed = true;
+    h.result(txResult(signatureOf(1)));
+    await flush(20);
+    if (!e.owner.getReadinessSnapshot().terminalCause) e.abort.abort();
+    await e.to(e.state.now + 5_000);
+    const r = await p;
+    expect(fired).toBe(true);
+    expect(e.session.getLedgerLength(), "expired queued work must not dispatch").toBe(1);
+    expect(r.handoff.queue!.dequeued).toBe(0);
+    expect(r.terminal).toMatchObject({
+      cause: "PROCESSING_OVERFLOW",
+      code: "QUEUE_WAIT_TIMEOUT",
+    });
+    expect(r.cleanup.status).toBe("SETTLED");
+    expect(r.handoff.queue!.unprocessed).toEqual({
+      queueTimeout: 1,
+      queueAborted: 0,
+      queueDrainExpired: 0,
+    });
+    expect(r.handoff.unprocessed.retained[0]).toMatchObject({
+      signature: signatureOf(2),
+      reason: "QUEUE_TIMEOUT",
+    });
+    expectConserved(e, r);
+  });
+
+  it("REVIEW every observable readiness snapshot agrees with its retained transition prefix", async () => {
+    const e = env({ limits: lim, pendingQueue: q });
+    const p = (await openAndAck(e)).p;
+    const h = held();
+    await note(e, 1, { at: RECEIVED_AT, responder: h.responder });
+    const realNow = e.session.now.bind(e.session);
+    const bad: unknown[] = [];
+    let observe = true;
+    vi.spyOn(e.session, "now").mockImplementation(() => {
+      const now = realNow();
+      if (observe) {
+        const s = e.owner.getReadinessSnapshot();
+        const balance = s.transitionPrefix.reduce(
+          (n, t) =>
+            n +
+            (t.kind === "DIRECT_ACCOUNT_START" || t.kind === "DEQUEUED_ACCOUNT_START"
+              ? 1
+              : t.kind === "ACCOUNT_SETTLED" ||
+                  t.kind === "ACCOUNT_THREW" ||
+                  t.kind === "ACCOUNT_REJECTED"
+                ? -1
+                : 0),
+          0,
+        );
+        if (balance !== s.activeOutstanding) {
+          bad.push({
+            active: s.activeOutstanding,
+            balance,
+            kinds: s.transitionPrefix.map((t) => t.kind),
+          });
+        }
+      }
+      return now;
+    });
+    h.result(txResult(signatureOf(1)));
+    await flush(20);
+    observe = false;
+    await finishNormally(e);
+    const r = await p;
+    expect(bad, "snapshot counters and transition prefix must be atomic").toEqual([]);
+    expectConserved(e, r);
+  });
 });
 
 /** A normal finish that leaves the clock at the nominal end (where settlement happens). */

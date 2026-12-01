@@ -1436,18 +1436,21 @@ export class CpmmPoolConnectionOwner {
     }
   }
 
+  private readSessionStopReason(): unknown {
+    try {
+      return this.session.getStopReason();
+    } catch {
+      return "UNREADABLE";
+    }
+  }
+
   /**
    * Whether external work may start now (no side effects). Messages skip the ownership part: the
    * collector still classifies them, and the check after the call then ends the run, so the
    * envelope is accounted as unprocessed rather than silently refused.
    */
   private admissible(now: number, checkOwnership = true): boolean {
-    let stop: unknown = "UNREADABLE";
-    try {
-      stop = this.session.getStopReason();
-    } catch {
-      stop = "UNREADABLE";
-    }
+    const stop = this.readSessionStopReason();
     return (
       !this.terminal &&
       !this.settled &&
@@ -1497,12 +1500,7 @@ export class CpmmPoolConnectionOwner {
       }
     }
     this.checkOwnership();
-    let stop: unknown = null;
-    try {
-      stop = this.session.getStopReason();
-    } catch {
-      stop = "UNREADABLE";
-    }
+    const stop = this.readSessionStopReason();
     if (stop !== null && !this.sessionStopSeen) {
       this.sessionStopSeen = true;
       if (this.terminal) {
@@ -1521,33 +1519,44 @@ export class CpmmPoolConnectionOwner {
     }
   }
 
+  private expireDrain(now: number): void {
+    if (this.drainStatus !== "PENDING") return;
+    this.drainStatus = "EXPIRED";
+    this.outstandingAtDeadline = this.outstanding;
+    this.drainExpired = true;
+    this.uncertain("DRAIN_EXPIRED");
+    if (this.pendingQueue.length > 0) this.abandonQueue("QUEUE_DRAIN_EXPIRED", now);
+    this.abortGate();
+  }
+
+  private expireQueueHead(now: number): void {
+    if (!this.terminal) {
+      this.terminate("PROCESSING_OVERFLOW", "QUEUE_WAIT_TIMEOUT");
+    } else if (this.drainStatus === "PENDING") {
+      if (this.deadlines && now >= this.deadlines.drainDeadlineMs) {
+        this.expireDrain(now);
+      } else {
+        this.drainStatus = "ABORTED";
+        this.outstandingAtDeadline = this.outstanding;
+        this.uncertain("QUEUE_WAIT_TIMEOUT");
+        this.abandonQueue("QUEUE_TIMEOUT", now);
+        this.abortGate();
+      }
+    }
+  }
+
   /** Applies every check due at `now` (expired deadlines first); never settles. */
-  private enforce(now: number): void {
-    this.observe(now);
+  private enforce(initialNow: number): void {
+    this.observe(initialNow);
+    const now =
+      this.queueConfig !== null && this.pendingQueue.length > 0 ? this.readNow() : initialNow;
     const d = this.deadlines;
     if (
       this.queueConfig !== null &&
       this.pendingQueue.length > 0 &&
       now >= this.pendingQueue[0]!.expiresAtMs
     ) {
-      if (!this.terminal) {
-        this.terminate("PROCESSING_OVERFLOW", "QUEUE_WAIT_TIMEOUT");
-      } else if (this.drainStatus === "PENDING") {
-        if (d && now >= d.drainDeadlineMs) {
-          this.drainStatus = "EXPIRED";
-          this.outstandingAtDeadline = this.outstanding;
-          this.drainExpired = true;
-          this.uncertain("DRAIN_EXPIRED");
-          this.abandonQueue("QUEUE_DRAIN_EXPIRED", now);
-          this.abortGate();
-        } else {
-          this.drainStatus = "ABORTED";
-          this.outstandingAtDeadline = this.outstanding;
-          this.uncertain("QUEUE_WAIT_TIMEOUT");
-          this.abandonQueue("QUEUE_TIMEOUT", now);
-          this.abortGate();
-        }
-      }
+      this.expireQueueHead(now);
     }
     if (!this.terminal && d) {
       if (!this.acked && now >= d.ackDeadlineMs) {
@@ -1565,16 +1574,11 @@ export class CpmmPoolConnectionOwner {
         this.stopIntake("INTAKE_DEADLINE");
       }
     }
-    this.pumpQueue(now);
+    this.pumpQueue();
     if (this.drainStatus === "PENDING" && d) {
       // The deadline is checked before completion is credited.
       if (now >= d.drainDeadlineMs) {
-        this.drainStatus = "EXPIRED";
-        this.outstandingAtDeadline = this.outstanding;
-        this.drainExpired = true;
-        this.uncertain("DRAIN_EXPIRED");
-        if (this.pendingQueue.length > 0) this.abandonQueue("QUEUE_DRAIN_EXPIRED", now);
-        this.abortGate();
+        this.expireDrain(now);
       } else if (this.outstanding === 0 && this.pendingQueue.length === 0) {
         this.drainStatus = "COMPLETED";
       }
@@ -2122,53 +2126,97 @@ export class CpmmPoolConnectionOwner {
     return !s.collectorOk || !s.ledgerEpochOk || s.external > 0;
   }
 
-  private canPumpQueue(now: number): boolean {
-    if (
-      this.queueConfig === null ||
-      this.settled ||
-      this.finalizing ||
-      this.hasLostOwnership() ||
-      this.clockInvalid ||
-      this.clockRegressed ||
-      this.sessionStopSeen ||
-      this.cancelSeen ||
-      this.runAbort.signal.aborted
-    ) {
-      return false;
+  private verifyDequeueBoundary(): { ok: true; now: number } | { ok: false } {
+    for (let probe = 0; probe < ADVANCE_ROUNDS; probe++) {
+      const now = this.readNow();
+      this.observe(now);
+      if (
+        this.queueConfig === null ||
+        this.settled ||
+        this.finalizing ||
+        this.pendingQueue.length === 0 ||
+        this.outstanding >= this.limits.maxOutstandingResolutions ||
+        this.ownershipLost ||
+        this.clockInvalid ||
+        this.clockRegressed ||
+        this.sessionStopSeen ||
+        this.cancelSeen ||
+        this.runAbort.signal.aborted
+      ) {
+        return { ok: false };
+      }
+      const head = this.pendingQueue[0]!;
+      if (now >= head.expiresAtMs) {
+        this.expireQueueHead(now);
+        return { ok: false };
+      }
+      const d = this.deadlines;
+      if (!this.terminal && d) {
+        if (!this.acked && now >= d.ackDeadlineMs) {
+          this.terminate("ACK_TIMEOUT", this.phase);
+          return { ok: false };
+        }
+        if (this.phase === "OBSERVING") {
+          if (this.pongDeadline !== null && now >= this.pongDeadline) {
+            this.terminate("KEEPALIVE_TIMEOUT", "PONG_DEADLINE");
+            return { ok: false };
+          }
+          if (now >= d.nominalEndMs) {
+            this.beginUnsubscribe(now);
+            continue;
+          }
+        }
+        if (this.phase === "UNSUBSCRIBING" && now >= d.intakeEndMs) {
+          this.stopIntake("INTAKE_DEADLINE");
+          continue;
+        }
+      }
+      if (this.terminal) {
+        if (
+          this.terminal.cause !== "OBSERVATION_COMPLETED" ||
+          this.drainStatus !== "PENDING" ||
+          !d
+        ) {
+          return { ok: false };
+        }
+        if (now >= d.drainDeadlineMs) {
+          this.expireDrain(now);
+          return { ok: false };
+        }
+      }
+      // Re-verify after any external reads before removing or dispatching the queued head.
+      const confirmedNow = this.readNow();
+      if (
+        confirmedNow !== now ||
+        this.settled ||
+        this.finalizing ||
+        this.clockInvalid ||
+        this.clockRegressed ||
+        this.signal?.aborted === true ||
+        this.readSessionStopReason() !== null ||
+        this.hasLostOwnership()
+      ) {
+        continue;
+      }
+      return { ok: true, now: confirmedNow };
     }
-    if (!this.terminal) return true;
-    return (
-      this.terminal.cause === "OBSERVATION_COMPLETED" &&
-      this.drainStatus === "PENDING" &&
-      this.deadlines !== null &&
-      now < this.deadlines.drainDeadlineMs
-    );
+    return { ok: false };
   }
 
-  private pumpQueue(initialNow: number): void {
+  private pumpQueue(): void {
     if (this.queueConfig === null || this.pumpingQueue) return;
     this.pumpingQueue = true;
-    let now = initialNow;
     try {
       while (
         this.pendingQueue.length > 0 &&
         this.outstanding < this.limits.maxOutstandingResolutions &&
-        this.canPumpQueue(now)
+        !this.settled &&
+        !this.finalizing
       ) {
-        const head = this.pendingQueue[0]!;
-        if (now >= head.expiresAtMs) {
-          if (!this.terminal) {
-            this.terminate("PROCESSING_OVERFLOW", "QUEUE_WAIT_TIMEOUT");
-          } else if (this.drainStatus === "PENDING") {
-            this.drainStatus = "ABORTED";
-            this.outstandingAtDeadline = this.outstanding;
-            this.uncertain("QUEUE_WAIT_TIMEOUT");
-            this.abandonQueue("QUEUE_TIMEOUT", now);
-            this.abortGate();
-          }
-          break;
-        }
-        this.pendingQueue.shift();
+        const boundary = this.verifyDequeueBoundary();
+        if (!boundary.ok) break;
+        const now = boundary.now;
+        const head = this.pendingQueue.shift()!;
         this.queueDequeued = inc(this.queueDequeued);
         const waitMs = Math.max(0, now - head.queuedAtMs);
         this.maxQueueWaitMsObserved = Math.max(this.maxQueueWaitMsObserved, waitMs);
@@ -2201,7 +2249,6 @@ export class CpmmPoolConnectionOwner {
           queued: true,
         });
         this.dispatchToLedger(head.envelope, ctx);
-        now = this.readNow();
       }
     } finally {
       this.pumpingQueue = false;
@@ -2221,14 +2268,15 @@ export class CpmmPoolConnectionOwner {
     try {
       p = this.ledger.account(envelope, this.gate);
     } catch {
+      const threwAt = this.queueConfig !== null ? this.readNow() : 0;
       this.accountCallsInProgress--;
       this.threw = inc(this.threw);
       this.outstanding--;
       this.uncertain("ACCOUNT_CALL_FAILED");
-      if (this.queueConfig !== null) {
+      if (this.queueConfig !== null && !this.settled) {
         this.recordTransition({
           kind: "ACCOUNT_THREW",
-          atMs: this.lastNow,
+          atMs: threwAt,
           frameSequence: ctx.frameSequence,
           notificationSequence: ctx.notificationSequence,
           signature: ctx.signature,
@@ -2290,20 +2338,31 @@ export class CpmmPoolConnectionOwner {
       });
       return;
     }
+    const handoffNow = this.readNow();
+    this.observe(handoffNow);
+    if (this.ownershipLost || !this.ownershipOk()) {
+      this.unprocessed(n, "OWNERSHIP_LOST", handoffNow);
+      this.checkOwnership();
+      return;
+    }
+    if (this.terminal || this.intakeStopped) {
+      this.unprocessed(n, "INTAKE_STOPPED", handoffNow);
+      return;
+    }
     // Queue enabled: check head expiry before admitting or overtaking queued work.
-    if (this.pendingQueue.length > 0 && now >= this.pendingQueue[0]!.expiresAtMs) {
+    if (this.pendingQueue.length > 0 && handoffNow >= this.pendingQueue[0]!.expiresAtMs) {
       this.terminate("PROCESSING_OVERFLOW", "QUEUE_WAIT_TIMEOUT");
-      this.unprocessed(n, "INTAKE_STOPPED", now);
+      this.unprocessed(n, "INTAKE_STOPPED", handoffNow);
       return;
     }
     // Existing queued work cannot be overtaken by new arrivals.
     if (this.pendingQueue.length > 0 || this.outstanding >= this.limits.maxOutstandingResolutions) {
       if (this.pendingQueue.length >= this.queueConfig.maxQueuedResolutions) {
-        this.unprocessed(n, "CAPACITY", now);
+        this.unprocessed(n, "CAPACITY", handoffNow);
         this.terminate("PROCESSING_OVERFLOW", "QUEUE_FULL");
         return;
       }
-      const expiresAtMs = safeAdd(now, this.queueConfig.maxQueueWaitMs)!;
+      const expiresAtMs = safeAdd(handoffNow, this.queueConfig.maxQueueWaitMs)!;
       const entry: QueuedResolutionEntry = {
         envelope: r.envelope,
         frameSequence: n.frameSequence,
@@ -2311,7 +2370,7 @@ export class CpmmPoolConnectionOwner {
         signature: n.signature,
         slot: n.slot,
         receivedAtMs: n.receivedAtMs,
-        queuedAtMs: now,
+        queuedAtMs: handoffNow,
         expiresAtMs,
       };
       this.pendingQueue.push(entry);
@@ -2321,13 +2380,13 @@ export class CpmmPoolConnectionOwner {
       }
       this.recordTransition({
         kind: "ENQUEUED",
-        atMs: now,
+        atMs: handoffNow,
         frameSequence: n.frameSequence,
         notificationSequence: n.sequence,
         signature: n.signature,
         slot: n.slot,
         receivedAtMs: n.receivedAtMs,
-        queuedAtMs: now,
+        queuedAtMs: handoffNow,
         expiresAtMs,
         waitMs: 0,
         queueDepth: this.pendingQueue.length,
@@ -2352,7 +2411,7 @@ export class CpmmPoolConnectionOwner {
     };
     this.recordTransition({
       kind: "DIRECT_ACCOUNT_START",
-      atMs: now,
+      atMs: handoffNow,
       frameSequence: n.frameSequence,
       notificationSequence: n.sequence,
       signature: n.signature,
@@ -2371,6 +2430,14 @@ export class CpmmPoolConnectionOwner {
   }
 
   private onAccountSettled(res: CpmmAccountResult, ctx: DispatchedResolutionContext): void {
+    this.finishAccountOutcome(ctx, res);
+  }
+
+  private onAccountRejected(ctx: DispatchedResolutionContext): void {
+    this.finishAccountOutcome(ctx);
+  }
+
+  private finishAccountOutcome(ctx: DispatchedResolutionContext, res?: CpmmAccountResult): void {
     if (this.settled) {
       this.late.accountSettlement = inc(this.late.accountSettlement);
       return;
@@ -2383,96 +2450,94 @@ export class CpmmPoolConnectionOwner {
         this.late.accountSettlement = inc(this.late.accountSettlement);
         return;
       }
-      this.outstanding--;
-      let disposition: CpmmAccountingDisposition | null = null;
-      switch (res.status) {
-        case "RECORDED": {
-          this.settledCounts.recorded = inc(this.settledCounts.recorded);
-          const rec = res.record;
-          disposition = rec.disposition;
-          this.events.recordsOwned = inc(this.events.recordsOwned);
-          this.events.byDisposition[rec.disposition] = inc(
-            this.events.byDisposition[rec.disposition],
-          );
-          this.events.total = inc(this.events.total, rec.ingestion.total);
-          this.events.accepted = inc(this.events.accepted, rec.ingestion.accepted);
-          this.events.rejected = inc(this.events.rejected, rec.ingestion.rejected);
-          this.events.unattempted = inc(this.events.unattempted, rec.ingestion.unattempted);
-          this.events.indeterminate = inc(this.events.indeterminate, rec.ingestion.indeterminate);
-          break;
-        }
-        case "DUPLICATE":
-          this.settledCounts.duplicate = inc(this.settledCounts.duplicate);
-          break;
-        case "INVALID":
-          this.settledCounts.invalid = inc(this.settledCounts.invalid);
-          break;
-        default:
-          this.settledCounts.capacityRefused = inc(this.settledCounts.capacityRefused);
+      // Read the clock before decrementing outstanding or appending the outcome transition so no
+      // external clock callback can observe counters updated ahead of the transition log.
+      const eventAt = this.queueConfig !== null ? this.readNow() : 0;
+      if (
+        this.queueConfig !== null &&
+        this.drainStatus === "PENDING" &&
+        this.deadlines !== null &&
+        eventAt >= this.deadlines.drainDeadlineMs
+      ) {
+        this.advance();
       }
-      if (this.queueConfig !== null) {
-        const settleAt = this.readNow();
-        this.recordTransition({
-          kind: "ACCOUNT_SETTLED",
-          atMs: settleAt,
-          frameSequence: ctx.frameSequence,
-          notificationSequence: ctx.notificationSequence,
-          signature: ctx.signature,
-          slot: ctx.slot,
-          receivedAtMs: ctx.receivedAtMs,
-          queuedAtMs: ctx.queuedAtMs,
-          expiresAtMs: ctx.expiresAtMs,
-          waitMs:
-            ctx.queuedAtMs !== null && ctx.dequeuedAtMs !== null
-              ? Math.max(0, ctx.dequeuedAtMs - ctx.queuedAtMs)
-              : null,
-          queueDepth: this.pendingQueue.length,
-          disposition,
-          outcome: res.status,
-          reason: null,
-          queued: ctx.queued,
-        });
-      }
-      this.advance();
-    });
-  }
-
-  private onAccountRejected(ctx: DispatchedResolutionContext): void {
-    if (this.settled) {
-      this.late.accountSettlement = inc(this.late.accountSettlement);
-      return;
-    }
-    this.guard(() => {
-      this.advance();
       if (this.settled) {
         this.late.accountSettlement = inc(this.late.accountSettlement);
         return;
       }
       this.outstanding--;
-      this.rejected = inc(this.rejected);
-      this.uncertain("ACCOUNT_CALL_FAILED");
-      if (this.queueConfig !== null) {
-        const rejectAt = this.readNow();
-        this.recordTransition({
-          kind: "ACCOUNT_REJECTED",
-          atMs: rejectAt,
-          frameSequence: ctx.frameSequence,
-          notificationSequence: ctx.notificationSequence,
-          signature: ctx.signature,
-          slot: ctx.slot,
-          receivedAtMs: ctx.receivedAtMs,
-          queuedAtMs: ctx.queuedAtMs,
-          expiresAtMs: ctx.expiresAtMs,
-          waitMs:
-            ctx.queuedAtMs !== null && ctx.dequeuedAtMs !== null
-              ? Math.max(0, ctx.dequeuedAtMs - ctx.queuedAtMs)
-              : null,
-          queueDepth: this.pendingQueue.length,
-          disposition: null,
-          outcome: null,
-          reason: null,
-          queued: ctx.queued,
-        });
+      const waitMs =
+        ctx.queuedAtMs !== null && ctx.dequeuedAtMs !== null
+          ? Math.max(0, ctx.dequeuedAtMs - ctx.queuedAtMs)
+          : null;
+      if (res !== undefined) {
+        let disposition: CpmmAccountingDisposition | null = null;
+        switch (res.status) {
+          case "RECORDED": {
+            this.settledCounts.recorded = inc(this.settledCounts.recorded);
+            const rec = res.record;
+            disposition = rec.disposition;
+            this.events.recordsOwned = inc(this.events.recordsOwned);
+            this.events.byDisposition[rec.disposition] = inc(
+              this.events.byDisposition[rec.disposition],
+            );
+            this.events.total = inc(this.events.total, rec.ingestion.total);
+            this.events.accepted = inc(this.events.accepted, rec.ingestion.accepted);
+            this.events.rejected = inc(this.events.rejected, rec.ingestion.rejected);
+            this.events.unattempted = inc(this.events.unattempted, rec.ingestion.unattempted);
+            this.events.indeterminate = inc(this.events.indeterminate, rec.ingestion.indeterminate);
+            break;
+          }
+          case "DUPLICATE":
+            this.settledCounts.duplicate = inc(this.settledCounts.duplicate);
+            break;
+          case "INVALID":
+            this.settledCounts.invalid = inc(this.settledCounts.invalid);
+            break;
+          default:
+            this.settledCounts.capacityRefused = inc(this.settledCounts.capacityRefused);
+        }
+        if (this.queueConfig !== null) {
+          this.recordTransition({
+            kind: "ACCOUNT_SETTLED",
+            atMs: eventAt,
+            frameSequence: ctx.frameSequence,
+            notificationSequence: ctx.notificationSequence,
+            signature: ctx.signature,
+            slot: ctx.slot,
+            receivedAtMs: ctx.receivedAtMs,
+            queuedAtMs: ctx.queuedAtMs,
+            expiresAtMs: ctx.expiresAtMs,
+            waitMs,
+            queueDepth: this.pendingQueue.length,
+            disposition,
+            outcome: res.status,
+            reason: null,
+            queued: ctx.queued,
+          });
+        }
+      } else {
+        this.rejected = inc(this.rejected);
+        this.uncertain("ACCOUNT_CALL_FAILED");
+        if (this.queueConfig !== null) {
+          this.recordTransition({
+            kind: "ACCOUNT_REJECTED",
+            atMs: eventAt,
+            frameSequence: ctx.frameSequence,
+            notificationSequence: ctx.notificationSequence,
+            signature: ctx.signature,
+            slot: ctx.slot,
+            receivedAtMs: ctx.receivedAtMs,
+            queuedAtMs: ctx.queuedAtMs,
+            expiresAtMs: ctx.expiresAtMs,
+            waitMs,
+            queueDepth: this.pendingQueue.length,
+            disposition: null,
+            outcome: null,
+            reason: null,
+            queued: ctx.queued,
+          });
+        }
       }
       this.advance();
     });
