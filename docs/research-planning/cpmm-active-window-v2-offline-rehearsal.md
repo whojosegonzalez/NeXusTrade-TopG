@@ -7,7 +7,7 @@
 - Runtime baseline: `410fa8eb3f1f776405f56ad37440869d87fbb602` (Stage C acceptance on `main`). The independently accepted implementation is `c78413994476f0c00ee1997e9346802a71871d1f`; the component-pin refresh is `34dcb2734fe4f8ce8e223f6f06223e44637aa3ea`.
 - F1 was independently reproduced on rehearsal commit `0686b682a60edd4ecf0f988a03ce4c9f01005416`. This packet records the subsequent verifier fix and rehearsal rerun.
 - Profile: `PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2`. SHA-256 of the UTF-8 compact `JSON.stringify` of the profile limits, with no trailing newline: `c4b6f260e8d8121cc08f5aefb3b39b044e5977a9e419a204a079513079c9d103`. `V2R00` compares the emitted dry-run plan limits to this exact exported profile and separately checks the digest of the emitted plan. The plan advertises linked observation schema 5 and decision-state v2. V1 remains the default.
-- Integration: both matrix jobs passed on the [candidate branch](https://github.com/whojosegonzalez/NeXusTrade-TopG/actions/runs/46728333534) and on [`main`](https://github.com/whojosegonzalez/NeXusTrade-TopG/actions/runs/46729554886), at the same exact SHA. The standalone handoff returned `PIN_OK` and CL12 matched the latest-change component pins on `main` before the merged branch was deleted.
+- Integration: Both matrix jobs passed for the Stage C runtime baseline `410fa8eb3f1f776405f56ad37440869d87fbb602` on [`codex/step7-bounded-queue-owner`](https://github.com/whojosegonzalez/NeXusTrade-TopG/actions/runs/46728333534) and [`main`](https://github.com/whojosegonzalez/NeXusTrade-TopG/actions/runs/46729554886). Those CI runs cover only that baseline. This integration covers the V2 rehearsal and F1 commits.
 - Harness: [`cpmm-active-window.test.ts`](../../backend/src/scripts/cpmm-active-window.test.ts) invokes the real CLI, which invokes the real composition, run core, owner, sealer, and verifier. The only inputs are scripted fetch responses, a fake WebSocket client, an injected clock and timers, fake signals, synthetic configuration and credential strings, and a test-owned temp directory. No provider was contacted or socket opened by the rehearsal. No real configuration or credentials were loaded. No evidence bundles or target identifiers are distributed with the packet.
 
 ## Scenarios and outcomes
@@ -42,6 +42,8 @@
 At the rehearsal baseline, both independent cases recorded `FRESHNESS_DEADLINE` and sealed `DECIDED_REFUSED`, but exited `4` with `DECISION_STATE_INCONSISTENT`. After the fix the same probe logs report exit `0`, `DECIDED_REFUSED`, and `VERIFIED` for both cases. The unmodified probe still exits `1` overall because assertions after its exit-code check expect the old failure report. The ported `V2R03` checks assert the corrected end-to-end behavior, including both standalone verification modes.
 
 The V2 decision check now records `OWNER_NOT_QUIESCENT` and `COMPLETED_AFTER_DECISION` as eligibility blockers, not consistency failures. Both remain in the refusal reasons. Missing, truncated, or contradictory proof still fails verification. V1 serialized decision checks are unchanged. The four historical captures retained their prior credential-free results (exit `2`); historical transaction analysis and flow were not recomputed.
+
+On a successful refusal, the live report's `firstFailure` (for example, `VERIFICATION:COMPLETED_AFTER_DECISION`) records the first sorted refusal reason, not an operational failure.
 
 ## Verification and limitations
 
