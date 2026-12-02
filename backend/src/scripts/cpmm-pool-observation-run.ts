@@ -51,6 +51,10 @@ import {
   type CpmmSignatureAccountingRecord,
 } from "../candidate-scanner/CpmmResolutionAccountingLedger.js";
 import {
+  CPMM_WINDOW_SCOPED_FAILURES,
+  type CpmmWindowSemantics,
+} from "../candidate-scanner/CpmmWindowPlacement.js";
+import {
   MIN_SOLANA_RPC_PACING_MS,
   PAPER_REQUEST_LANES,
   PaperRequestSession,
@@ -138,6 +142,7 @@ export interface CpmmObservationRunLimits {
 }
 
 export interface CpmmObservationRunOptions {
+  readonly windowSemantics?: CpmmWindowSemantics;
   /** Absolute; both bundles are written under it. */
   readonly projectRoot: string;
   /** Used for both bundles. */
@@ -447,6 +452,7 @@ interface Validated {
   readonly limits: CpmmObservationRunLimits;
   /** Null when the option is absent (the accepted, unchanged path). */
   readonly composition: CpmmObservationRunComposition | null;
+  readonly windowSemantics: CpmmObservationRunOptions["windowSemantics"];
 }
 
 function readComposition(value: unknown): CpmmObservationRunComposition {
@@ -486,10 +492,16 @@ function validate(options: unknown): Validated {
       "limits",
     ],
     "OPTIONS_INVALID",
-    ["signal", "composition"],
+    ["signal", "composition", "windowSemantics"],
   );
   // Present only as an own data property; an explicit `undefined` is the absent path.
   const composition = o.composition === undefined ? null : readComposition(o.composition);
+  if (
+    o.windowSemantics !== undefined &&
+    (o.windowSemantics !== CPMM_WINDOW_SCOPED_FAILURES || composition === null)
+  ) {
+    refuse("OPTIONS_INVALID:WINDOW_SEMANTICS");
+  }
   if (typeof o.projectRoot !== "string" || !path.isAbsolute(o.projectRoot))
     refuse("PROJECT_ROOT_INVALID");
   if (typeof o.runId !== "string" || !RUN_ID.test(o.runId)) refuse("RUN_ID_INVALID");
@@ -571,6 +583,7 @@ function validate(options: unknown): Validated {
     unsubscribeRequestId: o.unsubscribeRequestId as number,
     limits,
     composition,
+    windowSemantics: o.windowSemantics as CpmmObservationRunOptions["windowSemantics"],
   });
 }
 
@@ -950,6 +963,7 @@ export async function runCpmmPoolObservation(
         binding: { ...o.target },
         limits: { ...L.collector },
         commitment: "confirmed",
+        ...(o.windowSemantics === undefined ? {} : { windowSemantics: o.windowSemantics }),
       });
       const acquirer = acquisition;
       const evidenceRecorder = evidence;
@@ -1160,6 +1174,7 @@ export async function runCpmmPoolObservation(
         subscribeRequestId: o.subscribeRequestId,
         unsubscribeRequestId: o.unsubscribeRequestId,
         limits: { ...L.owner },
+        ...(o.windowSemantics === undefined ? {} : { windowSemantics: o.windowSemantics }),
         ...(L.pendingQueue === undefined ? {} : { pendingQueue: { ...L.pendingQueue } }),
       });
     } catch {
@@ -1271,6 +1286,7 @@ export async function runCpmmPoolObservation(
       },
       acquisitionDir,
       ...(historyDirs === null ? {} : { historyDirs }),
+      ...(o.windowSemantics === undefined ? {} : { windowSemantics: o.windowSemantics }),
       credentials: { urls: [...o.credentials.urls], additional: [...o.credentials.additional] },
       lateActivity: { ...recorder.lateActivity() },
     });

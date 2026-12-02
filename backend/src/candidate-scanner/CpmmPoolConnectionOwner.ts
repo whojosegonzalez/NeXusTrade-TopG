@@ -31,6 +31,7 @@ import type {
   CpmmFrameResult,
   CpmmPoolNotificationCollector,
 } from "./CpmmPoolNotificationCollector.js";
+import { CPMM_WINDOW_SCOPED_FAILURES, type CpmmWindowSemantics } from "./CpmmWindowPlacement.js";
 import type { PaperRequestSession, PaperRequestSessionTimers } from "./PaperRequestSession.js";
 import type {
   CpmmAdapterBinding,
@@ -98,6 +99,7 @@ export interface CpmmOwnerPendingQueueOptions {
 }
 
 export interface CpmmConnectionOwnerOptions {
+  readonly windowSemantics?: CpmmWindowSemantics;
   /** Already opened by its owner; never opened, stopped or dispatched through here. */
   readonly session: PaperRequestSession;
   /** Exclusive to this owner for the run. */
@@ -672,6 +674,7 @@ export class CpmmPoolConnectionOwner {
   private readonly unsubscribeRequestId: number;
   private readonly limits: CpmmConnectionOwnerLimits;
   private readonly queueConfig: CpmmOwnerPendingQueueOptions | null;
+  private readonly windowScoped: boolean;
 
   // run
   private runPromise: Promise<CpmmConnectionRunReport> | null = null;
@@ -868,8 +871,11 @@ export class CpmmPoolConnectionOwner {
     const o = readData(options);
     if (!o) throw new Error("[CPMM_OWNER_INIT] options must be a plain object of data");
     for (const k of Object.keys(o)) {
-      if (!(OPTION_KEYS as readonly string[]).includes(k)) fail(`unknown option ${k}`);
+      if (k !== "windowSemantics" && !(OPTION_KEYS as readonly string[]).includes(k))
+        fail(`unknown option ${k}`);
     }
+    this.windowScoped = o.windowSemantics === CPMM_WINDOW_SCOPED_FAILURES;
+    if (o.windowSemantics !== undefined && !this.windowScoped) fail("invalid window semantics");
     for (const k of OPTION_KEYS) {
       if (k !== "signal" && k !== "pendingQueue" && !(k in o)) fail(`missing option ${k}`);
     }
@@ -2765,7 +2771,9 @@ export class CpmmPoolConnectionOwner {
       unsubscribe.observed === "ACKNOWLEDGED" &&
       this.collectorClose.status === "CLOSED" &&
       collector !== null &&
-      collector.collectionClean &&
+      (this.windowScoped
+        ? collector.operationalCollectionClean === true
+        : collector.collectionClean) &&
       subscribe.local === "COMPLETED" &&
       unsubscribe.local === "COMPLETED" &&
       pings.completed === pings.reserved &&

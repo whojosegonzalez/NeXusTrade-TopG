@@ -809,6 +809,7 @@ describe("CPMM observation run: composition core (item 17 T)", () => {
       "../candidate-scanner/CpmmPoolObservationRecorder.js",
       "../candidate-scanner/CpmmPoolWebSocketTransport.js",
       "../candidate-scanner/CpmmResolutionAccountingLedger.js",
+      "../candidate-scanner/CpmmWindowPlacement.js",
       "../candidate-scanner/PaperRequestSession.js",
       "../candidate-scanner/RaydiumCpmmTransactionSourceAdapter.js",
       "../candidate-scanner/RollingTradeFlowTracker.js",

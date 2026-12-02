@@ -17,6 +17,7 @@ import { createHash } from "node:crypto";
 import { isCanonicalSolanaBase58 } from "../research/pilot/RaydiumAmmParser.js";
 import { isValidSolanaSignature } from "./ExactPoolHistoryEnumerator.js";
 import type { CpmmNotificationEnvelope } from "./CpmmResolutionAccountingLedger.js";
+import { CPMM_WINDOW_SCOPED_FAILURES, type CpmmWindowSemantics } from "./CpmmWindowPlacement.js";
 import type { CpmmAdapterBinding } from "./RaydiumCpmmTransactionSourceAdapter.js";
 import {
   RAYDIUM_CPMM_AUTHORITY,
@@ -47,6 +48,7 @@ export interface CpmmCollectorLimits {
 }
 
 export interface CpmmCollectorOptions {
+  readonly windowSemantics?: CpmmWindowSemantics;
   /** Owner-supplied pool and mint identity (the adapter's getBinding()). */
   readonly binding: CpmmAdapterBinding;
   readonly limits: CpmmCollectorLimits;
@@ -266,6 +268,8 @@ export interface CpmmCollectionEpochReport {
    * or counter saturation.
    */
   readonly collectionClean: boolean;
+  /** Scoped captures distinguish transport/collection health from transaction outcome. */
+  readonly operationalCollectionClean?: boolean;
   readonly metadataRetention: CpmmMetadataRetention;
   readonly notificationCompletenessEstablished: false;
   readonly quietWindowEstablished: false;
@@ -485,6 +489,7 @@ const record = (
 export class CpmmPoolNotificationCollector {
   private readonly binding: CpmmAdapterBinding;
   private readonly limits: CpmmCollectorLimits;
+  private readonly windowScoped: boolean;
 
   private readonly epochMap = new Map<number, EpochState>();
   private openEpochNumber: number | null = null;
@@ -509,7 +514,15 @@ export class CpmmPoolNotificationCollector {
     };
     const o = readDataRecord(options);
     if (!o) throw new Error("[CPMM_COLLECTOR_INIT] options must be a plain object of data");
-    if (!exactKeys(o, ["binding", "limits", "commitment"])) {
+    this.windowScoped = o.windowSemantics === CPMM_WINDOW_SCOPED_FAILURES;
+    if (
+      !exactKeys(
+        o,
+        this.windowScoped
+          ? ["binding", "limits", "commitment", "windowSemantics"]
+          : ["binding", "limits", "commitment"],
+      )
+    ) {
       fail("options must have exactly binding, limits and commitment");
     }
     if (o.commitment !== "confirmed") fail("commitment must be confirmed");
@@ -996,14 +1009,14 @@ export class CpmmPoolNotificationCollector {
     if (!ep) return null;
     // AWAITING_ACK is the only false term that can later become true (by a valid first
     // acknowledgement). Every other false term is sticky, so uncertainty is never cleared.
-    const collectionClean =
+    const otherwiseClean =
       ep.subscription === "ACKNOWLEDGED" &&
-      ep.blockingFrames === 0 &&
-      ep.notificationsWithTransactionError === 0 &&
       !ep.acquisitionLimitLatched &&
       (!ep.closed || ep.closeReason === "OWNER_CLOSED") &&
       this.unattributed === 0 &&
       !this.saturated;
+    const collectionClean =
+      otherwiseClean && ep.blockingFrames === 0 && ep.notificationsWithTransactionError === 0;
     return deepFreeze({
       binding: { ...this.binding },
       epoch: ep.epoch,
@@ -1024,6 +1037,15 @@ export class CpmmPoolNotificationCollector {
       blockingFrames: ep.blockingFrames,
       acquisitionLimitLatched: ep.acquisitionLimitLatched,
       collectionClean,
+      ...(this.windowScoped
+        ? {
+            operationalCollectionClean:
+              otherwiseClean &&
+              ep.blockingFrames === ep.notificationsWithTransactionError &&
+              ep.frameRecordsDropped === 0 &&
+              ep.notificationRecordsDropped === 0,
+          }
+        : {}),
       metadataRetention: this.retention(
         ep.frameRecordsRetained,
         ep.frameRecordsDropped,
