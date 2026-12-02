@@ -2290,10 +2290,10 @@ describe("Step 7 CPMM active-window composition CLI (CL01–CL18)", () => {
       "historyEvidence",
     ]);
     expect(CPMM_OBSERVATION_COMPONENT_VERSIONS).toEqual({
-      owner: "39398ec",
+      owner: "d11a57a",
       wrapper: "87b50b3",
-      collector: "dfeee4c",
-      ledger: "dfeee4c",
+      collector: "d11a57a",
+      ledger: "7ab75c3",
       adapter: "0d3e6de",
       decoder: "0d3e6de",
       session: "bebe191",

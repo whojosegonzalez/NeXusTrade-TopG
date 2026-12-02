@@ -99,21 +99,25 @@ export const CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_SOURCES: Readonly<Record<strin
     sanitizer: "backend/src/scripts/evidence-credential-sanitizer.ts",
     historyEvidence: "backend/src/scripts/cpmm-history-evidence.ts",
   });
-/** Plan only (K4): the composition's modules; the accepted manifest schemas are unchanged. */
+/** Plan only (K4): the composition and evidence modules, pinned to their last-change commits. */
 export const CPMM_ACTIVE_WINDOW_COMPOSITION_COMPONENT_VERSIONS: Readonly<Record<string, string>> =
   Object.freeze({
-    runCore: "30110e1",
-    composition: "c784139",
-    resultEvidence: "e9797b9",
-    reconciliation: "c784139",
+    runCore: "d11a57a",
+    composition: "7ab75c3",
+    observationEvidence: "7ab75c3",
+    resultEvidence: "7ab75c3",
+    reconciliation: "7ab75c3",
+    windowPlacement: "7ab75c3",
     paperFlowPolicy: "3570706",
   });
 export const CPMM_ACTIVE_WINDOW_COMPOSITION_COMPONENT_SOURCES: Readonly<Record<string, string>> =
   Object.freeze({
     runCore: "backend/src/scripts/cpmm-pool-observation-run.ts",
     composition: "backend/src/scripts/cpmm-active-window-composition.ts",
+    observationEvidence: "backend/src/scripts/cpmm-pool-observation-evidence.ts",
     resultEvidence: "backend/src/scripts/cpmm-active-window-result-evidence.ts",
     reconciliation: "backend/src/scripts/cpmm-window-reconciliation.ts",
+    windowPlacement: "backend/src/candidate-scanner/CpmmWindowPlacement.ts",
     paperFlowPolicy: "backend/src/scripts/cpmm-paper-flow-policy.ts",
   });
 

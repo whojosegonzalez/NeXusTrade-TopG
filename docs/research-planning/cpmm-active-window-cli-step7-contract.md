@@ -4,6 +4,9 @@
 
 It builds on the offline composition accepted through `56120d3451716d968c38299a9bd5516e0f91ebbd` ([composition contract](cpmm-active-window-composition-step7-contract.md)). That acceptance is offline only.
 
+The [AW03 follow-up](cpmm-active-window-scoped-failures.md) specifies the manifest selector and
+updated pins for new captures. The historical CLI contract below does not change old bundles.
+
 ## 1. Scope
 
 **One thin entry point**, `backend/src/scripts/cpmm-active-window.ts`. It does only these things:
