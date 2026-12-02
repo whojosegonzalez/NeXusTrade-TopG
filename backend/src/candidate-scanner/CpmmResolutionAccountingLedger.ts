@@ -13,6 +13,7 @@
  * - It never establishes notification completeness, a quiet window or qualification.
  */
 import { isValidSolanaSignature } from "./ExactPoolHistoryEnumerator.js";
+import { cpmmCorroboratedSlots, placeCpmmWindowRecord } from "./CpmmWindowPlacement.js";
 import {
   RaydiumCpmmTransactionSourceAdapter,
   type CpmmAdapterBinding,
@@ -1286,7 +1287,8 @@ export class CpmmResolutionAccountingLedger {
   // --- summaries ----------------------------------------------------------------------------------
 
   /** A pure snapshot; when it is called never affects membership or lateness. */
-  public summarize(window: CpmmAccountingWindow): CpmmSummarizeResult {
+  public summarize(window: CpmmAccountingWindow, sealedVerification?: object): CpmmSummarizeResult {
+    const corroboratedSlots = cpmmCorroboratedSlots(sealedVerification);
     const shape = (): CpmmSummarizeResult =>
       Object.freeze({ status: "WINDOW_INVALID", code: "WINDOW_SHAPE" });
     let w: Record<string, unknown> | null = null;
@@ -1338,13 +1340,22 @@ export class CpmmResolutionAccountingLedger {
       receiptFrontierMs: frontier,
     };
 
-    type Placement = "IN" | "OUT" | "AFTER_CUTOFF" | "UNKNOWN";
-    const place = (rec: RecordState): Placement => {
-      if (rec.verifiedSlot === null || rec.verifiedBlockTimeSec === null) return "UNKNOWN";
-      const t = rec.verifiedBlockTimeSec * 1000;
-      if (rec.verifiedSlot > cutoffSlot || t > cutoffMs) return "AFTER_CUTOFF";
-      return t >= start && t < end ? "IN" : "OUT";
-    };
+    const place = (rec: RecordState) =>
+      placeCpmmWindowRecord(
+        rec.verifiedSlot,
+        rec.verifiedBlockTimeSec,
+        { startMs: start, endMs: end, cutoffSlot, cutoffMs },
+        corroboratedSlots.some(
+          (p) =>
+            p.signature === rec.signature &&
+            p.epoch === rec.epoch &&
+            p.sequence === rec.sequence &&
+            p.hostReceivedAtMs === rec.hostReceivedAtMs &&
+            p.slot === rec.verifiedSlot &&
+            p.factKind === rec.factKind &&
+            p.factCode === rec.factCode,
+        ),
+      );
 
     const inWindow = Object.fromEntries(DISPOSITIONS.map((d) => [d, 0])) as Record<
       CpmmAccountingDisposition,

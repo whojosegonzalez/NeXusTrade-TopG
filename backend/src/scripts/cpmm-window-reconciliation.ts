@@ -28,6 +28,11 @@ import { types as utilTypes } from "node:util";
 
 import { CPMM_INVALID_CODES } from "../candidate-scanner/CpmmResolutionAccountingLedger.js";
 import { evaluateCpmmHistoryWindow } from "../candidate-scanner/CpmmWitnessedHistory.js";
+import {
+  cpmmCorroboratedSlots,
+  placeCpmmWindowRecord,
+  type CpmmCorroboratedSlot,
+} from "../candidate-scanner/CpmmWindowPlacement.js";
 import { CPMM_TX_PURPOSE } from "../candidate-scanner/RaydiumCpmmTransactionSourceAdapter.js";
 import {
   CPMM_HISTORY_EVIDENCE_FILES,
@@ -557,7 +562,6 @@ export interface CpmmWindowReconciliationOptions {
 }
 
 const DISPOSITION_UNRESOLVED = new Set(["PENDING", "UNRESOLVED", "INGESTION_INCOMPLETE"]);
-type Placement = "IN" | "OUT" | "AFTER_CUTOFF" | "UNKNOWN";
 
 const PROVENANCE: readonly { input: string; class: string }[] = [
   {
@@ -929,6 +933,7 @@ function evaluate(loaded: unknown, options: unknown): CpmmWindowReconciliationRe
       records: records!,
       historyRecords: arr(own(evidence, "records")) ?? [],
       txAnalysis,
+      corroboratedSlots: cpmmCorroboratedSlots(v),
       sessionWindow: arr(own(obs, "sessionWindow")),
       block,
       completions,
@@ -1010,6 +1015,7 @@ interface CompareInput {
   records: readonly unknown[];
   historyRecords: readonly unknown[];
   txAnalysis: unknown;
+  corroboratedSlots: readonly CpmmCorroboratedSlot[];
   sessionWindow: unknown[] | null;
   block: (code: string) => void;
   completions: { signature: string; seq: number | null; completedAtMs: number | null }[];
@@ -1017,12 +1023,23 @@ interface CompareInput {
 
 function compare(i: CompareInput): CpmmReconciliationComparison {
   const { H, W, cutoffSlot, cutoffMs, E, D, block } = i;
-  const place = (r: unknown): Placement => {
+  const place = (r: unknown) => {
     const slot = own(r, "verifiedSlot");
-    const t = own(r, "verifiedBlockTimeSec");
-    if (!isInt(slot) || !isInt(t)) return "UNKNOWN";
-    if (slot > cutoffSlot || t * 1000 > cutoffMs) return "AFTER_CUTOFF";
-    return t * 1000 >= W.startMs && t * 1000 < W.endMs ? "IN" : "OUT";
+    return placeCpmmWindowRecord(
+      slot,
+      own(r, "verifiedBlockTimeSec"),
+      { ...W, cutoffSlot, cutoffMs },
+      i.corroboratedSlots.some(
+        (p) =>
+          p.signature === own(r, "signature") &&
+          p.epoch === own(r, "epoch") &&
+          p.sequence === own(r, "sequence") &&
+          p.hostReceivedAtMs === own(r, "hostReceivedAtMs") &&
+          p.slot === slot &&
+          p.factKind === own(r, "factKind") &&
+          p.factCode === own(r, "factCode"),
+      ),
+    );
   };
   const bySig = new Map<string, unknown>();
   for (const r of i.records) {

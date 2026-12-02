@@ -52,6 +52,12 @@ import {
 } from "../candidate-scanner/CpmmResolutionAccountingLedger.js";
 import { isValidSolanaSignature } from "../candidate-scanner/ExactPoolHistoryEnumerator.js";
 import {
+  CPMM_WINDOW_SCOPED_FAILURES,
+  bindCpmmCorroboratedSlots,
+  type CpmmCorroboratedSlot,
+  type CpmmWindowSemantics,
+} from "../candidate-scanner/CpmmWindowPlacement.js";
+import {
   CPMM_MIN_SECRET_CHARS,
   CPMM_TX_PURPOSE,
   analyzeCpmmTransactionResponse,
@@ -160,6 +166,7 @@ const BASE_MANIFEST_KEYS = [
   "files",
 ] as const;
 const LINKED_MANIFEST_KEYS = [...BASE_MANIFEST_KEYS, "historyLinks"] as const;
+const WINDOW_SCOPED_MANIFEST_KEYS = [...LINKED_MANIFEST_KEYS, "windowSemantics"] as const;
 
 /** The policy of a known schema; null for anything else (no prototype lookup, no coercion). */
 function schemaPolicy(v: unknown): CpmmEvidenceSchemaPolicy | null {
@@ -534,6 +541,7 @@ export interface CpmmObservationPlanInput {
 }
 
 export interface SealCpmmObservationInput {
+  readonly windowSemantics?: CpmmWindowSemantics;
   /** Absolute; the run directory is `<projectRoot>/data/research/cpmm-observations/<runId>`. */
   readonly projectRoot: string;
   readonly runId: string;
@@ -952,8 +960,12 @@ function prepare(input: unknown): {
       "lateActivity",
     ],
     "INPUT",
-    ["writeEvidenceFile", "acquisitionDir", "historyDirs"],
+    ["writeEvidenceFile", "acquisitionDir", "historyDirs", "windowSemantics"],
   );
+  const windowScoped = i.windowSemantics === CPMM_WINDOW_SCOPED_FAILURES;
+  if (i.windowSemantics !== undefined && (!windowScoped || i.historyDirs === undefined)) {
+    invalid("WINDOW_SEMANTICS_INVALID");
+  }
   if (typeof i.projectRoot !== "string" || !path.isAbsolute(i.projectRoot)) {
     invalid("PROJECT_ROOT_INVALID");
   }
@@ -1311,6 +1323,7 @@ function prepare(input: unknown): {
     componentVersions: versions,
     files: entries,
     ...(historyLinks === null ? {} : { historyLinks }),
+    ...(windowScoped ? { windowSemantics: CPMM_WINDOW_SCOPED_FAILURES } : {}),
   });
   scanRendered(manifest, secrets);
   return {
@@ -1416,6 +1429,7 @@ export function sealCpmmObservationEvidence(
 // ---------------------------------------------------------------------------------------------
 
 export interface CpmmEvidenceVerification {
+  readonly windowSemantics?: CpmmWindowSemantics;
   readonly outDir: string;
   /** SHA-256 of the exact manifest bytes parsed (null when none were read). */
   readonly manifestSha256: string | null;
@@ -2423,6 +2437,7 @@ function inspectObservation(
   const credentials = readAnalysisCredentials(options);
   const problems: string[] = [];
   let manifestSha256: string | null = null;
+  let windowScoped = false;
   const result = (
     retention: CpmmEvidenceVerification["retention"],
     poolContextProvenance: CpmmEvidenceVerification["poolContextProvenance"],
@@ -2434,6 +2449,7 @@ function inspectObservation(
     deepFreezeOwn({
       outDir,
       manifestSha256,
+      ...(windowScoped ? { windowSemantics: CPMM_WINDOW_SCOPED_FAILURES } : {}),
       integrity: { ok: problems.length === 0, problems: [...problems] },
       retention: { status: retention.status, reasons: [...retention.reasons] },
       rederivation,
@@ -2472,12 +2488,15 @@ function inspectObservation(
   manifestSha256 = sha256(manifestBytes);
   const manifest = parseStrict(manifestBytes);
   // Schemas 1-3 have exactly the base key set; schema 4 alone adds its history links.
-  const linkedManifest = sameKeys(manifest, LINKED_MANIFEST_KEYS);
+  const scopedManifest = sameKeys(manifest, WINDOW_SCOPED_MANIFEST_KEYS);
+  const linkedManifest = sameKeys(manifest, LINKED_MANIFEST_KEYS) || scopedManifest;
   if (!sameKeys(manifest, BASE_MANIFEST_KEYS) && !linkedManifest) {
     problems.push("MANIFEST_SCHEMA_INVALID");
     return integrityFailure();
   }
   const m = manifest as Record<string, unknown>;
+  windowScoped = scopedManifest && m.windowSemantics === CPMM_WINDOW_SCOPED_FAILURES;
+  if (scopedManifest && !windowScoped) problems.push("WINDOW_SEMANTICS_INVALID");
   if (m.kind !== CPMM_EVIDENCE_MANIFEST_KIND) problems.push("MANIFEST_KIND_INVALID");
   if (m.version !== CPMM_EVIDENCE_MANIFEST_VERSION) problems.push("MANIFEST_VERSION_UNSUPPORTED");
   const schemaVersion = m.evidenceSchemaVersion;
@@ -2619,18 +2638,39 @@ function inspectObservation(
       : undefined;
     // Linked manifests (schema 4, and optionally schema 5) read `historyDirs`, only after integrity holds.
     const historyLinkage = linkedManifest ? checkHistoryLinkage(docs, options) : undefined;
-    return result(
+    const slots: CpmmCorroboratedSlot[] = [];
+    const derived = rederive(
+      docs,
+      credentials,
+      policy.maxSupportedTransactionVersion,
+      sink,
+      evidenceVersion,
+      slots,
+    );
+    const verified = result(
       { status: reasons.length === 0 ? "COMPLETE" : "INCOMPLETE", reasons },
       acquisitionBinding === undefined
         ? "SUPPLIED_UNVERIFIED"
         : acquisitionBinding.status === "REPRODUCED"
           ? ACQUIRED_BOUND
           : null,
-      rederive(docs, credentials, policy.maxSupportedTransactionVersion, sink, evidenceVersion),
+      derived,
       claims,
       acquisitionBinding,
       historyLinkage,
     );
+    if (
+      windowScoped &&
+      verified.integrity.ok &&
+      verified.retention.status === "COMPLETE" &&
+      derived.components?.collector.status === "REPRODUCED" &&
+      derived.components.collector.epochReportCompared &&
+      derived.components.ledger.status === "STRUCTURALLY_CONSISTENT" &&
+      derived.components.transactionAnalysis.status === "REPRODUCED"
+    ) {
+      bindCpmmCorroboratedSlots(verified, slots);
+    }
+    return verified;
   } catch {
     problems.push("EVIDENCE_STRUCTURE_INVALID");
     return integrityFailure();
@@ -4127,6 +4167,7 @@ function rederive(
   maxSupportedTransactionVersion: CpmmMaxSupportedTransactionVersion,
   sink: TransactionEventSink | null = null,
   schemaVersion: AnySchemaVersion = CPMM_EVIDENCE_SCHEMA_VERSION,
+  slots: CpmmCorroboratedSlot[] = [],
 ): CpmmRederivation {
   const failed = (): Findings => {
     const f = new Findings();
@@ -4169,6 +4210,7 @@ function rederive(
       decodedEvents,
       maxSupportedTransactionVersion,
       sink,
+      slots,
     );
   } catch {
     decodedEvents.clear();
@@ -4405,6 +4447,7 @@ function analyzeTransactions(
   decodedEvents: Map<string, DecodedSwapEvents>,
   maxSupportedTransactionVersion: CpmmMaxSupportedTransactionVersion,
   sink: TransactionEventSink | null = null,
+  slots: CpmmCorroboratedSlot[] = [],
 ): CpmmTransactionRederivation {
   const f = new Findings();
   const plan = get(docs.get(CPMM_EVIDENCE_FILES.plan), "plan");
@@ -4566,6 +4609,7 @@ function analyzeTransactions(
       }
     }
     let callReturned = false;
+    let settlementBound = false;
     if (firstCall === undefined) {
       if (candidates.length === 0) {
         if (callsDropped) f.add("MISSING_EVIDENCE", "ACCOUNT_CALL_NOT_RETAINED");
@@ -4643,6 +4687,8 @@ function analyzeTransactions(
             settled.factCode !== record.factCode))
       ) {
         contradict("LEDGER_SETTLEMENT");
+      } else {
+        settlementBound = true;
       }
     }
     const recorded =
@@ -4738,6 +4784,43 @@ function analyzeTransactions(
         if (sink !== null && decoded.replay === "DECODER_REPLAYABLE") {
           sink.entries.push({ seq, signature, events: analyzedEvents.map(snapshotTradeEvent) });
         }
+      }
+      // A matched kind by itself is insufficient. The decoder's identity checks and the
+      // manifest-bound session/request/ledger links must all be available for this particular row.
+      if (
+        same &&
+        decoded.replay === "DECODER_REPLAYABLE" &&
+        (decoded.kind === "RESOLVED_SWAPS" ||
+          decoded.kind === "RESOLVED_NO_TARGET_SWAP" ||
+          decoded.kind === "RECORDED_FAILED_TRANSACTION" ||
+          decoded.kind === "UNRESOLVED") &&
+        signature !== null &&
+        perSignature.get(signature) === 1 &&
+        note !== undefined &&
+        record !== undefined &&
+        settlementBound &&
+        isInt(note.slot) &&
+        record.verifiedSlot === note.slot &&
+        isInt(record.epoch) &&
+        isInt(record.sequence) &&
+        isInt(record.hostReceivedAtMs) &&
+        window?.filter(
+          (e) =>
+            e.seq === seq &&
+            e.purpose === CPMM_TX_PURPOSE &&
+            e.requestedIdentity === signature &&
+            e.jsonRpcId === id,
+        ).length === 1
+      ) {
+        slots.push({
+          signature,
+          epoch: record.epoch,
+          sequence: record.sequence,
+          hostReceivedAtMs: record.hostReceivedAtMs,
+          slot: note.slot,
+          factKind: decoded.kind,
+          factCode: decoded.code,
+        });
       }
     } else if (material === "BODY_REDACTED") {
       comparison = "NOT_COMPARED_LIMITED_BY_REDACTION";
