@@ -185,6 +185,9 @@ export const ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER = Object.freeze([
   // docs/research-planning/cpmm-active-window-cli-step7-contract.md).
   "backend/src/scripts/cpmm-active-window.ts",
   "backend/src/scripts/cpmm-active-window.test.ts",
+  // AW03 shared placement and its offline tests.
+  "backend/src/candidate-scanner/CpmmWindowPlacement.ts",
+  "backend/src/candidate-scanner/CpmmWindowPlacement.test.ts",
 ]);
 
 export interface ReviewedTreeEntry {

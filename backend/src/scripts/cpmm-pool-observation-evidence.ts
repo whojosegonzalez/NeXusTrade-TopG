@@ -167,6 +167,7 @@ const BASE_MANIFEST_KEYS = [
 ] as const;
 const LINKED_MANIFEST_KEYS = [...BASE_MANIFEST_KEYS, "historyLinks"] as const;
 const WINDOW_SCOPED_MANIFEST_KEYS = [...LINKED_MANIFEST_KEYS, "windowSemantics"] as const;
+const WINDOW_SCOPED_UNLINKED_MANIFEST_KEYS = [...BASE_MANIFEST_KEYS, "windowSemantics"] as const;
 
 /** The policy of a known schema; null for anything else (no prototype lookup, no coercion). */
 function schemaPolicy(v: unknown): CpmmEvidenceSchemaPolicy | null {
@@ -963,7 +964,7 @@ function prepare(input: unknown): {
     ["writeEvidenceFile", "acquisitionDir", "historyDirs", "windowSemantics"],
   );
   const windowScoped = i.windowSemantics === CPMM_WINDOW_SCOPED_FAILURES;
-  if (i.windowSemantics !== undefined && (!windowScoped || i.historyDirs === undefined)) {
+  if (i.windowSemantics !== undefined && !windowScoped) {
     invalid("WINDOW_SEMANTICS_INVALID");
   }
   if (typeof i.projectRoot !== "string" || !path.isAbsolute(i.projectRoot)) {
@@ -986,6 +987,7 @@ function prepare(input: unknown): {
   const poolContext = readPoolContext(i.poolContext, budget, sealer);
   // A v1-capable plan seals schema 3, which exists only with an acquisition dependency.
   const v1Capable = plan.transactionRequest !== undefined;
+  if (windowScoped && !v1Capable) invalid("WINDOW_SEMANTICS_REQUIRES_V1_ACQUISITION");
   const planLimits = asRecord(plan.limits, "PLAN_LIMITS_INVALID");
   const queueCapable =
     Object.hasOwn(planLimits, "pendingQueue") && planLimits.pendingQueue !== undefined;
@@ -1091,6 +1093,14 @@ function prepare(input: unknown): {
     }
     return s;
   };
+  if (
+    !windowSemanticsReportsMatch(
+      windowScoped,
+      get(section("collectorEpochReport"), "value"),
+      get(section("report"), "value", "collector"),
+    )
+  )
+    invalid("WINDOW_SEMANTICS_REPORT_MISMATCH");
 
   // Transport records in ordinal order, payloads sanitized.
   const records: Record<string, unknown>[] = [];
@@ -2488,9 +2498,11 @@ function inspectObservation(
   manifestSha256 = sha256(manifestBytes);
   const manifest = parseStrict(manifestBytes);
   // Schemas 1-3 have exactly the base key set; schema 4 alone adds its history links.
-  const scopedManifest = sameKeys(manifest, WINDOW_SCOPED_MANIFEST_KEYS);
-  const linkedManifest = sameKeys(manifest, LINKED_MANIFEST_KEYS) || scopedManifest;
-  if (!sameKeys(manifest, BASE_MANIFEST_KEYS) && !linkedManifest) {
+  const scopedLinked = sameKeys(manifest, WINDOW_SCOPED_MANIFEST_KEYS);
+  const scopedUnlinked = sameKeys(manifest, WINDOW_SCOPED_UNLINKED_MANIFEST_KEYS);
+  const scopedManifest = scopedLinked || scopedUnlinked;
+  const linkedManifest = sameKeys(manifest, LINKED_MANIFEST_KEYS) || scopedLinked;
+  if (!sameKeys(manifest, BASE_MANIFEST_KEYS) && !linkedManifest && !scopedUnlinked) {
     problems.push("MANIFEST_SCHEMA_INVALID");
     return integrityFailure();
   }
@@ -2509,6 +2521,8 @@ function inspectObservation(
         : null
     : schemaPolicy(schemaVersion);
   if (policy === null) problems.push("EVIDENCE_SCHEMA_VERSION_UNSUPPORTED");
+  if (windowScoped && (!policy?.acquisitionBound || policy.maxSupportedTransactionVersion !== 1))
+    problems.push("WINDOW_SEMANTICS_INVALID");
   if (
     !sameKeys(m.componentVersions, CPMM_COMPONENT_VERSION_KEYS) ||
     !Object.values(m.componentVersions as object).every(
@@ -2602,6 +2616,15 @@ function inspectObservation(
   try {
     checkDocuments(docs, listed, problems, evidenceVersion);
     if (linkedManifest) checkHistoryLinksDocument(docs, m.historyLinks, problems);
+    const epoch = get(docs.get(CPMM_EVIDENCE_FILES.collector), "epochReport", "value");
+    const ownerEpoch = get(
+      docs.get(CPMM_EVIDENCE_FILES.ownerReport),
+      "report",
+      "value",
+      "collector",
+    );
+    if (!windowSemanticsReportsMatch(windowScoped, epoch, ownerEpoch))
+      problems.push("WINDOW_SEMANTICS_REPORT_MISMATCH");
   } catch {
     problems.push("EVIDENCE_STRUCTURE_INVALID");
   }
@@ -2646,6 +2669,7 @@ function inspectObservation(
       sink,
       evidenceVersion,
       slots,
+      windowScoped,
     );
     const verified = result(
       { status: reasons.length === 0 ? "COMPLETE" : "INCOMPLETE", reasons },
@@ -2666,6 +2690,7 @@ function inspectObservation(
       derived.components?.collector.status === "REPRODUCED" &&
       derived.components.collector.epochReportCompared &&
       derived.components.ledger.status === "STRUCTURALLY_CONSISTENT" &&
+      derived.components.ownerWrapperCrossChecks.status === "STRUCTURALLY_CONSISTENT" &&
       derived.components.transactionAnalysis.status === "REPRODUCED"
     ) {
       bindCpmmCorroboratedSlots(verified, slots);
@@ -2675,6 +2700,15 @@ function inspectObservation(
     problems.push("EVIDENCE_STRUCTURE_INVALID");
     return integrityFailure();
   }
+}
+
+function windowSemanticsReportsMatch(windowScoped: boolean, ...reports: unknown[]): boolean {
+  return reports.every((ep) => {
+    if (!isRec(ep)) return true;
+    return windowScoped
+      ? typeof get(ep, "operationalCollectionClean") === "boolean"
+      : !Object.hasOwn(ep, "operationalCollectionClean");
+  });
 }
 
 /** Iterative (no recursion): true when no array or object nests deeper than `max`. */
@@ -3539,6 +3573,13 @@ function canonical(v: unknown): string {
   return JSON.stringify(v) ?? "null";
 }
 
+/** Compare error contents without retaining or reporting decoded error payloads. */
+export function cpmmTransactionErrorDigest(error: unknown): string | null {
+  return error == null || !depthWithin(error, VL.maxDocumentDepth)
+    ? null
+    : sha256(canonical(error));
+}
+
 /**
  * The exact original bytes of a sealed payload. A redacted payload's stored bytes are not the
  * original (`REDACTED`); a withheld or omitted payload has none (`UNAVAILABLE`).
@@ -3748,7 +3789,11 @@ const UNHASHED_REFUSALS: ReadonlySet<unknown> = new Set([
  *   redacted bytes, missing bytes or a dropped frame record. Later frames are associated
  *   structurally only, and the epoch report and counters are then not compared.
  */
-function replayCollector(docs: Map<string, Record<string, unknown>>): CpmmCollectorRederivation {
+function replayCollector(
+  docs: Map<string, Record<string, unknown>>,
+  windowScoped: boolean,
+  errorDigests: Map<number, string>,
+): CpmmCollectorRederivation {
   const f = new Findings();
   const out = {
     handedOverMessages: 0,
@@ -3837,6 +3882,7 @@ function replayCollector(docs: Map<string, Record<string, unknown>>): CpmmCollec
       binding: copyJson(get(plan, "binding")) as never,
       limits: copyJson(get(plan, "limits", "collector")) as never,
       commitment: "confirmed",
+      ...(windowScoped ? { windowSemantics: CPMM_WINDOW_SCOPED_FAILURES } : {}),
     });
   } catch {
     f.add("MISMATCH", "COLLECTOR_REFUSED_RECORDED_CONFIGURATION");
@@ -3959,7 +4005,16 @@ function replayCollector(docs: Map<string, Record<string, unknown>>): CpmmCollec
       );
       return;
     }
-    c.acceptFrame({ epoch, bytes: b.bytes, receivedAtMs: fr.receivedAtMs as number });
+    const accepted = c.acceptFrame({
+      epoch,
+      bytes: b.bytes,
+      receivedAtMs: fr.receivedAtMs as number,
+    });
+    if (windowScoped && accepted.status === "ACCEPTED_NOTIFICATION" && accepted.blocking) {
+      const error = get(parseStrict(b.bytes), "params", "result", "value", "err");
+      const key = cpmmTransactionErrorDigest(error);
+      if (key !== null) errorDigests.set(accepted.frameSequence, key);
+    }
     out.replayedFrames++;
   });
 
@@ -4168,6 +4223,7 @@ function rederive(
   sink: TransactionEventSink | null = null,
   schemaVersion: AnySchemaVersion = CPMM_EVIDENCE_SCHEMA_VERSION,
   slots: CpmmCorroboratedSlot[] = [],
+  windowScoped = false,
 ): CpmmRederivation {
   const failed = (): Findings => {
     const f = new Findings();
@@ -4185,8 +4241,9 @@ function rederive(
     poolContext = { status: f.status, findings: f.list };
   }
   let collector: CpmmCollectorRederivation;
+  const errorDigests = new Map<number, string>();
   try {
-    collector = replayCollector(docs);
+    collector = replayCollector(docs, windowScoped, errorDigests);
   } catch {
     const f = failed();
     collector = {
@@ -4211,6 +4268,7 @@ function rederive(
       maxSupportedTransactionVersion,
       sink,
       slots,
+      windowScoped ? errorDigests : null,
     );
   } catch {
     decodedEvents.clear();
@@ -4234,7 +4292,7 @@ function rederive(
   }
   let ownerWrapperCrossChecks: CpmmOwnerWrapperStructuralCheck;
   try {
-    ownerWrapperCrossChecks = checkOwnerWrapperStructure(docs);
+    ownerWrapperCrossChecks = checkOwnerWrapperStructure(docs, windowScoped);
   } catch {
     ownerWrapperCrossChecks = ownerWrapperResult(
       failed(),
@@ -4448,10 +4506,13 @@ function analyzeTransactions(
   maxSupportedTransactionVersion: CpmmMaxSupportedTransactionVersion,
   sink: TransactionEventSink | null = null,
   slots: CpmmCorroboratedSlot[] = [],
+  errorDigests: ReadonlyMap<number, string> | null = null,
 ): CpmmTransactionRederivation {
   const f = new Findings();
   const plan = get(docs.get(CPMM_EVIDENCE_FILES.plan), "plan");
   const epoch = get(plan, "epoch");
+  const poolAddress = get(plan, "binding", "poolAddress");
+  const candidateMint = get(plan, "binding", "candidateMint");
   const read = (file: string, section: string): unknown =>
     get(docs.get(file), section, "status") === "READ"
       ? get(docs.get(file), section, "value")
@@ -4787,7 +4848,17 @@ function analyzeTransactions(
       }
       // A matched kind by itself is insufficient. The decoder's identity checks and the
       // manifest-bound session/request/ledger links must all be available for this particular row.
+      const requests =
+        errorDigests === null
+          ? undefined
+          : window?.filter(
+              (e) => e.purpose === CPMM_TX_PURPOSE && e.requestedIdentity === signature,
+            );
       if (
+        errorDigests !== null &&
+        typeof poolAddress === "string" &&
+        typeof candidateMint === "string" &&
+        !("missing" in body) &&
         same &&
         decoded.replay === "DECODER_REPLAYABLE" &&
         (decoded.kind === "RESOLVED_SWAPS" ||
@@ -4797,22 +4868,27 @@ function analyzeTransactions(
         signature !== null &&
         perSignature.get(signature) === 1 &&
         note !== undefined &&
+        notes?.filter((n) => n.signature === signature).length === 1 &&
         record !== undefined &&
         settlementBound &&
+        record.metadataConflict === false &&
         isInt(note.slot) &&
         record.verifiedSlot === note.slot &&
         isInt(record.epoch) &&
         isInt(record.sequence) &&
         isInt(record.hostReceivedAtMs) &&
-        window?.filter(
-          (e) =>
-            e.seq === seq &&
-            e.purpose === CPMM_TX_PURPOSE &&
-            e.requestedIdentity === signature &&
-            e.jsonRpcId === id,
-        ).length === 1
+        requests?.length === 1 &&
+        requests[0]!.seq === seq &&
+        requests[0]!.jsonRpcId === id
       ) {
+        const notificationError = isInt(note.frameSequence) && errorDigests.get(note.frameSequence);
+        const responseError =
+          decoded.kind === "RECORDED_FAILED_TRANSACTION"
+            ? cpmmTransactionErrorDigest(get(parseStrict(body.bytes), "result", "meta", "err"))
+            : null;
         slots.push({
+          poolAddress,
+          candidateMint,
           signature,
           epoch: record.epoch,
           sequence: record.sequence,
@@ -4820,6 +4896,7 @@ function analyzeTransactions(
           slot: note.slot,
           factKind: decoded.kind,
           factCode: decoded.code,
+          transactionErrorDigest: notificationError === responseError ? responseError : null,
         });
       }
     } else if (material === "BODY_REDACTED") {
@@ -6099,6 +6176,7 @@ function ownerWrapperResult(
  */
 function checkOwnerWrapperStructure(
   docs: Map<string, Record<string, unknown>>,
+  windowScoped = false,
 ): CpmmOwnerWrapperStructuralCheck {
   const f = new Findings();
   const ownerDoc = docs.get(CPMM_EVIDENCE_FILES.ownerReport);
@@ -6113,6 +6191,69 @@ function checkOwnerWrapperStructure(
   else if (!ownerReportValid(report)) {
     f.add("MISMATCH", "OWNER_REPORT_MALFORMED");
     report = undefined;
+  }
+  if (windowScoped && report !== undefined) {
+    const ep = read(docs.get(CPMM_EVIDENCE_FILES.collector), "epochReport");
+    if (canonical(get(report, "collector") ?? null) !== canonical(ep ?? null)) {
+      f.add("MISMATCH", "OWNER_COLLECTOR_REPORT_DISAGREES");
+    }
+    const zero = (...values: unknown[]) => values.every((v) => v === 0);
+    const queue = get(report, "handoff", "queue");
+    const complete = (key: string) => {
+      const reserved = get(report, "outgoing", key, "reserved");
+      return isInt(reserved) && get(report, "outgoing", key, "completed") === reserved;
+    };
+    const uncertainty = get(report, "uncertainties");
+    const clean =
+      get(report, "terminal", "cause") === "OBSERVATION_COMPLETED" &&
+      get(report, "intake", "trigger") === "UNSUBSCRIBE_RESPONSE" &&
+      get(report, "outgoing", "unsubscribe", "observed") === "ACKNOWLEDGED" &&
+      get(report, "collectorClose", "status") === "CLOSED" &&
+      get(ep, "operationalCollectionClean") === true &&
+      get(ep, "metadataRetention", "complete") === true &&
+      get(report, "outgoing", "subscribe", "local") === "COMPLETED" &&
+      get(report, "outgoing", "unsubscribe", "local") === "COMPLETED" &&
+      complete("pings") &&
+      complete("pongReplies") &&
+      get(report, "outgoing", "pongsMatched") === get(report, "outgoing", "pings", "reserved") &&
+      get(report, "drain", "status") === "COMPLETED" &&
+      get(report, "cleanup", "status") === "SETTLED" &&
+      get(report, "ownership", "collectorIntact") === true &&
+      get(report, "ownership", "ledgerEpochIntact") === true &&
+      get(report, "ownership", "ledgerCountersConsistent") === true &&
+      get(report, "cancellation", "requestedAtMs") === null &&
+      get(report, "sessionStopObserved") === false &&
+      Array.isArray(uncertainty) &&
+      uncertainty.length === 0 &&
+      zero(
+        get(report, "outgoing", "pongsUnmatched"),
+        get(report, "outgoing", "duplicateCompletions"),
+        get(report, "handoff", "unprocessed", "capacity"),
+        get(report, "handoff", "unprocessed", "intakeStopped"),
+        get(report, "handoff", "unprocessed", "ownershipLost"),
+        get(report, "handoff", "accountThrew"),
+        get(report, "handoff", "accountRejected"),
+        get(report, "handoff", "outstandingAtSettlement"),
+        get(report, "ownership", "ledgerExternalOccurrences"),
+        get(report, "transport", "eventsBeforeStart"),
+        get(report, "intake", "framesAfterIntake"),
+        get(report, "intake", "controlFramesAfterIntake"),
+        get(report, "transport", "disposeFailures"),
+        ...(queue === undefined
+          ? []
+          : [
+              get(queue, "pendingAtSettlement"),
+              get(queue, "unprocessed", "queueTimeout"),
+              get(queue, "unprocessed", "queueAborted"),
+              get(queue, "unprocessed", "queueDrainExpired"),
+            ]),
+      );
+    if (
+      get(report, "connectionRunClean") !== clean ||
+      get(docs.get(CPMM_EVIDENCE_FILES.report), "runOutcome", "connectionRunClean") !== clean
+    ) {
+      f.add("MISMATCH", "OWNER_OPERATIONAL_CLEANLINESS_DISAGREES");
+    }
   }
   if (late === undefined) f.add("MISSING_EVIDENCE", "OWNER_LATE_EVENTS_UNAVAILABLE");
   else if (!allInts(late, OWNER_LATE_KEYS)) {

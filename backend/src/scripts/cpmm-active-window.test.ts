@@ -28,7 +28,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PublicKey } from "@solana/web3.js";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { encodeBase58 } from "../providers/solana-rpc/SolanaRpcMintAccountParser.js";
 import {
   FIXTURE_CPMM_POOL_ADDRESS,
@@ -44,6 +44,11 @@ import type {
   CpmmWsClientOptions,
 } from "../candidate-scanner/CpmmPoolWebSocketTransport.js";
 import type { PaperRequestSessionTimers } from "../candidate-scanner/PaperRequestSession.js";
+import {
+  CPMM_WINDOW_SCOPED_FAILURES,
+  cpmmCorroboratedSlots,
+} from "../candidate-scanner/CpmmWindowPlacement.js";
+import { CpmmResolutionAccountingLedger } from "../candidate-scanner/CpmmResolutionAccountingLedger.js";
 import {
   CANONICAL_CPMM_AUTH_BUMP,
   adaptRaydiumCpmmPoolState,
@@ -337,8 +342,13 @@ function swapBuy(inAmount = 1_000_000_000n, outAmount = 2_500_000n): Ix {
     ],
   };
 }
-function txResult(sig: string, slot: number, blockTime: number): unknown {
-  const top = [swapBuy()];
+const TX_ERROR = { InstructionError: [0, { Custom: 6001 }] };
+function txResult(sig: string, slot: number, blockTime: number, kind?: Arrival["kind"]): unknown {
+  const top: Ix[] = [
+    kind === "unsupported"
+      ? { program: RAYDIUM_CPMM_PROGRAM_ID, accounts: [POOL.poolAddress], data: Buffer.alloc(8) }
+      : swapBuy(),
+  ];
   const keys: string[] = [PAYER];
   const add = (k: string) => {
     if (!keys.includes(k)) keys.push(k);
@@ -388,7 +398,7 @@ function txResult(sig: string, slot: number, blockTime: number): unknown {
       },
     },
     meta: {
-      err: null,
+      err: kind === "failed" ? TX_ERROR : null,
       fee: 5000,
       innerInstructions: top
         .map((t, index) => ({
@@ -404,7 +414,7 @@ function txResult(sig: string, slot: number, blockTime: number): unknown {
 const enc = (v: unknown) => Buffer.from(JSON.stringify(v));
 const ackFrame = () => enc({ jsonrpc: "2.0", id: SUB_REQ, result: SUB });
 const unsubAck = () => enc({ jsonrpc: "2.0", id: UNSUB_REQ, result: true });
-const notif = (sig: string, slot: number) =>
+const notif = (sig: string, slot: number, error: unknown = null) =>
   enc({
     jsonrpc: "2.0",
     method: "logsNotification",
@@ -412,7 +422,7 @@ const notif = (sig: string, slot: number) =>
       subscription: SUB,
       result: {
         context: { slot },
-        value: { signature: sig, err: null, logs: ["Program log: swap"] },
+        value: { signature: sig, err: error, logs: ["Program log: swap"] },
       },
     },
   });
@@ -492,12 +502,17 @@ interface Arrival {
   late?: boolean;
   chainAt?: number;
   txDelayMs?: number;
+  kind?: "failed" | "unsupported" | "not-found";
+  notifiedFailure?: boolean;
+  differentNotificationError?: boolean;
+  slot?: number;
 }
 interface Scenario {
   arrivals?: Arrival[];
   bootstrapPage?: SyntheticHistoryRecord[];
   /** The enumeration page lacks the bootstrap anchor (ANCHOR_NOT_FOUND). */
   noAnchor?: boolean;
+  extraHistory?: SyntheticHistoryRecord[];
   events?: { at: number; fn: (h: Harness) => void }[];
   signals?: FakeSignals;
   root?: string;
@@ -562,7 +577,7 @@ function harness(s: Scenario) {
     await flush();
   };
   const arrivals = s.arrivals ?? [];
-  const slotOf = (a: Arrival) => (a.late ? S_C + 50 + a.n : SLOT + a.n);
+  const slotOf = (a: Arrival) => a.slot ?? (a.late ? S_C + 50 + a.n : SLOT + a.n);
   const btOf = (a: Arrival) => Math.floor((h.ackAt! + (a.chainAt ?? a.at)) / 1000) - 1;
   const bySig = new Map(arrivals.map((a) => [signatureOf(a.n), a]));
   const fetchFn = (async (_url: unknown, init?: RequestInit) => {
@@ -579,7 +594,13 @@ function harness(s: Scenario) {
       const page = [
         ...arrivals
           .filter((a) => !a.late && btOf(a) <= h.cutoff!)
-          .map((a) => ({ signature: signatureOf(a.n), slot: slotOf(a), blockTime: btOf(a) })),
+          .map((a) => ({
+            signature: signatureOf(a.n),
+            slot: slotOf(a),
+            blockTime: btOf(a),
+            err: a.kind === "failed" ? TX_ERROR : null,
+          })),
+        ...(s.extraHistory ?? []),
         A,
         OLDER,
       ].sort((x, y) => y.slot - x.slot);
@@ -597,7 +618,11 @@ function harness(s: Scenario) {
         await new Promise<void>((resolve) => h.timers.setTimeout(resolve, a.txDelayMs!));
       }
       return reply(
-        JSON.stringify({ jsonrpc: "2.0", id: req.id, result: txResult(sig, slotOf(a), btOf(a)) }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: a.kind === "not-found" ? null : txResult(sig, slotOf(a), btOf(a), a.kind),
+        }),
       );
     }
     throw new Error("UNSCRIPTED_REQUEST");
@@ -662,7 +687,7 @@ async function drive<T>(h: Harness, s: Scenario, pending: Promise<T>): Promise<T
       await flush();
       timeline = (s.manualArrivals ? [] : h.arrivals).map((a) => ({
         at: h.ackAt! + a.at,
-        fn: () => c.message(notif(signatureOf(a.n), h.slotOf(a))),
+        fn: () => c.message(arrivalFrame(h, a)),
       }));
       for (const e of s.events ?? []) timeline.push({ at: h.ackAt + e.at, fn: () => e.fn(h) });
       timeline.push({ at: h.clientAt! + OBSERVATION_MS, fn: () => c.message(unsubAck()) });
@@ -751,8 +776,17 @@ function burst(count: number, at: number, txDelayMs?: number): Arrival[] {
   }));
 }
 
+function arrivalFrame(h: Harness, a: Arrival) {
+  const error =
+    (a.notifiedFailure ?? a.kind === "failed")
+      ? a.differentNotificationError
+        ? { InstructionError: [0, { Custom: 2 }] }
+        : TX_ERROR
+      : null;
+  return notif(signatureOf(a.n), h.slotOf(a), error);
+}
 function deliver(h: Harness, arrivals: Arrival[] = h.arrivals): void {
-  for (const a of arrivals) h.client.message(notif(signatureOf(a.n), h.slotOf(a)));
+  for (const a of arrivals) h.client.message(arrivalFrame(h, a));
 }
 
 function sealedSource(h: Harness, r: CpmmActiveWindowCliResult, role: string): string {
@@ -798,6 +832,329 @@ function alteredResultArgs(
   args[1] = path.relative(h.root, copy);
   return args;
 }
+
+describe("AW03 scoped semantics (real CLI, synthetic transports)", () => {
+  const lateFailure: Arrival = { n: 4, at: E_REL + 25_000, late: true, kind: "failed" };
+  const inWindow = [1, 2, 3].map((n) => ({ n, at: 20_000 + n * 5_000 }));
+  const files = CPMM_ACTIVE_WINDOW_RESULT_FILES;
+  const verified = (h: Harness, r: CpmmActiveWindowCliResult) =>
+    readDoc(path.join(h.root, verifyArgs(h, r)[1]!), files.verified);
+
+  it("AW03-FA01 / AW03-FB02: late failed and unsupported facts retain null times and do not block W", async () => {
+    const open = vi.spyOn(CpmmResolutionAccountingLedger.prototype, "openEpoch");
+    const { h, r, accounting } = await live(
+      {
+        arrivals: [
+          ...inWindow,
+          lateFailure,
+          {
+            n: 5,
+            at: E_REL + 32_000,
+            late: true,
+            kind: "unsupported",
+          },
+        ],
+      },
+      {},
+      "v2",
+    )
+      .then((result) => ({
+        ...result,
+        accounting: open.mock.contexts[0] as CpmmResolutionAccountingLedger,
+      }))
+      .finally(() => {
+        open.mockRestore();
+      });
+    expect(r.exitCode).toBe(X.OK);
+    const observation = sealedSource(h, r, "OBSERVATION");
+    const manifest = readDoc(observation, CPMM_EVIDENCE_FILES.manifest);
+    expect(manifest.windowSemantics).toBe(CPMM_WINDOW_SCOPED_FAILURES);
+    const ledger = readDoc(observation, CPMM_EVIDENCE_FILES.ledger);
+    expect(ledger.records.value.filter((row: Doc) => row.verifiedSlot > S_C)).toEqual([
+      expect.objectContaining({
+        signature: signatureOf(4),
+        verifiedBlockTimeSec: null,
+        notifiedBlockTimeSec: null,
+        factKind: "RECORDED_FAILED_TRANSACTION",
+      }),
+      expect.objectContaining({
+        signature: signatureOf(5),
+        verifiedBlockTimeSec: null,
+        notifiedBlockTimeSec: null,
+        factKind: "UNRESOLVED",
+        factCode: "UNSUPPORTED_INSTRUCTION",
+      }),
+    ]);
+    expect(ownerOf(h, r)).toMatchObject({
+      connectionRunClean: true,
+      collector: {
+        blockingFrames: 1,
+        notificationsWithTransactionError: 1,
+        collectionClean: false,
+        operationalCollectionClean: true,
+      },
+    });
+    expect(verified(h, r).reconciliation).toMatchObject({
+      status: "RECONCILED_ACTIVE_WINDOW_POLICY_PENDING",
+      blocking: [],
+      postCutoffFailedTransactions: [signatureOf(4)],
+      comparison: {
+        matched: inWindow.map((a) => signatureOf(a.n)).sort(),
+        afterCutoff: [signatureOf(4), signatureOf(5)].sort(),
+        late: [],
+        epochPositionUnknown: [],
+      },
+    });
+    const section = verified(h, r);
+    const window = {
+      epoch: 1,
+      windowStartMs: section.reconciliation.window.startMs as number,
+      windowEndMs: section.reconciliation.window.endMs as number,
+      receiptFrontierMs: section.decisionTimeMs as number,
+      cutoff: {
+        slot: S_C,
+        blockTimeMs: section.reconciliation.window.cutoffBlockTimeMs as number,
+        provenance: "ON_CHAIN_BLOCK_TIME" as const,
+      },
+    };
+    const observationOptions = {
+      acquisitionDir: sealedSource(h, r, "ACQUISITION"),
+      historyDirs: {
+        bootstrap: sealedSource(h, r, "BOOTSTRAP"),
+        enumeration: sealedSource(h, r, "ENUMERATION"),
+      },
+    };
+    const proof = verifyCpmmObservationEvidence(observation, {
+      ...observationOptions,
+      analysisSecrets: [SECRET],
+    });
+    expect(accounting.summarize(window, proof)).toMatchObject({
+      status: "SUMMARY",
+      summary: { afterCutoff: 2, positionUnknown: 0, lateInWindow: 0 },
+    });
+    for (const withoutProof of [
+      { ...proof },
+      verifyCpmmObservationEvidence(observation, observationOptions),
+    ]) {
+      expect(accounting.summarize(window, withoutProof)).toMatchObject({
+        status: "SUMMARY",
+        summary: { afterCutoff: 0, positionUnknown: 2, lateInWindow: 2 },
+      });
+    }
+    expect(reportOf(r).flags).toEqual(CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS);
+    expect(reportOf(r).verifiedAfterCapture.postCutoffFailedTransactions).toEqual([signatureOf(4)]);
+  });
+
+  it.each([
+    "in-window",
+    "history-only",
+    "contradicted",
+    "different-error",
+    "notified-only",
+    "duplicate",
+    "cutoff-equal",
+    "cutoff-less",
+  ] as const)(
+    "AW03-FA02 / AW03-FB02: %s failure stays blocking on a verified clean run",
+    async (kind) => {
+      const failures: Arrival[] =
+        kind === "history-only"
+          ? []
+          : [
+              {
+                ...lateFailure,
+                ...(kind === "in-window" ? { at: 45_000, late: false } : {}),
+                ...(kind === "contradicted" ? { notifiedFailure: false } : {}),
+                ...(kind === "different-error" ? { differentNotificationError: true } : {}),
+                ...(kind === "notified-only"
+                  ? { kind: "not-found" as const, notifiedFailure: true }
+                  : {}),
+                ...(kind === "cutoff-equal" ? { slot: S_C } : {}),
+                ...(kind === "cutoff-less" ? { slot: S_C - 1 } : {}),
+              },
+            ];
+      const { h, r } = await live(
+        {
+          arrivals: [...inWindow, ...failures],
+          ...(kind === "duplicate"
+            ? {
+                events: [
+                  {
+                    at: lateFailure.at + 3000,
+                    fn: (h: Harness) => h.client.message(arrivalFrame(h, lateFailure)),
+                  },
+                ],
+              }
+            : {}),
+          ...(kind !== "history-only"
+            ? {}
+            : {
+                extraHistory: [
+                  {
+                    signature: signatureOf(4),
+                    slot: SLOT + 4,
+                    blockTime: Math.floor(T0 / 1000) + 44,
+                    err: TX_ERROR,
+                  },
+                ],
+              }),
+        },
+        {},
+        "v2",
+      );
+      expect(r.exitCode).toBe(X.OK);
+      expect(reportOf(r)).toMatchObject({
+        outcome: "DECIDED_REFUSED",
+        runtime: { run: { status: "SUCCEEDED" } },
+        resultBundle: { sealed: true, verification: "VERIFIED" },
+      });
+      expect(verified(h, r).reconciliation).toMatchObject({
+        status: "BLOCKED",
+        blocking: expect.arrayContaining(["POLICY_PENDING_FAILED_TRANSACTION"]),
+        postCutoffFailedTransactions: [],
+      });
+      const args = verifyArgs(h, r);
+      const replay = await runCpmmActiveWindowCli(
+        [...args, "--analysis-credentials"],
+        verifyDeps(h).deps,
+      );
+      expect(replay.exitCode).toBe(X.OK);
+      expect(reportOf(replay).verifier.status).toBe("VERIFIED");
+    },
+  );
+
+  it("AW03-FB03: a malformed frame still fails the run beside a bound late error", async () => {
+    const { h, r } = await live(
+      {
+        arrivals: [...inWindow, lateFailure],
+        events: [{ at: E_REL + 32_000, fn: (h) => h.client.message(Buffer.from("{")) }],
+      },
+      {},
+      "v2",
+    );
+    expect(r.exitCode).toBe(X.PARTIAL_OR_RUN_FAILED);
+    expect(ownerOf(h, r)).toMatchObject({
+      connectionRunClean: false,
+      collector: {
+        blockingFrames: 2,
+        notificationsWithTransactionError: 1,
+        collectionClean: false,
+        operationalCollectionClean: false,
+      },
+    });
+    expect(reportOf(r)).toMatchObject({
+      runtime: { run: { status: "FAILED", firstFailure: { code: "COLLECTION_DIRTY:NOT_JSON" } } },
+      resultBundle: { sealed: true, verification: "VERIFIED" },
+    });
+    expect(verified(h, r).reconciliation).toMatchObject({
+      blocking: expect.arrayContaining(["COLLECTION_NOT_CLEAN"]),
+      postCutoffFailedTransactions: [signatureOf(4)],
+    });
+  });
+
+  it("AW03-FA02: rehashed contradictions cannot attest slots or clean health", async () => {
+    const { h, r } = await live({ arrivals: [...inWindow, lateFailure] }, {}, "v2");
+    expect(r.exitCode).toBe(X.OK);
+    const origin = sealedSource(h, r, "OBSERVATION");
+    const f = CPMM_EVIDENCE_FILES;
+    const options = {
+      acquisitionDir: sealedSource(h, r, "ACQUISITION"),
+      historyDirs: {
+        bootstrap: sealedSource(h, r, "BOOTSTRAP"),
+        enumeration: sealedSource(h, r, "ENUMERATION"),
+      },
+      analysisSecrets: [SECRET],
+    };
+    const exchange = (readDoc(origin, f.exchangeIndex).exchanges as Doc[]).at(-1)!.path as string;
+    const proof = (dir: string) => verifyCpmmObservationEvidence(dir, options);
+    expect(cpmmCorroboratedSlots(proof(origin)).map((p) => p.signature)).toContain(signatureOf(4));
+    for (const kind of ["slot", "signature", "id", "settlement", "operational", "owner"] as const) {
+      const copy = `${origin}-${kind}`;
+      cpSync(origin, copy, { recursive: true });
+      const write = (file: string, doc: Doc) => {
+        const text = `${JSON.stringify(doc, null, 2)}\n`;
+        writeFileSync(path.join(copy, file), text);
+        return { path: file, bytes: Buffer.byteLength(text), sha256: sha(text) };
+      };
+      let changed;
+      if (kind === "settlement") {
+        const ledger = readDoc(copy, f.ledger);
+        const settlement = (ledger.calls as Doc[]).find(
+          (c) => c.kind === "ACCOUNT_SETTLEMENT" && c.signature === signatureOf(4),
+        )!;
+        settlement.recordSequence--;
+        changed = write(f.ledger, ledger);
+      } else if (kind === "operational") {
+        const collector = readDoc(copy, f.collector);
+        collector.epochReport.value.operationalCollectionClean = false;
+        changed = write(f.collector, collector);
+      } else if (kind === "owner") {
+        const owner = readDoc(copy, f.ownerReport);
+        owner.report.value.connectionRunClean = false;
+        changed = write(f.ownerReport, owner);
+      } else {
+        const doc = readDoc(copy, exchange);
+        const payload = doc.body as Doc;
+        const base64 = payload.storedEncoding === "base64";
+        const text = base64
+          ? Buffer.from(payload.stored as string, "base64").toString("utf8")
+          : (payload.stored as string);
+        const response = JSON.parse(text) as Doc;
+        expect(response.result.transaction.signatures[0]).toBe(signatureOf(4));
+        if (kind === "id") response.id += 1;
+        if (kind === "slot") response.result.slot += 1;
+        if (kind === "signature") response.result.transaction.signatures[0] = signatureOf(5);
+        const updated = JSON.stringify(response);
+        expect(Buffer.byteLength(updated)).toBe(Buffer.byteLength(text));
+        payload.stored = base64 ? Buffer.from(updated).toString("base64") : updated;
+        payload.originalSha256 = payload.storedSha256 = sha(updated);
+        changed = write(exchange, doc);
+      }
+      const report = readDoc(copy, f.report);
+      report.files = (report.files as Doc[]).map((e) => (e.path === changed.path ? changed : e));
+      const updatedReport = write(f.report, report);
+      const manifest = readDoc(copy, f.manifest);
+      manifest.files = (manifest.files as Doc[]).map((e) =>
+        e.path === changed.path ? changed : e.path === f.report ? updatedReport : e,
+      );
+      write(f.manifest, manifest);
+      const verification = proof(copy);
+      expect(verification.integrity.ok, kind).toBe(true);
+      expect(verification.rederivation.implementedComponents, kind).toBe("MISMATCH");
+      expect(cpmmCorroboratedSlots(verification), kind).toEqual([]);
+    }
+  });
+
+  it("AW03-COMPAT01: an intact scoped seal is limited without analysis; a forged selector fails", async () => {
+    const { h, r } = await live({ arrivals: [...inWindow, lateFailure] }, {}, "v2");
+    const limited = await runCpmmActiveWindowCli(verifyArgs(h, r), verifyDeps(h).deps);
+    expect(limited.exitCode).toBe(X.EVIDENCE_LIMITED);
+    expect(reportOf(limited).verifier.codes).toEqual(["ANALYSIS_CREDENTIALS_NOT_SUPPLIED"]);
+    for (const [label, edit] of [
+      [
+        "unknown-selector",
+        (m: Doc) => {
+          m.windowSemantics = "UNKNOWN";
+        },
+      ],
+      [
+        "forged-legacy",
+        (m: Doc) => {
+          m.version = 1;
+          delete m.windowSemantics;
+        },
+      ],
+    ] as const) {
+      const args = alteredResultArgs(h, r, label, { [files.manifest]: edit });
+      for (const flags of [[], ["--analysis-credentials"]]) {
+        const result = await runCpmmActiveWindowCli([...args, ...flags], verifyDeps(h).deps);
+        expect(result.exitCode).toBe(X.EVIDENCE_NOT_VERIFIED);
+        if (label === "forged-legacy")
+          expect(reportOf(result).verifier.codes).toContain("SOURCE_WINDOW_SEMANTICS_MISMATCH");
+      }
+    }
+  });
+});
 
 describe("V2 offline rehearsal (real CLI, synthetic transports)", () => {
   it("V2R00: the dry-run advertises the exact rehearsed profile", async () => {
@@ -1274,7 +1631,11 @@ describe("Step 7 CPMM active-window composition CLI (CL01–CL18)", () => {
     expect(sha(JSON.stringify(plan.profile.limits))).toBe(
       "cfbf15f9d5df96de1229c07d219c1f03296055d60369316e7eea3e622638b98f",
     );
-    expect(plan.evidenceVersions).toEqual({ linkedObservationSchema: 4, decisionState: 1 });
+    expect(plan.evidenceVersions).toEqual({
+      linkedObservationSchema: 4,
+      decisionState: 1,
+      windowSemantics: CPMM_WINDOW_SCOPED_FAILURES,
+    });
     expect(plan.outputs).toEqual({
       acquisition: "data/research/cpmm-acquisitions/aw-1",
       bootstrap: "data/research/cpmm-history/aw-1-bootstrap",
@@ -1324,7 +1685,11 @@ describe("Step 7 CPMM active-window composition CLI (CL01–CL18)", () => {
       expect(result.planDigestSha256).toBe(sha(line));
       const plan = JSON.parse(line) as Doc;
       expect(plan).toMatchObject({
-        evidenceVersions: { linkedObservationSchema: 5, decisionState: 2 },
+        evidenceVersions: {
+          linkedObservationSchema: 5,
+          decisionState: 2,
+          windowSemantics: CPMM_WINDOW_SCOPED_FAILURES,
+        },
         profile: {
           label: "PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2",
           limits: {
@@ -1376,6 +1741,7 @@ describe("Step 7 CPMM active-window composition CLI (CL01–CL18)", () => {
       "node:fs",
       "node:path",
       "node:util",
+      "../candidate-scanner/CpmmWindowPlacement.js",
       "../candidate-scanner/CpmmPoolWebSocketTransport.js",
       "../candidate-scanner/PaperRequestSession.js",
       "../paper/CanonicalPaths.js",

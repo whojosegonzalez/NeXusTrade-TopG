@@ -29,6 +29,7 @@ import { types as utilTypes } from "node:util";
 import { CPMM_INVALID_CODES } from "../candidate-scanner/CpmmResolutionAccountingLedger.js";
 import { evaluateCpmmHistoryWindow } from "../candidate-scanner/CpmmWitnessedHistory.js";
 import {
+  CPMM_WINDOW_SCOPED_FAILURES,
   cpmmCorroboratedSlots,
   placeCpmmWindowRecord,
   type CpmmCorroboratedSlot,
@@ -43,6 +44,7 @@ import {
 import {
   CPMM_EVIDENCE_FILES,
   CPMM_EVIDENCE_VERIFIER_LIMITS,
+  cpmmTransactionErrorDigest,
   verifyCpmmObservationEvidence,
   type CpmmEvidenceVerification,
 } from "./cpmm-pool-observation-evidence.js";
@@ -129,6 +131,8 @@ export interface CpmmReconciliationComparison {
 }
 
 export interface CpmmWindowReconciliationResult {
+  /** Scoped semantics only. Failed transactions proven after cutoff, never counted in W. */
+  readonly postCutoffFailedTransactions?: readonly string[];
   readonly status: CpmmReconciliationStatus;
   readonly blocking: readonly string[];
   readonly invalidInput: readonly string[];
@@ -328,6 +332,8 @@ export interface CpmmWindowReconciliationEvidence {
     readonly sessionWindow: unknown;
     /** Schema 5 only, from the same manifest-bound read as the other observation documents. */
     readonly ownerQueue?: unknown;
+    readonly collectorFrames?: unknown;
+    readonly collectorNotifications?: unknown;
   };
   readonly history: {
     readonly linkedManifestSha256: string | null;
@@ -519,6 +525,17 @@ export function loadCpmmWindowReconciliationEvidence(
             },
       sessionWindow:
         copyJson(sectionValue(obsDocs?.get(CPMM_EVIDENCE_FILES.sessionLedger), "window")) ?? null,
+      ...(verification.windowSemantics !== CPMM_WINDOW_SCOPED_FAILURES
+        ? {}
+        : {
+            collectorFrames:
+              copyJson(sectionValue(obsDocs?.get(CPMM_EVIDENCE_FILES.collector), "frameRecords")) ??
+              null,
+            collectorNotifications:
+              copyJson(
+                sectionValue(obsDocs?.get(CPMM_EVIDENCE_FILES.collector), "notifications"),
+              ) ?? null,
+          }),
       ...(verification.rederivation.components?.ownerQueue === undefined
         ? {}
         : {
@@ -657,7 +674,8 @@ function evaluate(loaded: unknown, options: unknown): CpmmWindowReconciliationRe
   const skip = (s: StageName, reason: string) => (stages[s] = { status: "NOT_EVALUATED", reason });
 
   // --- Input ---------------------------------------------------------------------------------
-  if (!(typeof loaded === "object" && loaded !== null && LOADED.has(loaded))) {
+  const trustedLoad = typeof loaded === "object" && loaded !== null && LOADED.has(loaded);
+  if (!trustedLoad) {
     block("INPUT_PROVENANCE_UNVERIFIED");
   }
   const d = own(options, "decisionTimeMs");
@@ -868,6 +886,8 @@ function evaluate(loaded: unknown, options: unknown): CpmmWindowReconciliationRe
 
   // --- Collection and observation timing -----------------------------------------------------
   const er = own(obs, "epochReport");
+  const scoped = trustedLoad && own(v, "windowSemantics") === CPMM_WINDOW_SCOPED_FAILURES;
+  const proofs = scoped ? cpmmCorroboratedSlots(v) : [];
   const ack = own(er, "acknowledgedAtMs");
   const closedAt = own(er, "closedAtMs");
   if (integrityOk && collectorReproduced) {
@@ -875,7 +895,8 @@ function evaluate(loaded: unknown, options: unknown): CpmmWindowReconciliationRe
     if (own(er, "subscription") !== "ACKNOWLEDGED" || !isInt(ack)) {
       block("SUBSCRIPTION_NOT_ACKNOWLEDGED");
     }
-    if (own(er, "collectionClean") !== true) block("COLLECTION_NOT_CLEAN");
+    if (own(er, scoped ? "operationalCollectionClean" : "collectionClean") !== true)
+      block("COLLECTION_NOT_CLEAN");
     if (isInt(ack) && W !== null && ack > W.startMs) block("WARM_UP");
     const state = own(er, "state");
     if (state === "CLOSED" && !isInt(closedAt)) block("OBSERVATION_TIMING_UNAVAILABLE");
@@ -933,7 +954,8 @@ function evaluate(loaded: unknown, options: unknown): CpmmWindowReconciliationRe
       records: records!,
       historyRecords: arr(own(evidence, "records")) ?? [],
       txAnalysis,
-      corroboratedSlots: cpmmCorroboratedSlots(v),
+      corroboratedSlots: proofs,
+      scoped,
       sessionWindow: arr(own(obs, "sessionWindow")),
       block,
       completions,
@@ -941,6 +963,84 @@ function evaluate(loaded: unknown, options: unknown): CpmmWindowReconciliationRe
   }
   if (stages.comparison.status === "NOT_EVALUATED" && blocking.size === 0) {
     block("COMPARISON_NOT_EVALUATED");
+  }
+
+  const postCutoffFailedTransactions: string[] = [];
+  if (scoped) {
+    const notes = arr(own(obs, "collectorNotifications"));
+    const frames = arr(own(obs, "collectorFrames"));
+    const errorNotes = notes?.filter((n) => own(n, "notifiedTransactionError") === "PRESENT") ?? [];
+    if (
+      notes === null ||
+      frames === null ||
+      errorNotes.length !== own(er, "notificationsWithTransactionError") ||
+      notes.length !== own(er, "notificationsAccepted")
+    ) {
+      block("POLICY_PENDING_FAILED_TRANSACTION");
+    }
+    for (const row of records ?? []) {
+      if (
+        own(row, "epoch") === E &&
+        own(row, "factKind") === "RECORDED_FAILED_TRANSACTION" &&
+        !errorNotes.some((n) => own(n, "signature") === own(row, "signature"))
+      ) {
+        block("POLICY_PENDING_FAILED_TRANSACTION");
+      }
+    }
+    for (const n of errorNotes) {
+      const sig = own(n, "signature");
+      const slot = own(n, "slot");
+      const occurrence = own(n, "frameSequence");
+      const bound = (frames ?? []).filter((f) => own(f, "sequence") === occurrence);
+      const [frame] = bound;
+      const rows = records?.filter((r) => own(r, "signature") === sig);
+      const row = rows?.[0];
+      const h = (arr(own(evidence, "records")) ?? []).find((r) => own(r, "signature") === sig);
+      const proof = proofs.find(
+        (p) =>
+          p.signature === sig &&
+          p.slot === slot &&
+          p.epoch === E &&
+          p.sequence === own(row, "sequence") &&
+          p.factKind === "RECORDED_FAILED_TRANSACTION",
+      );
+      if (
+        !collectorReproduced ||
+        !isStr(sig) ||
+        !isInt(slot) ||
+        !isInt(cutoffSlot) ||
+        slot <= cutoffSlot ||
+        bound.length !== 1 ||
+        own(frame, "epoch") !== E ||
+        own(n, "epoch") !== E ||
+        own(frame, "disposition") !== "NOTIFICATION_ACCEPTED" ||
+        own(frame, "blocking") !== true ||
+        own(frame, "sha256") !== own(n, "frameSha256") ||
+        own(frame, "receivedAtMs") !== own(n, "receivedAtMs") ||
+        notes?.filter(
+          (other) => own(other, "signature") === sig || own(other, "frameSequence") === occurrence,
+        ).length !== 1 ||
+        rows?.length !== 1 ||
+        own(row, "epoch") !== E ||
+        own(row, "verifiedSlot") !== slot ||
+        own(row, "metadataConflict") !== false ||
+        own(row, "duplicateOccurrences") !== 0 ||
+        own(row, "factKind") !== "RECORDED_FAILED_TRANSACTION" ||
+        own(row, "policyPending") !== "FAILED_TRANSACTION_POLICY_UNREVIEWED" ||
+        own(row, "hostReceivedAtMs") !== own(n, "receivedAtMs") ||
+        proof === undefined ||
+        proof.transactionErrorDigest === null ||
+        comparison?.historyWindow.includes(sig) ||
+        !comparison?.afterCutoff.includes(sig) ||
+        (h !== undefined &&
+          (own(h, "slot") !== slot ||
+            cpmmTransactionErrorDigest(own(h, "err")) !== proof.transactionErrorDigest))
+      ) {
+        block("POLICY_PENDING_FAILED_TRANSACTION");
+      } else {
+        postCutoffFailedTransactions.push(sig);
+      }
+    }
   }
 
   // --- Status --------------------------------------------------------------------------------
@@ -993,6 +1093,7 @@ function evaluate(loaded: unknown, options: unknown): CpmmWindowReconciliationRe
       transactionCompletions: completions,
     },
     comparison,
+    ...(scoped ? { postCutoffFailedTransactions: postCutoffFailedTransactions.sort() } : {}),
     linkage: linkageOut,
     providerAssumptions: [
       ...(historyAssumptions ?? []).filter(isStr),
@@ -1016,6 +1117,7 @@ interface CompareInput {
   historyRecords: readonly unknown[];
   txAnalysis: unknown;
   corroboratedSlots: readonly CpmmCorroboratedSlot[];
+  scoped: boolean;
   sessionWindow: unknown[] | null;
   block: (code: string) => void;
   completions: { signature: string; seq: number | null; completedAtMs: number | null }[];
@@ -1155,6 +1257,12 @@ function compare(i: CompareInput): CpmmReconciliationComparison {
   };
 
   const Hset = new Set(H);
+  if (i.scoped) {
+    for (const s of afterCutoff) {
+      const h = histBySig.get(s);
+      if (h !== undefined) compareKnown(s, bySig.get(s), h);
+    }
+  }
   for (const s of H) {
     const r = bySig.get(s);
     const h = histBySig.get(s);

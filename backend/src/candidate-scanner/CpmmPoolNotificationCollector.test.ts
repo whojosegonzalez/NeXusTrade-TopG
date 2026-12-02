@@ -317,11 +317,12 @@ const LIMITS: CpmmCollectorLimits = {
   maxEpochs: 4,
 };
 
-function collector(over: Partial<CpmmCollectorLimits> = {}, open = true) {
+function collector(over: Partial<CpmmCollectorLimits> = {}, open = true, scoped = false) {
   const c = new CpmmPoolNotificationCollector({
     binding: BINDING,
     limits: { ...LIMITS, ...over },
     commitment: "confirmed",
+    ...(scoped ? { windowSemantics: "WINDOW_SCOPED_FAILURES_V1" as const } : {}),
   });
   let at = OBS_START;
   let epoch = 1;
@@ -977,6 +978,28 @@ describe("CPMM pool notification collector (synthetic, offline)", () => {
     expect(d.c.epochReport(1)!.collectionClean).toBe(false);
   });
 
+  it("AW03-FB03: accepted errors do not hide frame or notification retention loss", () => {
+    for (const limits of [{ maxRetainedFrameRecords: 2 }, { maxRetainedNotifications: 1 }]) {
+      const h = collector(limits, true, true);
+      h.ack();
+      h.frame(notif({ err: { InstructionError: [0, { Custom: 1 }] } }));
+      expect(h.c.epochReport(1)).toMatchObject({
+        notificationsWithTransactionError: 1,
+        blockingFrames: 1,
+        collectionClean: false,
+        operationalCollectionClean: true,
+      });
+      h.frame(notif({ sig: signatureOf(2) }));
+      expect(h.c.epochReport(1)).toMatchObject({
+        notificationsWithTransactionError: 1,
+        blockingFrames: 1,
+        collectionClean: false,
+        operationalCollectionClean: false,
+        metadataRetention: { complete: false },
+      });
+    }
+  });
+
   it("N11: dropped metadata is explicit and independent of collection; envelopes are never dropped", () => {
     const h = collector({ maxRetainedFrameRecords: 2, maxRetainedNotifications: 1 });
     h.ack();
@@ -1225,6 +1248,7 @@ describe("CPMM pool notification collector (synthetic, offline)", () => {
       "../research/pilot/RaydiumAmmParser.js",
       "./ExactPoolHistoryEnumerator.js",
       "./CpmmResolutionAccountingLedger.js",
+      "./CpmmWindowPlacement.js",
       "./RaydiumCpmmTransactionSourceAdapter.js",
       "./RaydiumCpmmSwapDecoder.js",
     ]);

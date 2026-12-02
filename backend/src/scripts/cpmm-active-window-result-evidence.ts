@@ -13,9 +13,14 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { types as utilTypes } from "node:util";
+import {
+  CPMM_WINDOW_SCOPED_FAILURES,
+  type CpmmWindowSemantics,
+} from "../candidate-scanner/CpmmWindowPlacement.js";
 import { verifyCpmmPoolAcquisitionEvidence } from "./cpmm-pool-acquisition-evidence.js";
 import { verifyCpmmHistoryEvidence } from "./cpmm-history-evidence.js";
 import {
+  CPMM_EVIDENCE_FILES,
   CPMM_EVIDENCE_FALSE_FLAGS,
   readCpmmObservationTransactionEvents,
   verifyCpmmObservationEvidence,
@@ -422,8 +427,13 @@ export function checkCpmmActiveWindowDocuments(docs: {
     const m = docs.manifest;
     const bad = (file: string, field: string) => schema.add(`SCHEMA_INVALID:${file}:${field}`);
     // The manifest.
-    if (!exactKeys(m, MANIFEST_KEYS)) bad("MANIFEST", "keys");
-    if (own(m, "kind") !== "CPMM_ACTIVE_WINDOW_RESULT" || own(m, "version") !== 1)
+    const scoped = own(m, "version") === 2;
+    if (!exactKeys(m, scoped ? [...MANIFEST_KEYS, "windowSemantics"] : MANIFEST_KEYS))
+      bad("MANIFEST", "keys");
+    if (
+      own(m, "kind") !== "CPMM_ACTIVE_WINDOW_RESULT" ||
+      (scoped ? own(m, "windowSemantics") !== CPMM_WINDOW_SCOPED_FAILURES : own(m, "version") !== 1)
+    )
       bad("MANIFEST", "kind");
     const runId = own(m, "runId");
     if (typeof runId !== "string" || !RUN_ID.test(runId)) bad("MANIFEST", "runId");
@@ -721,12 +731,17 @@ function verifyObservationRole(
   historyDirs: { bootstrap?: string; enumeration?: string } | null,
   linked: readonly CpmmActiveWindowHistoryRole[],
   analysisSecrets: readonly string[],
+  windowSemantics: CpmmWindowSemantics | undefined,
 ): RoleVerification {
   if (dir === undefined) {
     return { ...absentCheck("OBSERVATION"), sourceCodes: ["SOURCE_MISSING:OBSERVATION"] };
   }
   if (acquisitionDir === undefined || historyDirs === null) {
-    return absentCheck("OBSERVATION", ["DEPENDENCY_ABSENT"]);
+    const missing = absentCheck("OBSERVATION", ["DEPENDENCY_ABSENT"]);
+    const header = boundObservationManifest(dir, entry.manifestSha256);
+    if (header !== null && own(header, "windowSemantics") !== windowSemantics)
+      return { ...missing, sourceCodes: ["SOURCE_WINDOW_SEMANTICS_MISMATCH"] };
+    return missing;
   }
   const v = verifyCpmmObservationEvidence(dir, {
     acquisitionDir,
@@ -768,6 +783,7 @@ function verifyObservationRole(
   if (src !== null) sourceCodes.push(src);
   else if (!v.integrity.ok) sourceCodes.push("SOURCE_INTEGRITY_FAILED:OBSERVATION");
   if (!linkageMatches) sourceCodes.push("SOURCE_LINKAGE_MISMATCH");
+  if (v.windowSemantics !== windowSemantics) sourceCodes.push("SOURCE_WINDOW_SEMANTICS_MISMATCH");
   return {
     check: {
       role: "OBSERVATION",
@@ -1154,6 +1170,7 @@ export interface CpmmActiveWindowVerifiedSection {
 }
 
 export interface CpmmActiveWindowVerificationInput {
+  readonly windowSemantics?: CpmmWindowSemantics;
   readonly roles: readonly CpmmActiveWindowSourceRole[];
   readonly linkedHistoryRoles: readonly CpmmActiveWindowHistoryRole[];
   /** Absolute directories for the PRESENT roles (absent ones are never read). */
@@ -1210,6 +1227,7 @@ export function computeCpmmActiveWindowVerification(input: CpmmActiveWindowVerif
           missing ? null : historyDirs,
           linked,
           input.analysisSecrets,
+          input.windowSemantics,
         );
         observationLinkage = rv.linkage === null ? null : [...rv.linkage];
         queueEvidence = rv.queueEvidence === true;
@@ -1243,6 +1261,8 @@ export function computeCpmmActiveWindowVerification(input: CpmmActiveWindowVerif
     notEvaluated = "DECISION_NOT_CAPTURED";
   } else if (!isInt(D) || D <= 0) notEvaluated = "DECISION_TIME_INVALID";
   else if (checks.some((c) => c.integrity !== "VERIFIED")) notEvaluated = "SOURCE_NOT_VERIFIED";
+  else if (sourceCodes.includes("SOURCE_WINDOW_SEMANTICS_MISMATCH"))
+    notEvaluated = "SOURCE_WINDOW_SEMANTICS_MISMATCH";
   else if (input.analysisSecrets.length === 0) notEvaluated = "ANALYSIS_CREDENTIALS_NOT_SUPPLIED";
 
   let reconciliation: unknown = null;
@@ -1266,15 +1286,25 @@ export function computeCpmmActiveWindowVerification(input: CpmmActiveWindowVerif
         historyDirs,
         analysisSecrets: [...input.analysisSecrets],
       });
-      if (
-        (queueEvidence || own(input.decisionState, "version") === 2) &&
+      const selectorMismatch =
+        loaded.observation.verification?.windowSemantics !== input.windowSemantics;
+      const digestMismatch =
+        (input.windowSemantics !== undefined ||
+          queueEvidence ||
+          own(input.decisionState, "version") === 2) &&
         loaded.observation.verification?.manifestSha256 !==
-          present.get("OBSERVATION")?.manifestSha256
-      ) {
+          present.get("OBSERVATION")?.manifestSha256;
+      if (digestMismatch) {
         sourceCodes.push("SOURCE_DIGEST_MISMATCH:OBSERVATION");
         refusals.add("SOURCE_DIGEST_MISMATCH:OBSERVATION");
       }
-      if (checkQueueWithoutAnalysis) {
+      if (selectorMismatch) {
+        sourceCodes.push("SOURCE_WINDOW_SEMANTICS_MISMATCH");
+        refusals.add("SOURCE_WINDOW_SEMANTICS_MISMATCH");
+      }
+      if (selectorMismatch || (digestMismatch && input.windowSemantics !== undefined)) {
+        notEvaluated = "SOURCE_NOT_VERIFIED";
+      } else if (checkQueueWithoutAnalysis) {
         stateChecks = checkCpmmActiveWindowDecisionState(input.decisionState, loaded, []);
         recordDecisionChecks(stateChecks);
       } else {
@@ -1351,6 +1381,7 @@ export function cpmmActiveWindowDecidedOutcome(
 // ---------------------------------------------------------------------------------------------
 
 export interface SealCpmmActiveWindowResultInput {
+  readonly windowSemantics?: CpmmWindowSemantics;
   readonly projectRoot: string;
   readonly runId: string;
   readonly outcome: Exclude<CpmmActiveWindowOutcome, "SETUP_REFUSED">;
@@ -1458,7 +1489,8 @@ export function sealCpmmActiveWindowResult(
     }
     const manifest = json({
       kind: "CPMM_ACTIVE_WINDOW_RESULT",
-      version: 1,
+      version: input.windowSemantics === undefined ? 1 : 2,
+      ...(input.windowSemantics === undefined ? {} : { windowSemantics: input.windowSemantics }),
       runId: input.runId,
       outcome: input.outcome,
       firstFailure: input.firstFailure,
@@ -1485,6 +1517,22 @@ export function sealCpmmActiveWindowResult(
     });
     const refusal = checked.schema[0] ?? checked.claims[0];
     if (refusal !== undefined) return { ok: false, code: refusal, outDir: null };
+    const observation = input.roles.find((s) => s.role === "OBSERVATION");
+    if (observation?.status === "PRESENT") {
+      const segments = observation.relativeDir.split("/");
+      if (segments.some((s) => !/^[a-zA-Z0-9_-]+$/.test(s)))
+        return { ok: false, code: "OBSERVATION_SOURCE_PATH_INVALID", outDir: null };
+      let dir = projectRoot;
+      for (const segment of segments) {
+        dir = path.join(dir, segment);
+        const st = lstatSync(dir);
+        if (!st.isDirectory() || st.isSymbolicLink())
+          return { ok: false, code: "OBSERVATION_SOURCE_PATH_INVALID", outDir: null };
+      }
+      const header = boundObservationManifest(dir, observation.manifestSha256);
+      if (header === null || own(header, "windowSemantics") !== input.windowSemantics)
+        return { ok: false, code: "SOURCE_WINDOW_SEMANTICS_MISMATCH", outDir: null };
+    }
     mkdirSync(parent, { recursive: true });
     mkdirSync(outDir);
     for (const f of CONTENT_FILES) {
@@ -1559,6 +1607,17 @@ function readBounded(dir: string, file: string): string | null {
   }
 }
 
+function boundObservationManifest(dir: string, digest: string): Record<string, unknown> | null {
+  const text = readBounded(dir, CPMM_EVIDENCE_FILES.manifest);
+  if (text === null || sha256(text) !== digest) return null;
+  try {
+    const manifest: unknown = JSON.parse(text);
+    return isRec(manifest) ? manifest : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The observation's sealed session window, read through its manifest digest (§7.5). */
 function observationWindowPurposes(observationDir: string): string[] | null {
   const m = readBounded(observationDir, "cpmm-observation-manifest.json");
@@ -1618,7 +1677,8 @@ export function verifyCpmmActiveWindowResult(
       return done("INTEGRITY_FAILED", manifestSha256, null, null);
     }
     const outcome = own(manifest, "outcome");
-    if (own(manifest, "kind") !== "CPMM_ACTIVE_WINDOW_RESULT" || own(manifest, "version") !== 1) {
+    const version = own(manifest, "version");
+    if (own(manifest, "kind") !== "CPMM_ACTIVE_WINDOW_RESULT" || (version !== 1 && version !== 2)) {
       codes.add("MANIFEST_INVALID");
       return done("INTEGRITY_FAILED", manifestSha256, outcome, null);
     }
@@ -1710,6 +1770,7 @@ export function verifyCpmmActiveWindowResult(
       dirs,
       decisionState: state,
       analysisSecrets: secrets,
+      ...(version === 2 ? { windowSemantics: CPMM_WINDOW_SCOPED_FAILURES } : {}),
     });
     for (const c of sourceCodes) codes.add(c);
     for (const c of section.roles) {
@@ -1721,6 +1782,17 @@ export function verifyCpmmActiveWindowResult(
     const claimProblem = (): boolean =>
       [...codes].some((c) => c.startsWith("CLAIM_") || c === "OUTCOME_INCONSISTENT");
     const sealed = docs[CPMM_ACTIVE_WINDOW_RESULT_FILES.verified];
+    const lifecycle = docs[CPMM_ACTIVE_WINDOW_RESULT_FILES.lifecycle];
+    const runSucceeded = get(lifecycle, "run", "status") === "SUCCEEDED";
+    const observation = section.roles.find((r) => r.role === "OBSERVATION");
+    if (
+      version === 2 &&
+      runSucceeded &&
+      observation?.integrity === "VERIFIED" &&
+      observation.recorded.class !== "REPLAYABLE"
+    ) {
+      codes.add("CLAIM_MISMATCH:OBSERVATION_RUN_CLEANLINESS");
+    }
     // V2's bound decision evidence can disprove eligibility even without transaction analysis.
     if (
       (section.decisionStateChecks?.eligibilityBlockers?.length ?? 0) > 0 &&
@@ -1756,8 +1828,6 @@ export function verifyCpmmActiveWindowResult(
       codes.add("CLAIM_MISMATCH:COUNTS");
     }
     // The decided outcomes must follow from the recomputed section and the recorded run status.
-    const lifecycle = docs[CPMM_ACTIVE_WINDOW_RESULT_FILES.lifecycle];
-    const runSucceeded = get(lifecycle, "run", "status") === "SUCCEEDED";
     if (outcome === "DECIDED_PAPER_FLOW_ELIGIBLE" || outcome === "DECIDED_REFUSED") {
       if (state === null) codes.add("ROLE_TABLE_INCONSISTENT");
       if (cpmmActiveWindowContradicts(section)) codes.add("OUTCOME_INCONSISTENT");

@@ -1347,6 +1347,8 @@ export class CpmmResolutionAccountingLedger {
         { startMs: start, endMs: end, cutoffSlot, cutoffMs },
         corroboratedSlots.some(
           (p) =>
+            p.poolAddress === this.binding.poolAddress &&
+            p.candidateMint === this.binding.candidateMint &&
             p.signature === rec.signature &&
             p.epoch === rec.epoch &&
             p.sequence === rec.sequence &&

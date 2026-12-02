@@ -6,6 +6,8 @@ export type CpmmWindowPlacement = "IN" | "OUT" | "AFTER_CUTOFF" | "UNKNOWN";
 
 /** An application-side proof lookup, not a field accepted from a ledger document. */
 export interface CpmmCorroboratedSlot {
+  readonly poolAddress: string;
+  readonly candidateMint: string;
   readonly signature: string;
   readonly epoch: number;
   readonly sequence: number;
@@ -13,6 +15,8 @@ export interface CpmmCorroboratedSlot {
   readonly slot: number;
   readonly factKind: string;
   readonly factCode: string | null;
+  /** Only populated when the exact replayed notification and response report the same error. */
+  readonly transactionErrorDigest: string | null;
 }
 
 const SEALED_SLOTS = new WeakMap<object, readonly CpmmCorroboratedSlot[]>();

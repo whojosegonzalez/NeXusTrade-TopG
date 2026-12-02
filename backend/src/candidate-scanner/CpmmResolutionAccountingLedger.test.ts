@@ -1164,6 +1164,7 @@ describe("CPMM resolution accounting ledger (synthetic, offline)", () => {
     const imports = [...src.matchAll(/^import[^;]*from "([^"]+)";/gm)].map((m) => m[1]);
     expect(imports).toEqual([
       "./ExactPoolHistoryEnumerator.js",
+      "./CpmmWindowPlacement.js",
       "./RaydiumCpmmTransactionSourceAdapter.js",
       "./RaydiumCpmmSwapDecoder.js",
       "./RollingTradeFlowTracker.js",

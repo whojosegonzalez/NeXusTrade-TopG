@@ -427,7 +427,7 @@ function txResult(
 const enc = (v: unknown) => Buffer.from(JSON.stringify(v));
 const ackFrame = () => enc({ jsonrpc: "2.0", id: SUB_REQ, result: SUB });
 const unsubAck = () => enc({ jsonrpc: "2.0", id: UNSUB_REQ, result: true });
-const notif = (sig: string, slot: number) =>
+const notif = (sig: string, slot: number, err: unknown = null) =>
   enc({
     jsonrpc: "2.0",
     method: "logsNotification",
@@ -435,7 +435,7 @@ const notif = (sig: string, slot: number) =>
       subscription: SUB,
       result: {
         context: { slot },
-        value: { signature: sig, err: null, logs: ["Program log: swap"] },
+        value: { signature: sig, err, logs: ["Program log: swap"] },
       },
     },
   });
@@ -719,7 +719,10 @@ async function drive<T>(h: Harness, s: Scenario, pending: Promise<T>): Promise<T
         for (const a of h.arrivals) {
           timeline.push({
             at: h.ackAt + a.at,
-            fn: () => c.message(notif(signatureOf(a.n), h.slotOf(a))),
+            fn: () =>
+              c.message(
+                notif(signatureOf(a.n), h.slotOf(a), a.kind === "FAILED" ? FAILED_ERR : null),
+              ),
           });
         }
         for (const e of s.events ?? []) timeline.push({ at: h.ackAt + e.at, fn: () => e.fn(h) });
@@ -830,6 +833,53 @@ describe("Step 7 CPMM active-window composition (contract C01–C30)", () => {
   });
   afterAll(() => {
     for (const d of copies.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
+
+  it("AW03-FB01 / AW03-COMPAT01: legacy late errors remain operational and replay the entire v1 section", async () => {
+    const { h, r } = await compose({
+      arrivals: [ACTIVE.arrivals![0]!, { ...ACTIVE.arrivals![1]!, kind: "FAILED" }],
+    });
+    expect(r).toMatchObject({
+      outcome: "DECIDED_REFUSED",
+      run: {
+        status: "FAILED",
+        firstFailure: { code: "CONNECTION_RUN_NOT_CLEAN" },
+        observation: {
+          report: {
+            connectionRunClean: false,
+            collector: {
+              collectionClean: false,
+              blockingFrames: 1,
+              notificationsWithTransactionError: 1,
+            },
+          },
+        },
+      },
+    });
+    expect(r.run?.observation.report?.collector).not.toHaveProperty("operationalCollectionClean");
+    const f = CPMM_ACTIVE_WINDOW_RESULT_FILES;
+    const manifest = readJson(resultDir(r), f.manifest);
+    expect(manifest.version).toBe(1);
+    expect(manifest).not.toHaveProperty("windowSemantics");
+    const sealed = readJson(resultDir(r), f.verified);
+    expect(sealed.reconciliation).toMatchObject({
+      status: "BLOCKED",
+      blocking: ["COLLECTION_NOT_CLEAN", "LATE_RECORD", "POSITION_UNKNOWN"],
+    });
+    expect(sealed.reconciliation).not.toHaveProperty("postCutoffFailedTransactions");
+    const replay = verifyResult(h, r);
+    expect(replay).toMatchObject({ status: "VERIFIED", codes: [] });
+    expect(JSON.stringify(replay.recomputed)).toBe(JSON.stringify(sealed));
+    const { cpmmActiveWindowLiveExitCode } = await import("./cpmm-active-window.js");
+    expect(cpmmActiveWindowLiveExitCode(r, false)).toBe(3);
+    const forged = tamper(resultDir(r), f.manifest, (m) => {
+      m.version = 2;
+      m.windowSemantics = "WINDOW_SCOPED_FAILURES_V1";
+    });
+    expect(verifyResult(h, r, forged)).toMatchObject({
+      status: "SOURCE_FAILED",
+      codes: expect.arrayContaining(["SOURCE_WINDOW_SEMANTICS_MISMATCH"]),
+    });
   });
 
   it("C01: a genuine active window is decided, sealed, linked and paper-only flow eligible", () => {

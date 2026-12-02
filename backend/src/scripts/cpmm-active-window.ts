@@ -14,6 +14,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
+import { CPMM_WINDOW_SCOPED_FAILURES } from "../candidate-scanner/CpmmWindowPlacement.js";
 import type { CpmmWsClientConstructor } from "../candidate-scanner/CpmmPoolWebSocketTransport.js";
 import type { PaperRequestSessionTimers } from "../candidate-scanner/PaperRequestSession.js";
 import { findWorkspaceRoot } from "../paper/CanonicalPaths.js";
@@ -228,6 +229,7 @@ export function buildCpmmActiveWindowPlan(input: {
       ],
     },
     evidenceVersions: {
+      windowSemantics: CPMM_WINDOW_SCOPED_FAILURES,
       linkedObservationSchema: selected.observationSchema,
       decisionState: selected.decisionState,
     },
@@ -528,6 +530,14 @@ const NOT_EXPOSED_BY_VERIFIER = "NOT_EXPOSED_BY_VERIFIER" as const;
 const NOT_EXPOSED_BY_RESULT = "NOT_EXPOSED_BY_COMPOSITION_RESULT" as const;
 const NOT_AVAILABLE = "NOT_AVAILABLE" as const;
 
+function scopedFailureFindings(reconciliation: unknown) {
+  const signatures = (reconciliation as { postCutoffFailedTransactions?: readonly string[] } | null)
+    ?.postCutoffFailedTransactions;
+  return Array.isArray(signatures) && signatures.every((s) => typeof s === "string")
+    ? { postCutoffFailedTransactions: [...signatures] }
+    : {};
+}
+
 export function cpmmActiveWindowVerifyReport(v: CpmmActiveWindowResultVerification) {
   const s = v.recomputed;
   const outcome = projectOutcome(v.outcome, SEALED_OUTCOMES);
@@ -571,6 +581,7 @@ export function cpmmActiveWindowVerifyReport(v: CpmmActiveWindowResultVerificati
             linkedHistoryRoles: [...s.linkage.linkedHistoryRoles],
             decisionStateChecks: s.decisionStateChecks?.status ?? NOT_AVAILABLE,
             refusals: [...s.refusals],
+            ...(overallVerified ? scopedFailureFindings(s.reconciliation) : {}),
             paperFlowEligibleAsOfDecision: displayedEligibility,
             counts: eligible ? s.counts : null,
           },
@@ -640,6 +651,7 @@ export function cpmmActiveWindowLiveReport(
             decisionTimeMs: v.decisionTimeMs,
             notEvaluated: v.notEvaluated,
             refusals: [...r.refusals],
+            ...(overallVerified ? scopedFailureFindings(v.reconciliation) : {}),
             paperOnlyFlowEligible: displayedEligibility,
             counts: eligible ? r.counts : null,
           },
@@ -858,6 +870,7 @@ async function runLive(
         subscribeRequestId: CPMM_OBSERVATION_RUN_CONSTANTS.subscribeRequestId,
         unsubscribeRequestId: CPMM_OBSERVATION_RUN_CONSTANTS.unsubscribeRequestId,
         limits: profile.limits,
+        windowSemantics: CPMM_WINDOW_SCOPED_FAILURES,
       });
     }
   } finally {

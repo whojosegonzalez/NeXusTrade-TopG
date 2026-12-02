@@ -1713,10 +1713,15 @@ describe("CPMM pool connection owner (synthetic, offline)", () => {
     expect(imports.map((m) => m[2])).toEqual([
       "./CpmmResolutionAccountingLedger.js",
       "./CpmmPoolNotificationCollector.js",
+      "./CpmmWindowPlacement.js",
       "./PaperRequestSession.js",
       "./RaydiumCpmmTransactionSourceAdapter.js",
     ]);
-    for (const m of imports) expect(m[1]!.trim().startsWith("type ")).toBe(true);
+    for (const m of imports) {
+      if (m[2] === "./CpmmWindowPlacement.js")
+        expect(m[1]!.trim()).toBe("{ CPMM_WINDOW_SCOPED_FAILURES, type CpmmWindowSemantics }");
+      else expect(m[1]!.trim().startsWith("type ")).toBe(true);
+    }
   });
 
   it("O22: foreign epoch changes without frames are detected by the witnesses", async () => {

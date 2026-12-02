@@ -23,6 +23,7 @@ import type {
   PaperRequestSession,
   PaperRequestSessionTimers,
 } from "../candidate-scanner/PaperRequestSession.js";
+import { CPMM_WINDOW_SCOPED_FAILURES } from "../candidate-scanner/CpmmWindowPlacement.js";
 import {
   CPMM_HISTORY_COMPONENT_VERSION_KEYS,
   CPMM_HISTORY_EVIDENCE_ROOT_SEGMENTS,
@@ -373,6 +374,9 @@ export async function runCpmmActiveWindowComposition(
   const sealSeam = seams?.beforeObservationSeal;
   if (sealSeam !== undefined && typeof sealSeam !== "function") return setup("TEST_SEAMS_INVALID");
   if ("composition" in runFields) return setup("OPTIONS_INVALID");
+  const windowSemantics = (runFields as unknown as CpmmObservationRunOptions).windowSemantics;
+  if (windowSemantics !== undefined && windowSemantics !== CPMM_WINDOW_SCOPED_FAILURES)
+    return setup("OPTIONS_INVALID:WINDOW_SEMANTICS");
   const profileCodes = checkCpmmActiveWindowProfile(runFields.limits);
   if (profileCodes.length > 0) return setup(profileCodes.join(","));
   const projectRoot = runFields.projectRoot;
@@ -800,6 +804,7 @@ export async function runCpmmActiveWindowComposition(
   if (st.enumeration.seal?.ok) dirs.ENUMERATION = st.enumeration.seal.dir;
   if (oSeal?.ok) dirs.OBSERVATION = oSeal.outDir;
   const { section, sourceCodes } = computeCpmmActiveWindowVerification({
+    ...(windowSemantics === undefined ? {} : { windowSemantics }),
     roles: sources,
     linkedHistoryRoles,
     dirs,
@@ -934,6 +939,7 @@ export async function runCpmmActiveWindowComposition(
     linkedHistoryRoles,
   };
   const seal = sealCpmmActiveWindowResult({
+    ...(windowSemantics === undefined ? {} : { windowSemantics }),
     projectRoot,
     runId,
     outcome: outcome as Exclude<CpmmActiveWindowOutcome, "SETUP_REFUSED">,

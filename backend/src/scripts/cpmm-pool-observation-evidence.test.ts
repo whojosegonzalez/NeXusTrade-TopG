@@ -2214,6 +2214,7 @@ describe("CPMM observation evidence: verification", () => {
       // The accepted ledger's exported invalid codes and types only (no ledger is constructed).
       "../candidate-scanner/CpmmResolutionAccountingLedger.js",
       "../candidate-scanner/ExactPoolHistoryEnumerator.js",
+      "../candidate-scanner/CpmmWindowPlacement.js",
       "../candidate-scanner/RaydiumCpmmTransactionSourceAdapter.js",
       // Schema 4 only: the read-only stage A history verifier (offline; no dispatch).
       "./cpmm-history-evidence.js",
