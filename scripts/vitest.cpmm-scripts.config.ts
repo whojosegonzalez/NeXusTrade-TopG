@@ -5,7 +5,8 @@ import { defineConfig } from "vitest/config";
 /**
  * Explicit offline selection for isolated verification: the CPMM active-window composition, evidence,
  * acquisition, history evidence, paper-flow policy, activity check, observation, retrospective, window reconciliation
- * and credential-sanitizer script suites. No glob widens the selection, no environment file is loaded
+ * and credential-sanitizer script suites, and the Stage 4a CPMM LP evidence and CPMM paper security
+ * context suites. No glob widens the selection, no environment file is loaded
  * (envDir: false), and the offline guard refuses external requests and real credential-file reads
  * (loopback only).
  */
@@ -29,6 +30,8 @@ export default defineConfig({
       "src/scripts/cpmm-retrospective-transaction.test.ts",
       "src/scripts/cpmm-window-reconciliation.test.ts",
       "src/scripts/evidence-credential-sanitizer.test.ts",
+      "src/candidate-scanner/RaydiumCpmmLpEvidence.test.ts",
+      "src/candidate-scanner/CpmmPaperSecurityContext.test.ts",
     ],
     setupFiles: [fileURLToPath(new URL("./vitest-offline-guard.setup.mjs", import.meta.url))],
     environment: "node",

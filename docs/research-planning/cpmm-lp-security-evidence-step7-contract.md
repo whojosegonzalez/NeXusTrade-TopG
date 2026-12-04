@@ -1,9 +1,10 @@
-# Step 7 CPMM LP and Token-Security Evidence Contract (Stage 4a, Revision 2, For Review)
+# Step 7 CPMM LP and Token-Security Evidence Contract (Stage 4a, Revision 2, Implemented For Review)
 
-**Status**: design only, for independent review. Nothing here is implemented, wired, or
-authorized to run. No request, credential, profile, limit, pin, dependency, wallet, evidence or
-operator-script change is part of this document. All qualification and admission flags stay
-`false`.
+**Status**: revision 2 was accepted by independent review at
+`18ccf8fc81542f18c477835ac8c1769dafefae65`, including L1 and L3. Stage 4a is implemented as pure,
+offline, unwired modules, for independent review (§0). Nothing is wired or authorized to run. No
+request, credential, profile, limit, component pin, dependency, wallet, evidence or operator-script
+change is part of this slice. All qualification and admission flags stay `false`.
 
 **Revision 2** answers the review of `018df473fb16a7c7be637b507cc13345a1e22778`:
 
@@ -14,6 +15,61 @@ operator-script change is part of this document. All qualification and admission
 4. L1 and L3 decided from the pinned upstream source (§3);
 5. an aggregate that cannot read as "all security requirements complete" (§6.3);
 6. inventory corrections (assessment §8.38.51).
+
+## 0. Implementation record (Stage 4a, for review)
+
+Files: `backend/src/candidate-scanner/RaydiumCpmmLpEvidence.ts`, `CpmmPaperSecurityContext.ts`
+and their tests, plus exact entries in the guarded CPMM test selection
+(`scripts/vitest.cpmm-scripts.config.ts`, asserted in `scripts/verify-isolated.test.mjs`). The
+four paths are added to `ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER` in a separate commit.
+
+Implementation clarifications accepted with the go-ahead, and the resulting contract changes:
+
+1. **Asynchronous evaluator.** The installed `@solana/web3.js` is `3.1.1`, which has no
+   `findProgramAddressSync`. The LP mint PDA comes from `await PublicKey.findProgramAddress(...)`
+   with `PublicKey.toBytes()`. So `evaluateRaydiumCpmmLpEvidence` returns
+   `Promise<CpmmLpEvidenceResult>` (§5.2). No dependency changes and no substitute PDA code.
+2. **Owned snapshots.** Every caller value is read once, validated and copied into owned values
+   (strings, numbers, decoded `Buffer`s) before the first `await`, and only those copies are used
+   afterward. Caller objects are never frozen or mutated. The context passes owned
+   `structuredClone` copies of token-level evidence to the accepted context, which reads its
+   evidence after an internal `await`. Evidence that cannot be copied refuses
+   `EVIDENCE_NOT_COPYABLE`. Regression tests mutate caller input after the call returns.
+3. **LP timing.** §4.2 step 2 applies the §6.2 rules directly to the LP batch's own
+   `dispatchedAtMs` and `completedAtMs` (`RETRIEVAL_TIMES_INVALID`, `FUTURE_DATED_EVIDENCE`,
+   `COMPLETED_AFTER_DECISION`, `STALE_RETRIEVAL_EVIDENCE`, in that order). The
+   `retrievedAtMs` equality rule (`RETRIEVAL_TIME_MISMATCH`) belongs to token-level evidence only.
+   A missing LP time is `RETRIEVAL_TIMES_INVALID`.
+4. **Honest unavailable metadata.** Binding fields are `null` unless validated (`poolAddress`,
+   `candidateMint`, `decisionTimeMs`, `minimumContextSlot`; `lpMint` until the pool state is read).
+   `provenance` is `null` until timing, transport and the context slot are all established.
+   `facts` is present only once both supplies, the LP mint and its authorities are established;
+   `issued` is `null` below the baseline and `burned` is `null` when there is no burn share
+   (below baseline or inconsistent). See §5.1.
+5. **L1 accepted; LS03 obsolete.** No caller-controlled approval switch exists. `POLICY_PENDING` is
+   removed from the status union, so the result is `QUALIFIED`, `BELOW_THRESHOLD` or `REFUSED`.
+   LS03 is replaced by a test that the module has no such switch and never produces
+   `POLICY_PENDING` (§8).
+6. **Guard 7 order.** The accepted adapter receives each account at its requested address, so a
+   requested pool or vault that differs from the target or the pool's recorded vaults is refused
+   first by the adapter (`POOL_STATE_REFUSED:POOL_ADDRESS_MISMATCH` or `:VAULT_ADDRESS_MISMATCH`).
+   Guard 7 is then the decisive check for the LP mint position and a redundant recheck for
+   positions 0-2.
+7. **Codes the contract did not name.** `EVIDENCE_MISSING` (no LP evidence object);
+   `INVALID_TRANSPORT_METADATA` and `INVALID_REQUEST_METADATA` (status, completeness, request id,
+   or the four requested addresses not canonical base58), named as in the accepted context;
+   `RESPONSE_NOT_JSON`; `ACCOUNT_STRUCTURE_INVALID:<position>` (not an object, `executable`
+   missing or not boolean, `owner` not a string, `lamports` not a non-negative safe integer;
+   `ACCOUNT_EXECUTABLE` is reserved for `executable: true`); `POOL_STATE_REFUSED:ADAPTER_THREW`;
+   `LP_MINT_DERIVATION_FAILED`. In the context: `EVIDENCE_MISSING` for an absent component,
+   `EVIDENCE_NOT_COPYABLE`, and `ACCEPTED_CONTEXT_THREW` or `ACCEPTED_CONTEXT_INCONSISTENT` when
+   the accepted context fails or returns a different target, `D` or any LP availability.
+8. **Shared input rules.** `checkCpmmEvaluationInputs` applies §4.2 step 1 for both modules, so the
+   context and the evaluator cannot disagree about a valid target, `D` or slot floor.
+9. **Recheck.** `findCpmmLpEvidenceExpiredAt` returns `["LP"]` or `[]`; refused results
+   contribute nothing and a non-genuine value is always expired.
+   `findCpmmPaperSecurityEvidenceExpiredAt` combines it with the accepted
+   `findPaperSecurityEvidenceExpiredAt` on the accepted context the result was built from.
 
 **Purpose**: the smallest next implementation slice for the remaining CPMM LP and security work
 (roadmap Stage 4, assessment §8.38.17 item 5 table). It produces **pure, offline, unwired**
@@ -51,8 +107,8 @@ New files only:
 
 Plus guarded test-selection entries and a separate pin commit adding the four exact paths to
 `ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER`. No accepted module is modified. `@solana/web3.js`
-(already a backend dependency) is used only for the pure `PublicKey.findProgramAddressSync`
-derivation in §4.3; no dependency is added.
+(already a backend dependency, installed `3.1.1`) is used only for the pure
+`await PublicKey.findProgramAddress(...)` derivation in §3.4 (§0 item 1); no dependency is added.
 
 Out of this slice: sealing, requests and profiles, combined qualification, strategy thresholds and
 admission (§10); Token-2022 extension audits; LP locks; anything that reads `data/`.
@@ -140,8 +196,8 @@ applied with exact integers and no rounding.
 | E7      | 1,000,100      | 1,000,001      | 1,000,000  | -          | `LP_SUPPLY_INCONSISTENT`                        |
 | E8      | 2^64 - 1       | 0              | 2^64 - 101 | 2^64 - 101 | `QUALIFIED` (bigint, no overflow)               |
 
-If review does not accept this method, the implementation ships the facts and refusals only, and
-every otherwise valid result is `POLICY_PENDING`. No other interpretation may be substituted.
+Review accepted this method, so the `POLICY_PENDING` fallback is not implemented (§0 item 5). No
+other interpretation may be substituted.
 
 ### 3.4 L3 decided: expected LP mint
 
@@ -190,7 +246,8 @@ consistency, not an atomic read and not cluster-tip freshness.
 1. **Context and target**: `PAPER_SIMULATION` (`EXECUTION_CONTEXT_PROHIBITED`); canonical
    base58 pool and mint, mint not WSOL (`INVALID_TARGET`); `decisionTimeMs` and
    `minimumContextSlot` positive safe integers (`INVALID_DECISION_TIME`, `INVALID_MINIMUM_SLOT`).
-2. **Timing** (§6.2 rules, applied to the LP batch): `RETRIEVAL_TIMES_INVALID`,
+2. **Timing** (§6.2 rules 2 and 4-6, applied directly to the LP batch's own `dispatchedAtMs` and
+   `completedAtMs`; there is no `retrievedAtMs` here): `RETRIEVAL_TIMES_INVALID`,
    `FUTURE_DATED_EVIDENCE`, `COMPLETED_AFTER_DECISION`, `STALE_RETRIEVAL_EVIDENCE`.
 3. **Response envelope**: 2xx (`REQUEST_NOT_OK`), `bodyComplete` (`RESPONSE_INCOMPLETE`),
    JSON-RPC `"2.0"`, exact `id`, no `error` member, `result` present (`JSON_RPC_*`),
@@ -210,7 +267,8 @@ consistency, not an atomic read and not cluster-tip freshness.
    (including Token-2022 and bump refusals).
 7. **Requested identities**: position 0 equals `target.poolAddress`; positions 1-3 equal the
    pool's recorded `token_0_vault`, `token_1_vault` and `lp_mint`
-   (`REQUESTED_ACCOUNT_MISMATCH`). Nothing is derived from the caller's target.
+   (`REQUESTED_ACCOUNT_MISMATCH`). Nothing is derived from the caller's target. Pool and vault
+   mismatches are refused earlier by the adapter in step 6 (§0 item 6).
 8. **LP mint layout guards** on the 82 decoded bytes, before the accepted parser:
    - owner `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` (`LP_MINT_PROGRAM_UNSUPPORTED`);
    - bytes `0..4` (mint authority) and `46..50` (freeze authority) each exactly `00 00 00 00`
@@ -232,14 +290,14 @@ consistency, not an atomic read and not cluster-tip freshness.
 
 ```ts
 interface CpmmLpEvidenceResult {
-  status: "QUALIFIED" | "BELOW_THRESHOLD" | "POLICY_PENDING" | "REFUSED";
+  status: "QUALIFIED" | "BELOW_THRESHOLD" | "REFUSED"; // POLICY_PENDING removed (§0 item 5)
   code: string | null; // refusal code, else null
   binding: {
-    poolAddress: string;
-    candidateMint: string;
+    poolAddress: string | null; // null when the supplied value was invalid (§0 item 4)
+    candidateMint: string | null;
     lpMint: string | null; // null only when refused before the pool state was read
-    decisionTimeMs: number;
-    minimumContextSlot: number;
+    decisionTimeMs: number | null;
+    minimumContextSlot: number | null;
     method: "CPMM_HOLDER_BURN_ONLY_V1";
     policy: "CPMM_LP_EVIDENCE_POLICY_V1"; // 90/100 threshold, 15,000 ms, skew 0
     upstreamCommit: "b3187ae53a1b95a201f855a59024a12ca8f5b51a";
@@ -248,8 +306,8 @@ interface CpmmLpEvidenceResult {
     poolLpSupply: string; // base-10
     lpMintSupply: string;
     initialUnmintedLp: "100";
-    issued: string;
-    burned: string;
+    issued: string | null; // null below the baseline
+    burned: string | null; // null below the baseline or when inconsistent
     lpMintDecimals: number;
     lpMintAuthority: string;
     lpMintFreezeAuthority: null;
@@ -273,7 +331,9 @@ interface CpmmLpEvidenceResult {
 
 ### 5.2 Exports
 
-- `evaluateRaydiumCpmmLpEvidence(params: CpmmLpEvaluationParams): CpmmLpEvidenceResult`.
+- `evaluateRaydiumCpmmLpEvidence(params: CpmmLpEvaluationParams): Promise<CpmmLpEvidenceResult>`
+  (asynchronous only for the SDK PDA derivation, §0 item 1).
+- `checkCpmmEvaluationInputs(...)`: §4.2 step 1, shared with the context (§0 item 8).
 - `isGenuineCpmmLpResult(value: unknown): boolean`: true only for objects this module created
   (module-private `WeakSet` of the frozen results). Copies, spreads, parsed JSON and hand-built
   objects are not genuine.
@@ -369,6 +429,14 @@ counted nor thresholded (Gate 11 thresholds are strategy integration, §10 Z). T
 flag is `false`. No AMM marker (`paperQuietStreamQualified`, `paperActiveWindowQualified`,
 `isPaperQualified`) is set or read.
 
+### 6.4 Exports
+
+- `evaluateCpmmPaperSecurityContext(params: CpmmPaperSecurityParams):
+Promise<CpmmPaperSecurityResult>`: top-level `status` is `EVALUATED` or the §4.2 step 1 code;
+  when not evaluated, every component is `NOT_EVALUATED` and nothing is called.
+- `findCpmmPaperSecurityEvidenceExpiredAt(ctx, finalTimeMs)`: per-component later recheck (§0
+  item 9); a value this module did not create is expired in every component.
+
 ## 7. Freshness and timing summary (inherited, not new)
 
 - Age `D - dispatchedAtMs` within `0..15,000` ms, skew `0` (`PAPER_SECURITY_CONTEXT_POLICY`).
@@ -388,7 +456,7 @@ from the real PDA derivation.
 | ---- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | LS01 | Genuine batch: all facts, provenance and binding present; result frozen and genuine                                                                                                                                                                                                                                                                      |
 | LS02 | Examples E1-E8 exactly (boundary, one unit below, baseline alone, 100%, issued 0, below baseline, inconsistent, u64 maximum)                                                                                                                                                                                                                             |
-| LS03 | Method not accepted by review (implementation switch for this test only): identical facts, `POLICY_PENDING`                                                                                                                                                                                                                                              |
+| LS03 | **Obsolete** (L1 accepted, §0 item 5): replaced by a check that no caller-controlled approval switch exists and `POLICY_PENDING` is never produced                                                                                                                                                                                                       |
 | LS04 | COption tag `2`, `01 00 00 01`, `00 00 00 01` for each authority: `LP_MINT_COPTION_TAG_INVALID:*`; None with a nonzero body still None                                                                                                                                                                                                                   |
 | LS05 | Initialization byte `0`: `LP_MINT_UNINITIALIZED`; `2` and `255`: `LP_MINT_INITIALIZED_FLAG_INVALID`                                                                                                                                                                                                                                                      |
 | LS06 | LP mint 81, 83 and 165 decoded bytes: `ACCOUNT_LENGTH_INVALID:3`; pool 636/638 and vault 164/166 likewise                                                                                                                                                                                                                                                |
@@ -427,9 +495,9 @@ literal `securityRequirementsComplete: false`.
 
 | Id     | Decision                                                 | Status in revision 2                                                                                    |
 | ------ | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| **L1** | CPMM LP metric                                           | **Decided for review**: `CPMM_HOLDER_BURN_ONLY_V1` (§3.3). If rejected, `POLICY_PENDING`                |
+| **L1** | CPMM LP metric                                           | **Accepted**: `CPMM_HOLDER_BURN_ONLY_V1` (§3.3); no `POLICY_PENDING` fallback                           |
 | **L2** | LP locks                                                 | Not counted (unchanged)                                                                                 |
-| **L3** | Expected LP mint address, program, authorities, decimals | **Decided for review** from source (§3.4)                                                               |
+| **L3** | Expected LP mint address, program, authorities, decimals | **Accepted** from source (§3.4)                                                                         |
 | **L4** | Source pin                                               | `b3187ae` (unchanged); deployed-bytecode correspondence unverified                                      |
 | **T1** | Token-2022                                               | Canonical SPL Token restriction (unchanged); no extension audit                                         |
 | **T2** | Mint authority evidence form                             | The accepted jsonParsed `getAccountInfo`, plus a `timing` object (§6.2)                                 |
