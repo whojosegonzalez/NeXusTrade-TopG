@@ -188,6 +188,12 @@ export const ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER = Object.freeze([
   // AW03 shared placement and its offline tests.
   "backend/src/candidate-scanner/CpmmWindowPlacement.ts",
   "backend/src/candidate-scanner/CpmmWindowPlacement.test.ts",
+  // The offline Stage 4a CPMM LP evidence evaluator, CPMM paper security context and their
+  // synthetic tests (Step 7; docs/research-planning/cpmm-lp-security-evidence-step7-contract.md).
+  "backend/src/candidate-scanner/RaydiumCpmmLpEvidence.ts",
+  "backend/src/candidate-scanner/RaydiumCpmmLpEvidence.test.ts",
+  "backend/src/candidate-scanner/CpmmPaperSecurityContext.ts",
+  "backend/src/candidate-scanner/CpmmPaperSecurityContext.test.ts",
 ]);
 
 export interface ReviewedTreeEntry {

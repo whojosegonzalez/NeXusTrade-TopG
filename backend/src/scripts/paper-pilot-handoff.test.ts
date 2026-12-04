@@ -1253,6 +1253,10 @@ describe("Watched-evidence handoff (offline integration)", () => {
       "backend/src/scripts/cpmm-active-window.test.ts",
       "backend/src/candidate-scanner/CpmmWindowPlacement.ts",
       "backend/src/candidate-scanner/CpmmWindowPlacement.test.ts",
+      "backend/src/candidate-scanner/RaydiumCpmmLpEvidence.ts",
+      "backend/src/candidate-scanner/RaydiumCpmmLpEvidence.test.ts",
+      "backend/src/candidate-scanner/CpmmPaperSecurityContext.ts",
+      "backend/src/candidate-scanner/CpmmPaperSecurityContext.test.ts",
     ];
     // The wrapper and its sequence core are pinned (compared with the pinned commit, clean).
     expect(PIN_PATHS).toContain("scripts/paper-pilot-sequence.ps1");
@@ -1429,6 +1433,21 @@ describe("Watched-evidence handoff (offline integration)", () => {
       "backend/src/scripts/cpmm-active-window.ts/extra.ts",
       "backend/src/candidate-scanner/cpmm-active-window.ts",
       "backend/src/scripts/cpmm-active-window",
+      "backend/src/candidate-scanner/RaydiumCpmmLpEvidence.test-support.ts",
+      "backend/src/candidate-scanner/RaydiumCpmmLpEvidence.fixtures.ts",
+      "backend/src/candidate-scanner/RaydiumCpmmLpEvidenceAdapter.ts",
+      "backend/src/candidate-scanner/RaydiumCpmmLpEvidence.js",
+      "backend/src/candidate-scanner/RaydiumCpmmLpEvidence.ts/extra.ts",
+      "backend/src/candidate-scanner/fixtures/SyntheticCpmmLpEvidenceFixture.ts",
+      "backend/src/scripts/RaydiumCpmmLpEvidence.ts",
+      "backend/src/candidate-scanner/RaydiumCpmmLpEvidence",
+      "backend/src/candidate-scanner/CpmmPaperSecurityContext.test-support.ts",
+      "backend/src/candidate-scanner/CpmmPaperSecurityContext.fixtures.ts",
+      "backend/src/candidate-scanner/CpmmPaperSecurityEvidenceLoader.ts",
+      "backend/src/candidate-scanner/CpmmPaperSecurityContext.js",
+      "backend/src/candidate-scanner/CpmmPaperSecurityContext.ts/extra.ts",
+      "backend/src/scripts/CpmmPaperSecurityContext.ts",
+      "backend/src/candidate-scanner/CpmmPaperSecurityContext",
     ]) {
       expect(pinWith(`A\t${extra}`), extra).toEqual([
         `REVIEWED_RUNNER_DEPENDENCY_CHANGED:${extra}`,
