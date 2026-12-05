@@ -32,6 +32,7 @@ export default defineConfig({
       "src/scripts/evidence-credential-sanitizer.test.ts",
       "src/candidate-scanner/RaydiumCpmmLpEvidence.test.ts",
       "src/candidate-scanner/CpmmPaperSecurityContext.test.ts",
+      "src/scripts/cpmm-security-evidence.test.ts",
     ],
     setupFiles: [fileURLToPath(new URL("./vitest-offline-guard.setup.mjs", import.meta.url))],
     environment: "node",

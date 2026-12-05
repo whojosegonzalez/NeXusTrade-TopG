@@ -59,6 +59,7 @@ test("the CPMM script suites are an explicit, guarded offline selection with env
     "src/scripts/evidence-credential-sanitizer.test.ts",
     "src/candidate-scanner/RaydiumCpmmLpEvidence.test.ts",
     "src/candidate-scanner/CpmmPaperSecurityContext.test.ts",
+    "src/scripts/cpmm-security-evidence.test.ts",
   ]);
   assert.ok(config.test.include.every((p) => !/[*?{}[\]]/.test(p)));
   assert.equal(config.test.setupFiles.length, 1);

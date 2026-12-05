@@ -1,7 +1,10 @@
-# Step 7 CPMM Security Evidence Sealing Contract (Stage 4b, Revision 2, For Review)
+# Step 7 CPMM Security Evidence Sealing Contract (Stage 4b, Revision 3, Implemented, For Review)
 
-**Status**: design only, for independent review. Nothing is implemented, wired or authorized. It
-builds on Stage 4a ([`cpmm-lp-security-evidence-step7-contract.md`](cpmm-lp-security-evidence-step7-contract.md),
+**Status**: implemented offline, for independent review of the implementation (§15). Revision 2
+(`ca9a85c843c3bf377e12c2551fe894f126d4a8b4`) was accepted for offline implementation with six
+decisions, recorded below and applied in this revision. Nothing is wired into a run or
+authorized: no retrieval, profile, limit or operator path uses the new module. It builds on
+Stage 4a ([`cpmm-lp-security-evidence-step7-contract.md`](cpmm-lp-security-evidence-step7-contract.md),
 implementation accepted through `6916c4857b7b5738c2fd4b718e83fda2a37372c2` and integrated on
 `main` at `a8ea43e4b016f48482f34849067605a234052c9d`). No request, credential load, profile,
 limit, component pin, dependency, capture, operator packet, wallet or historical-evidence change
@@ -22,6 +25,27 @@ Capture `cpmm-active-window-04` is not qualified retroactively (§13).
    body-dependent conclusions are limited (§9.4), and the summary table is reconciled (§9.6);
 4. the executable sequence and interfaces from capture to verification (§3);
 5. canonical JSON encoding of BigInt-valued constants and the pinned LP mint seed literal (§5.2).
+
+**Revision 3** applies the review decisions on revision 2 and records what the implementation
+settled:
+
+1. **T6** requires a valid, non-null completion timestamp for every observed exchange; a
+   completion before dispatch is L4, sealed as received and reported at verification as
+   `MISMATCH:LEDGER_L4:<seq>`, which blocks the scoped result (§6.2, §6.5; regression in §12).
+2. **PARTIAL comparison** follows Stage 4a's conditional provenance shape: a legitimate
+   body-dependent negative may carry `provenance: null`, which is neither invented nor treated as
+   a contradiction; exposed timing (and, for LP, `requestId` and `httpStatus`) is compared with the
+   ledger; unknown body-dependent facts stay limited (§9.4).
+3. **N1 accepted**: the narrowly defined numeric, boolean or `null` `error.data` object is
+   transparent; its keys are still sanitized and base64-scanned (§10.1).
+4. **N2**: chronology stays `MISMATCH`, described as inconsistent, untrusted timing, without any
+   implication that the evidence is malicious (§6.5, §13).
+5. **N3**: Stage 4c must bind the session limits to the reviewed profile identifier and limits
+   digest, and Q checks that binding; Stage 4b keeps labelling them supplied (§5.1, §13).
+6. **T3** stays open and `securityRequirementsComplete` literal `false`; the §9.7 summary table now
+   agrees with the detailed rules that allow limited optional-provider evidence.
+
+Implementation clarifications are listed in §15.2.
 
 **Review decisions (accepted)**: standalone bundles; the proposed purpose labels; one exchange
 per component; active-window linkage deferred; the current mint request kept, with both slots
@@ -263,7 +287,7 @@ write-ahead record.
 | `target`             | `SUPPLIED_TARGET`         | Q, against the acquisition and active-window result                                          |
 | `decisionTimeMs`     | `SUPPLIED_DECISION_TIME`  | Q, against the active-window result's captured `D` (whose own provenance limits stay stated) |
 | `minimumContextSlot` | `SUPPLIED_SLOT_FLOOR`     | Stage 4c chooses the source (acquisition slot or cutoff slot, F2); Q checks it               |
-| `sessionLanes`       | `SUPPLIED_SESSION_LIMITS` | Stage 4c's reviewed profile; Q may compare                                                   |
+| `sessionLanes`       | `SUPPLIED_SESSION_LIMITS` | Stage 4c binds them to the reviewed profile identifier and limits digest; Q checks it (N3)   |
 
 The sealer validates target, `D` and floor with `checkCpmmEvaluationInputs` and records them
 exactly; an invalid value refuses (`SEAL_REFUSED:EVALUATION_INPUT_INVALID:<code>`). `sessionLanes`
@@ -364,7 +388,7 @@ cannot move a check.
 | T3  | `COMPLETE`: body present; `observedBodyBytes` a safe integer equal to the body's original length and at most `maxResponseBytes`; `entry.bodyComplete === true`; `entry.httpStatus` non-null; `entry.error === null`                                                                                        |
 | T4  | `PARTIAL_OVERFLOW`: body present with original length exactly `maxResponseBytes`; `observedBodyBytes > maxResponseBytes`; `overflowExcessBytes === observedBodyBytes - maxResponseBytes` (at least 1); `entry.bodyComplete === false`; `entry.error === "RESPONSE_TOO_LARGE"`; `entry.httpStatus` non-null |
 | T5  | `NOT_READ`: `body === null` and `observedBodyBytes === null`; `entry.bodyComplete === false`; `entry.error` non-null                                                                                                                                                                                       |
-| T6  | `entry.completedAtMs` non-null and at or after `entry.dispatchedAtMs` for every owned exchange (the session sets it before the observer runs)                                                                                                                                                              |
+| T6  | `entry.completedAtMs` is a valid, non-null timestamp (a positive safe integer) for every owned exchange: the session sets it before the observer runs. Its order relative to dispatch is L4, not T6 (decision 1)                                                                                           |
 | T7  | `entry.httpStatus`, when non-null, is a safe integer from 100 to 599                                                                                                                                                                                                                                       |
 
 ### 6.3 Request identity
@@ -398,12 +422,20 @@ For each lane, adjacent entries in `seq` order (the session serializes and paces
 | I4 request structure                              | Refuse: `SEAL_REFUSED:REQUEST_STRUCTURE_INVALID:<component>` | Re-checked: `MISMATCH:REQUEST_STRUCTURE:<component>`                         |
 | I1, I2 request identity                           | Sealed as received                                           | `MISMATCH:REQUEST_IDENTITY:<component>`                                      |
 | I3 provider identity                              | Sealed as received                                           | Stage 4a's `REQUEST_IDENTITY_MISMATCH`, reproduced (an established negative) |
-| L1, L2, L4, L5 chronology                         | Sealed as received (a clock anomaly is evidence)             | `MISMATCH:LEDGER_<rule>:<seq>`                                               |
+| L1, L2, L4, L5 chronology                         | Sealed as received (a clock anomaly is evidence)             | `MISMATCH:LEDGER_<rule>:<seq>` (inconsistent, untrusted timing; N2)          |
 | L3 missing timing                                 | Sealed as received                                           | Listed under `transport.missingTiming`; never hides an L1 or other finding   |
 | L6 ownership, snapshot, labels                    | Refuse: `SEAL_REFUSED:LEDGER_SNAPSHOT_INVALID:<code>`        | Re-checked: `MISMATCH:LEDGER_OWNERSHIP:<code>`                               |
 
 Seal refusals are reserved for values a genuine session cannot produce or a bundle cannot
-represent. Every seal rule is re-checked by the verifier, which never assumes the sealer ran: a
+represent. A completion before dispatch is representable and is exactly the anomaly the verifier
+must see, so it is sealed (decision 1); a missing or invalid completion on an observed exchange is
+not (T6).
+
+**Chronology `MISMATCH` (N2, decided)**: an L1, L2, L4 or L5 finding means the recorded timing is
+inconsistent with the session's own rules and cannot be trusted for freshness or causality. It
+does not mean the evidence is malicious or forged; a non-monotonic local clock in a genuine run
+produces it too. It blocks the scoped result because the timing it would rely on is untrusted, not
+because of any inferred intent. Every seal rule is re-checked by the verifier, which never assumes the sealer ran: a
 self-consistent, re-hashed bundle that breaks one is a `MISMATCH`.
 
 ## 7. Shared builder
@@ -537,11 +569,25 @@ time.
      metadata-decided set (below). Stage 4a reaches these codes before reading any body, so the
      whole component result holds for every possible body; every claim field is compared.
    - **PARTIAL**: the body is unavailable and no metadata-decided rule applies. Only provable
-     fields are compared: the timing provenance (`dispatchedAtMs`, `completedAtMs` and
-     `retrievalAgeMs`, from the ledger and `D`), the binding fields, and the claim's code, which
-     must not be a metadata-decided code (metadata shows none applies). Every body-dependent field
-     (status beyond that, `available`, `satisfied`, `passed`, metrics, facts, slots, LP context
-     provenance) is `LIMITED_BY_REDACTION`.
+     fields are compared, and only in the shape Stage 4a can legitimately produce (decision 2):
+     - the claim part must have the projection's shape (`MISMATCH:CLAIM_SHAPE:<component>`
+       otherwise);
+     - the claim's code must not be a metadata-decided code, since metadata shows none applies
+       (checked when the request is available);
+     - for LP, `bindingCodes` (fixed by the plan's target and the request) must equal the
+       recomputed ones;
+     - **conditional provenance**: Stage 4a attaches provenance only on some paths, so a
+       legitimate body-dependent negative (for example an LP response that is not JSON, a
+       RugCheck or bundler payload that is not usable, or a mint response that does not parse)
+       may carry `provenance: null`. A `null` provenance is accepted as it stands: it is neither
+       invented nor treated as a contradiction on its own. When provenance is present, every
+       exposed ledger-derived field is compared with the ledger and `D`: `dispatchedAtMs`,
+       `completedAtMs`, `retrievalAgeMs` (`D - dispatchedAtMs`) and, for LP, `requestId`
+       (`entry.jsonRpcId`) and `httpStatus`. A forged timing value is therefore a `MISMATCH`
+       whether the claimed result is positive or negative;
+     - every other field (status, `available`, `satisfied`, `passed`, metrics, facts, LP
+       `contextSlot`, the mint `slot` and `tokenProgram`) depends on the body and is retained as
+       `LIMITED_BY_REDACTION`, listed under the component's `limitedFields`.
 5. **Metadata-decided sets** (Stage 4a contract §4.2 steps 1-3 up to `RESPONSE_INCOMPLETE`, §6.2,
    and the accepted context's retrieval and transport checks):
    - `LP_BATCH`: `EVIDENCE_MISSING`, `RETRIEVAL_TIMES_INVALID`, `FUTURE_DATED_EVIDENCE`,
@@ -550,11 +596,14 @@ time.
    - `MINT_ACCOUNT` (mint authority, freeze authority and token program): the wrapper's
      `COMPLETION_TIME_MISSING`, `RETRIEVAL_TIMES_INVALID`, `RETRIEVAL_TIME_MISMATCH`,
      `FUTURE_DATED_EVIDENCE`, `COMPLETED_AFTER_DECISION`, `STALE_RETRIEVAL_EVIDENCE`; the accepted
-     `REQUEST_IDENTITY_MISMATCH`, `INVALID_RETRIEVAL_TIME`, `INVALID_TRANSPORT_METADATA`,
-     `INVALID_REQUEST_METADATA`, `REQUEST_NOT_OK`, `RESPONSE_INCOMPLETE`;
+     `REQUEST_IDENTITY_MISMATCH`, `INVALID_TRANSPORT_METADATA`, `INVALID_REQUEST_METADATA`,
+     `REQUEST_NOT_OK`, `RESPONSE_INCOMPLETE`;
    - `RUGCHECK`, `BUNDLER`: the same wrapper codes, and the accepted `REQUEST_IDENTITY_MISMATCH`,
-     `INVALID_RETRIEVAL_TIME`, `REQUEST_NOT_OK`, `RESPONSE_INCOMPLETE`. `RESPONSE_NOT_JSON` and
-     everything after it depend on the body and are never in a set.
+     `REQUEST_NOT_OK`, `RESPONSE_INCOMPLETE`. `RESPONSE_NOT_JSON` and everything after it depend
+     on the body and are never in a set.
+   - The accepted `INVALID_RETRIEVAL_TIME` is not listed (revision 3): the CPMM wrapper refuses
+     any retrieval time that is not a positive safe integer first, so the accepted context never
+     reaches it. The sets are exported as `CPMM_SECURITY_METADATA_DECIDED_CODES`.
 
    The sets are a contract with Stage 4a's rule order, and a test pins them: every code in a set
    gives an identical component result with the original body, with `null` and with two other
@@ -607,7 +656,8 @@ listed whatever the status. Each component also reports its `basis`.
 | Transport, request, identity or ledger contradiction                                     | any           | `MISMATCH`                                     | `NOT_ESTABLISHED`                                         |
 | Missing timing involving an owned entry, no contradiction                                | any           | `MISSING_EVIDENCE`                             | `NOT_ESTABLISHED` (reason `TIMING_MISSING`)               |
 | Missing timing among unrelated entries only                                              | any           | Unaffected (listed under `missingTiming`)      | Unaffected                                                |
-| Owned entry missing, or the claim names a component the bundle lacks                     | —             | `MISSING_EVIDENCE`                             | `NOT_ESTABLISHED`                                         |
+| The claim names a component the bundle lacks                                             | any           | `MISSING_EVIDENCE`                             | `NOT_ESTABLISHED`                                         |
+| An owned entry missing from a re-sealed ledger (L6)                                      | any           | `MISMATCH` (`LEDGER_OWNERSHIP`)                | `NOT_ESTABLISHED`                                         |
 | Integrity `FAILED` or `EVALUATOR_VERSION_UNSUPPORTED`                                    | NOT_EVALUATED | `NOT_EVALUATED`                                | `NOT_ESTABLISHED`                                         |
 
 An optional provider may therefore be limited while the LP and authority scope stays established,
@@ -650,13 +700,13 @@ claim, quoted apart), `manifestSha256` of the bytes read, and the false flags
 `isCryptographicCompletenessEstablished`, `isProductionCompletenessEstablished`), all literal
 `false`.
 
-| Result          | Computed from                                                  | Can be positive while another is not |
-| --------------- | -------------------------------------------------------------- | ------------------------------------ |
-| `integrity`     | bundle bytes only                                              | yes                                  |
-| `retention`     | payload states and ledger counts                               | yes                                  |
-| `transport`     | entries, original counts, request bodies, recorded lane limits | yes                                  |
-| `recomputation` | reconstructed raw exchanges, Stage 4a, the claim               | yes                                  |
-| `scoped`        | all of the above                                               | no: requires all                     |
+| Result          | Computed from                                                  | Can be positive while another is not                                                                                                                                                               |
+| --------------- | -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `integrity`     | bundle bytes only                                              | yes                                                                                                                                                                                                |
+| `retention`     | payload states and ledger counts                               | yes                                                                                                                                                                                                |
+| `transport`     | entries, original counts, request bodies, recorded lane limits | yes                                                                                                                                                                                                |
+| `recomputation` | reconstructed raw exchanges, Stage 4a, the claim               | yes                                                                                                                                                                                                |
+| `scoped`        | all of the above                                               | no: requires integrity `VERIFIED`, no contradiction and no missing evidence, and LP and mint `REPRODUCED`; retention may be `LIMITED` and an optional provider `LIMITED_BY_REDACTION` (decision 6) |
 
 ## 10. Credential protection
 
@@ -677,10 +727,15 @@ without duplicate keys (otherwise withheld: ambiguous content). Then:
 | `RPC_JSON_PARSED_ACCOUNT` | `MINT_ACCOUNT`        | Every `data` value except at `result.value.data`; every `[string, <encoding>]` tuple anywhere, including inside `parsed` and `error`; a non-jsonParsed `result.value.data` | `result.value.data` when it is exactly `{ program: string, parsed: <JSON>, space: safe integer }`, any program label (`spl-token`, `spl-token-2022` or other); `error.data` only when numeric-only |
 | `PROVIDER_JSON`           | `RUGCHECK`, `BUNDLER` | Every `[string, <encoding>]` tuple anywhere                                                                                                                                | Everything else                                                                                                                                                                                    |
 
-- **Numeric-only `error.data`**: a plain object whose values are all finite numbers, booleans or
-  `null` (for example `{ "contextSlot": 123 }`). It contains no string, so there is nothing to
-  scan or decode. Any other `error.data` shape is opaque and withheld, as in the acquisition
-  sealer. No other part of an error envelope is exempt.
+- **Numeric-only `error.data`** (N1, accepted): a plain object whose values are all finite
+  numbers, booleans or `null` (for example `{ "contextSlot": 123 }`) is transparent. Its values
+  contain no string, so there is nothing to decode; its **keys** are still strings and undergo
+  the JSON sanitizer and the base64-string scan (§10.3) like every other key. A `[string, label]`
+  tuple at `error.data` is an opaque position: it is decoded and scanned (§10.2), withholding the
+  whole response on any finding or undecodable label, and retained when clean, as in the
+  acquisition sealer. Any other `error.data` shape (a string, a nested object, an array that is
+  not a tuple) is opaque and withholds the whole response. No other part of an error envelope is
+  exempt.
 - **Transparent** means retained when clean under the JSON sanitizer (every key and string value,
   with its escaped, percent-encoded and folded forms) and the bounded base64-string scan (§10.3).
   A credential found there is redacted by the sanitizer (`REDACTED`, which limits recomputation)
@@ -747,56 +802,59 @@ Token-2022 mints, provider payloads), synthetic observer evidence and a syntheti
 `seq` 1. Bundles are written only to a per-test temporary directory. "Re-sealed" means a test
 helper rewrites a file and its manifest entry so integrity still passes.
 
-| Id   | Requirement                                                                                                                                                                                                                                                                                                                                 |
-| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| SC01 | Capture copies entry and body, drops URL, method and headers, refuses a method that does not fit the component, and leaves the observer's object unchanged and unfrozen                                                                                                                                                                     |
-| SB01 | Builder: every Stage 4a field from §7; times only from entries; `retrievedAtMs` equals dispatch; duplicate-key, non-JSON or incomplete body gives `null`; input not mutated                                                                                                                                                                 |
-| SB02 | Builder preconditions: LP `requestedIdentity` different from key 0 and mint `requestedIdentity` different from `params[0]` give `MISMATCH`; Stage 4a alone still qualifies the LP case                                                                                                                                                      |
-| SE01 | A genuine four-component bundle seals; every file kind, version and key set; manifest last; ledger from `seq` 1                                                                                                                                                                                                                             |
-| SE02 | Refusals before any directory exists: invalid shapes, getters, proxies, `toJSON`, foreign prototypes, shared buffers, oversize inputs, bad `bundleId`, invalid target, `D`, floor or `sessionLanes`; a ledger not starting at `seq` 1                                                                                                       |
-| SE03 | Ownership: owned entry missing, duplicated or different; wrong owner, lane or purpose; unclaimed security dispatch; unrelated entries projected to the minimal fields                                                                                                                                                                       |
-| SE04 | Request structure: non-canonical LP or mint body (key order, encoding, commitment, floor, id) refused; GET descriptors fixed; no URL can be supplied                                                                                                                                                                                        |
-| SE05 | Transport refusals T1-T7, each alone: zero, negative, fractional and unsafe response limits; a limit above the lane's; `COMPLETE` with mismatched observed count; overflow prefix one byte short or long; zero excess; `NOT_READ` with a body or a count; missing error; `bodyComplete` disagreement; completion before dispatch            |
-| SE06 | Original counts: a redacted `COMPLETE` body whose stored bytes are longer than the original passes T3; a check that used stored counts would fail                                                                                                                                                                                           |
-| SE07 | Identity and chronology contradictions (I1, I2, L1, L2, L4, L5) and missing timing (L3) are sealed, not refused                                                                                                                                                                                                                             |
-| SE08 | Credentials in request or response JSON (literal, escaped, case variants) redacted; residue in any rendered file refuses with nothing written; no URL, header, `x-api-key` value, path, environment value or exception text in any sealed byte                                                                                              |
-| SE09 | LP opaque bytes: credential bytes inside decoded base64 at each of the four positions, inside an error envelope and inside an unexpected account withhold the whole response; non-canonical base64 withholds; nothing inside base64 is redacted                                                                                             |
-| SE10 | Mint transparent: a clean jsonParsed SPL Token mint and a clean jsonParsed Token-2022 mint with extensions are retained `ORIGINAL`; a credential in a parsed string is redacted (or withheld when only detected)                                                                                                                            |
-| SE11 | Mint opaque: a clean base64 fallback at `result.value.data` is retained; the same with credential bytes is withheld; a base64 tuple inside `parsed` with credential bytes is withheld; `base58` and `base64+zstd` tuples withhold; a bare-string `data` withholds; a `data` key elsewhere withholds                                         |
-| SE12 | Error envelopes: numeric-only `error.data` retained for both RPC components; `error.data` with a string, nested object or tuple withholds; no other part of an error envelope is exempt                                                                                                                                                     |
-| SE13 | Base64-string scan: a credential inside a canonical-base64 provider string withholds; clean random base64 strings and base64-valid base58 addresses are retained; 4,097 candidates or more than 4 MiB decoded withholds (inconclusive); decoded output is not decoded again                                                                 |
-| SE14 | Stated limitations pinned: a credential in base64url, unpadded base64, hex or base58 inside provider JSON is not detected and the response is retained (documented, not a pass)                                                                                                                                                             |
-| SE15 | Writes: existing directory, symbolic-link ancestor, injected failure at each file (no manifest, files reported, no retry), short write                                                                                                                                                                                                      |
-| SE16 | Caller input is not mutated or frozen, getters are not invoked, mutating it after sealing changes nothing; the sealer never calls Stage 4a (spy); stale, misbound and refused evidence is sealed unchanged                                                                                                                                  |
-| SE17 | Absent components with each reason; a duplicated component refused; a `null` runtime claim sealed with its reason; an invalid claim projection refused                                                                                                                                                                                      |
-| SV01 | Genuine bundle: integrity `VERIFIED`, retention `COMPLETE`, empty transport lists, recomputation `REPRODUCED` (FULL), scoped `ESTABLISHED` with `lpAndAuthoritiesSatisfied`, `securityRequirementsComplete` `false`, every flag `false`                                                                                                     |
-| SV02 | Integrity: a byte flip, size change, missing file, extra entry or symbolic link in each file; manifest key set, kind and version; plan and manifest disagreement; every later result `NOT_EVALUATED`                                                                                                                                        |
-| SV03 | Claim contradicted field by field (LP status, code, facts, binding codes, provenance; each authority; token program; providers; aggregate) gives `MISMATCH` and scoped `NOT_ESTABLISHED`                                                                                                                                                    |
-| SV04 | Genuine negative results reproduce and stay established negatives: below threshold, wrong LP mint, Token-2022, active authority, stale at `D`, completed after `D`, slot below floor, absent LP, unread mint body                                                                                                                           |
-| SV05 | Each re-sealed T1-T7 and I4 violation is `MISMATCH:TRANSPORT_*` or `MISMATCH:REQUEST_STRUCTURE`, checked with original counts                                                                                                                                                                                                               |
-| SV06 | Chronology across adjacent lane entries including unrelated ones: an unrelated `SOLANA_RPC` entry between the LP batch and the mint request violating pacing or serialization; violations on `RUGCHECK` and `SOLANA_TRACKER` lanes with their recorded pacing; completion before dispatch; seq gaps and dispatch order                      |
-| SV07 | Missing timing: an unrelated predecessor with `completedAtMs: null` followed by an owned same-lane entry gives `missingTiming` (owned) and `MISSING_EVIDENCE`; with a pacing contradiction in the same bundle both are listed and the status is `MISMATCH`; missing timing among unrelated entries only is listed and changes nothing       |
-| SV08 | LP identity: `requestedIdentity` different from key 0 is `MISMATCH:REQUEST_IDENTITY:LP_BATCH` and scoped `NOT_ESTABLISHED` although Stage 4a qualified; the mint equivalent likewise                                                                                                                                                        |
-| SV09 | Review example: RugCheck completed after `D`, body withheld, LP and mint valid; a claim with `available: true` is `MISMATCH` and blocks the scope; an equal claim gives RugCheck `REPRODUCED` (METADATA) and scope `ESTABLISHED`                                                                                                            |
-| SV10 | Provider PARTIAL basis: RugCheck body withheld with fresh, causal metadata; an equal claim leaves RugCheck `LIMITED_BY_REDACTION` and the scope `ESTABLISHED`; a claim with a different dispatch time, age or a metadata-decided code is `MISMATCH`                                                                                         |
-| SV11 | LP or mint body withheld: with a metadata-decided refusal (stale, completed after `D`, non-2xx) the result is an established negative; with fresh metadata the result is unavailable (`LIMITED_BY_REDACTION`, scope `NOT_ESTABLISHED`) even with a satisfied claim                                                                          |
-| SV12 | Partial and unread bodies: `PARTIAL_OVERFLOW` (withheld) reproduces `RESPONSE_INCOMPLETE` on METADATA basis; `NOT_CAPTURED` reproduces on FULL basis; both are established negatives for LP or mint                                                                                                                                         |
-| SV13 | Missing evidence: a claim naming a component the bundle lacks gives `MISSING_EVIDENCE`; absent components reproduce `EVIDENCE_MISSING` as established negatives                                                                                                                                                                             |
-| SV14 | Status precedence `MISMATCH` > `MISSING_EVIDENCE` > `LIMITED_BY_REDACTION` > `NO_RECORDED_RESULT` > `REPRODUCED`, with every finding and both transport lists complete                                                                                                                                                                      |
-| SV15 | Read-only: directory listing, sizes and modification times unchanged; nothing outside `dir` read; no environment, clock or network access; returned values deep-frozen and a second verification unchanged                                                                                                                                  |
-| SV16 | Sequence: capture, builder, Stage 4a, seal, verify reproduces exactly; reconstructed raw exchanges deep-equal the captured ones; the runtime path performs no file-system read (spy) and its result is unchanged by a seal failure                                                                                                          |
-| SV17 | Binding export: context only when scoped `ESTABLISHED`; no payload, ledger entry or claim exported; digest of the bytes read even on failure                                                                                                                                                                                                |
-| SV18 | Retention versus validity: a withheld provider body makes retention `LIMITED` while the scope is `ESTABLISHED`; an established negative LP has retention `COMPLETE`                                                                                                                                                                         |
-| SV19 | Metadata-decided sets: for each code in each set, Stage 4a gives an identical component result with the original body, `null` and two other bodies; one body-dependent code (`RESPONSE_NOT_JSON`) is shown not to be body-independent                                                                                                       |
-| SV20 | Constants: the stored policy uses `{ "$bigint": ... }` tags and sorted keys; re-sealed key reordering still verifies; a tag replaced by a number, a changed value or a changed pinned seed is `EVALUATOR_VERSION_UNSUPPORTED`; an LP mint derived with the pinned literal is accepted by Stage 4a and one derived with another seed refused |
-| SV21 | Slots: different LP and mint context slots are both reported with `slotCoherence: "NOT_CLAIMED"` and change no status                                                                                                                                                                                                                       |
+| Id   | Requirement                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| SC01 | Capture copies entry and body, drops URL, method and headers, refuses a method that does not fit the component, and leaves the observer's object unchanged and unfrozen                                                                                                                                                                                                                                                                                     |
+| SB01 | Builder: every Stage 4a field from §7; times only from entries; `retrievedAtMs` equals dispatch; duplicate-key, non-JSON or incomplete body gives `null`; input not mutated                                                                                                                                                                                                                                                                                 |
+| SB02 | Builder preconditions: LP `requestedIdentity` different from key 0 and mint `requestedIdentity` different from `params[0]` give `MISMATCH`; Stage 4a alone still qualifies the LP case                                                                                                                                                                                                                                                                      |
+| SE01 | A genuine four-component bundle seals; every file kind, version and key set; manifest last; ledger from `seq` 1                                                                                                                                                                                                                                                                                                                                             |
+| SE02 | Refusals before any directory exists: invalid shapes, getters, proxies, `toJSON`, foreign prototypes, shared buffers, oversize inputs, bad `bundleId`, invalid target, `D`, floor or `sessionLanes`; a ledger not starting at `seq` 1                                                                                                                                                                                                                       |
+| SE03 | Ownership: owned entry missing, duplicated or different; wrong owner, lane or purpose; unclaimed security dispatch; unrelated entries projected to the minimal fields                                                                                                                                                                                                                                                                                       |
+| SE04 | Request structure: non-canonical LP or mint body (key order, encoding, commitment, floor, id) refused; GET descriptors fixed; no URL can be supplied                                                                                                                                                                                                                                                                                                        |
+| SE05 | Transport refusals T1-T7, each alone: zero, negative, fractional and unsafe response limits; a limit above the lane's; `COMPLETE` with mismatched observed count; overflow prefix one byte short or long; zero excess; `NOT_READ` with a body or a count; missing error; `bodyComplete` disagreement; a missing (`null`) or invalid completion time (T6). Completion before dispatch is not refused (SE07, decision 1)                                      |
+| SE06 | Original counts: a redacted `COMPLETE` body whose stored bytes are longer than the original passes T3; a check that used stored counts would fail                                                                                                                                                                                                                                                                                                           |
+| SE07 | Identity and chronology contradictions (I1, I2, L1, L2, L4, L5) and missing timing (L3) are sealed, not refused; a completion before dispatch survives sealing unchanged and verifies as `MISMATCH:LEDGER_L4` with the scope blocked (decision 1 regression)                                                                                                                                                                                                |
+| SE08 | Credentials in request or response JSON (literal, escaped, case variants) redacted; residue in any rendered file refuses with nothing written; no URL, header, `x-api-key` value, path, environment value or exception text in any sealed byte                                                                                                                                                                                                              |
+| SE09 | LP opaque bytes: credential bytes inside decoded base64 at each of the four positions, inside an error envelope and inside an unexpected account withhold the whole response; non-canonical base64 withholds; nothing inside base64 is redacted                                                                                                                                                                                                             |
+| SE10 | Mint transparent: a clean jsonParsed SPL Token mint and a clean jsonParsed Token-2022 mint with extensions are retained `ORIGINAL`; a credential in a parsed string is redacted (or withheld when only detected)                                                                                                                                                                                                                                            |
+| SE11 | Mint opaque: a clean base64 fallback at `result.value.data` is retained; the same with credential bytes is withheld; a base64 tuple inside `parsed` with credential bytes is withheld; `base58` and `base64+zstd` tuples withhold; a bare-string `data` withholds; a `data` key elsewhere withholds                                                                                                                                                         |
+| SE12 | Error envelopes: numeric, boolean or `null` `error.data` retained for both RPC components, with its keys still sanitized and base64-scanned (N1); `error.data` holding a string, nested object or array withholds; a tuple there is decoded (withheld on credential bytes or an undecodable label, retained when clean); no other part of an error envelope is exempt                                                                                       |
+| SE13 | Base64-string scan: a credential inside a canonical-base64 provider string withholds; clean random base64 strings and base64-valid base58 addresses are retained; 4,097 candidates or more than 4 MiB decoded withholds (inconclusive); decoded output is not decoded again                                                                                                                                                                                 |
+| SE14 | Stated limitations pinned: a credential in base64url, unpadded base64, hex or base58 inside provider JSON is not detected and the response is retained (documented, not a pass)                                                                                                                                                                                                                                                                             |
+| SE15 | Writes: existing directory, symbolic-link ancestor, injected failure at each file (no manifest, files reported, no retry), short write                                                                                                                                                                                                                                                                                                                      |
+| SE16 | Caller input is not mutated or frozen, getters are not invoked, mutating it after sealing changes nothing; the sealer never calls Stage 4a (spy); stale, misbound and refused evidence is sealed unchanged                                                                                                                                                                                                                                                  |
+| SE17 | Absent components with each reason; a duplicated component refused; a `null` runtime claim sealed with its reason; an invalid claim projection refused                                                                                                                                                                                                                                                                                                      |
+| SV01 | Genuine bundle: integrity `VERIFIED`, retention `COMPLETE`, empty transport lists, recomputation `REPRODUCED` (FULL), scoped `ESTABLISHED` with `lpAndAuthoritiesSatisfied`, `securityRequirementsComplete` `false`, every flag `false`                                                                                                                                                                                                                     |
+| SV02 | Integrity: a byte flip, size change, missing file, extra entry or symbolic link in each file; manifest key set, kind and version; plan and manifest disagreement; every later result `NOT_EVALUATED`                                                                                                                                                                                                                                                        |
+| SV03 | Claim contradicted field by field (LP status, code, facts, binding codes, provenance; each authority; token program; providers; aggregate) gives `MISMATCH` and scoped `NOT_ESTABLISHED`                                                                                                                                                                                                                                                                    |
+| SV04 | Genuine negative results reproduce and stay established negatives: below threshold, wrong LP mint, Token-2022, active authority, stale at `D`, completed after `D`, slot below floor, absent LP, unread mint body                                                                                                                                                                                                                                           |
+| SV05 | Each re-sealed T1-T7 and I4 violation is `MISMATCH:TRANSPORT_*` or `MISMATCH:REQUEST_STRUCTURE`, checked with original counts                                                                                                                                                                                                                                                                                                                               |
+| SV06 | Chronology across adjacent lane entries including unrelated ones: an unrelated `SOLANA_RPC` entry between the LP batch and the mint request violating pacing or serialization; violations on `RUGCHECK` and `SOLANA_TRACKER` lanes with their recorded pacing; completion before dispatch; seq gaps and dispatch order                                                                                                                                      |
+| SV07 | Missing timing: an unrelated predecessor with `completedAtMs: null` followed by an owned same-lane entry gives `missingTiming` (owned) and `MISSING_EVIDENCE`; with a pacing contradiction in the same bundle both are listed and the status is `MISMATCH`; missing timing among unrelated entries only is listed and changes nothing                                                                                                                       |
+| SV08 | LP identity: `requestedIdentity` different from key 0 is `MISMATCH:REQUEST_IDENTITY:LP_BATCH` and scoped `NOT_ESTABLISHED` although Stage 4a qualified; the mint equivalent likewise                                                                                                                                                                                                                                                                        |
+| SV09 | Review example: RugCheck completed after `D`, body withheld, LP and mint valid; a claim with `available: true` is `MISMATCH` and blocks the scope; an equal claim gives RugCheck `REPRODUCED` (METADATA) and scope `ESTABLISHED`                                                                                                                                                                                                                            |
+| SV10 | Provider PARTIAL basis: RugCheck body withheld with fresh, causal metadata; an equal claim leaves RugCheck `LIMITED_BY_REDACTION` and the scope `ESTABLISHED`; a claim with a different dispatch time, age or a metadata-decided code is `MISMATCH`. Conditional provenance (decision 2): honest RugCheck, bundler and mint negatives with `provenance: null` stay limited, not contradictory; the same negatives with forged exposed timing are `MISMATCH` |
+| SV11 | LP or mint body withheld: with a metadata-decided refusal (stale, completed after `D`, non-2xx) the result is an established negative; with fresh metadata the result is unavailable (`LIMITED_BY_REDACTION`, scope `NOT_ESTABLISHED`) even with a satisfied claim; forged LP `bindingCodes`, `requestId`, `httpStatus` or `completedAtMs`, or a metadata-decided code, is `MISMATCH`                                                                       |
+| SV12 | Partial and unread bodies: `PARTIAL_OVERFLOW` (withheld) reproduces `RESPONSE_INCOMPLETE` on METADATA basis; `NOT_CAPTURED` reproduces on FULL basis; both are established negatives for LP or mint                                                                                                                                                                                                                                                         |
+| SV13 | Missing evidence: a claim naming a component the bundle lacks gives `MISSING_EVIDENCE`; absent components reproduce `EVIDENCE_MISSING` as established negatives                                                                                                                                                                                                                                                                                             |
+| SV14 | Status precedence `MISMATCH` > `MISSING_EVIDENCE` > `LIMITED_BY_REDACTION` > `NO_RECORDED_RESULT` > `REPRODUCED`, with every finding and both transport lists complete                                                                                                                                                                                                                                                                                      |
+| SV15 | Read-only: directory listing, sizes and modification times unchanged; nothing outside `dir` read; no environment, clock or network access; returned values deep-frozen and a second verification unchanged                                                                                                                                                                                                                                                  |
+| SV16 | Sequence: capture, builder, Stage 4a, seal, verify reproduces exactly; reconstructed raw exchanges deep-equal the captured ones; the runtime path performs no file-system read (spy) and its result is unchanged by a seal failure                                                                                                                                                                                                                          |
+| SV17 | Binding export: context only when scoped `ESTABLISHED`; no payload, ledger entry or claim exported; digest of the bytes read even on failure                                                                                                                                                                                                                                                                                                                |
+| SV18 | Retention versus validity: a withheld provider body makes retention `LIMITED` while the scope is `ESTABLISHED`; an established negative LP has retention `COMPLETE`                                                                                                                                                                                                                                                                                         |
+| SV19 | Metadata-decided sets: for each code in each set, Stage 4a gives an identical component result with the original body, `null` and two other bodies; one body-dependent code (`RESPONSE_NOT_JSON`) is shown not to be body-independent                                                                                                                                                                                                                       |
+| SV20 | Constants: the stored policy uses `{ "$bigint": ... }` tags and sorted keys; re-sealed key reordering still verifies; a tag replaced by a number, a changed value or a changed pinned seed is `EVALUATOR_VERSION_UNSUPPORTED`; an LP mint derived with the pinned literal is accepted by Stage 4a and one derived with another seed refused                                                                                                                 |
+| SV21 | Slots: different LP and mint context slots are both reported with `slotCoherence: "NOT_CLAIMED"` and change no status                                                                                                                                                                                                                                                                                                                                       |
 
 ## 13. Limitations (explicit)
 
 - Target, `D`, slot floor and session lane limits are supplied and labelled so; a bundle cannot
-  show they were the active window's or the reviewed profile's. Q and Stage 4c establish that.
+  show they were the active window's or the reviewed profile's. Stage 4c must bind the session
+  limits to the reviewed profile identifier and limits digest, and Q must check that binding (N3);
+  Q also binds target, `D` and floor to the active window.
 - Ledger times are the session's local clock readings; nothing observes the wire. A
-  non-monotonic clock in a genuine run shows up as a chronology `MISMATCH` (§14 N2).
+  non-monotonic clock in a genuine run shows up as a chronology `MISMATCH`: inconsistent,
+  untrusted timing, not evidence of tampering (N2).
 - The metadata-decided sets depend on Stage 4a's rule order; SV19 pins it, and a change to Stage
   4a would need this contract revised.
 - Component versions are recorded, not proven. Deployed CPMM bytecode correspondence to `b3187ae`
@@ -806,28 +864,174 @@ helper rewrites a file and its manifest entry so integrity still passes.
   used, only the fixed template Stage 4c must use.
 - The runtime claim's genuineness cannot be shown across processes; only its agreement with
   recomputation is.
-- Credential encodings listed in §10.3 are not detected. Non-numeric `error.data` is withheld,
-  which makes some genuine RPC error responses unavailable rather than established negatives.
+- Credential encodings listed in §10.3 are not detected. `error.data` other than the
+  numeric/boolean/`null` object or a clean base64 tuple is withheld, which makes some genuine RPC
+  error responses unavailable rather than established negatives.
+- Under a PARTIAL basis, a claim's `null` provenance cannot be checked against anything: whether
+  Stage 4a would have attached provenance depends on the withheld body (decision 2). Only exposed
+  timing is compared.
 - No slot coherence between the LP batch and the mint account is claimed.
 - Capture `cpmm-active-window-04` cannot be sealed or qualified under this contract: it retained
   no LP mint account, no mint-account evidence and no provider evidence, and its pool snapshot is
   73 s older than its `D`.
 
-## 14. Review decisions and remaining questions
+## 14. Review decisions
 
-**Decided by review** (revision 1 questions): Q1 standalone bundles, no acquisition dependency;
-Q2 the purpose labels in §6.1; Q3 the current mint request, both slots reported, no added slot
-coherence; Q4 one exchange per component; Q5 the bounded, single-pass provider base64 scan (§10.3);
-Q6 active-window linkage deferred.
+**Decided by review of revision 1**: Q1 standalone bundles, no acquisition dependency; Q2 the
+purpose labels in §6.1; Q3 the current mint request, both slots reported, no added slot coherence;
+Q4 one exchange per component; Q5 the bounded, single-pass provider base64 scan (§10.3); Q6
+active-window linkage deferred.
 
-**Remaining for review**:
+**Decided by review of revision 2** (applied in revision 3):
 
-1. **N1 Numeric-only `error.data`.** Is the narrow exemption in §10.1 acceptable, or should every
-   `error.data` stay opaque (as in the acquisition sealer)?
-2. **N2 Clock anomalies.** Chronology violations are `MISMATCH` (proposed). Should a recorded
-   clock regression instead be a separate `CLOCK_UNTRUSTED` outcome?
-3. **N3 Lane limits.** `sessionLanes` is supplied here. Should Stage 4c bind it to the reviewed
-   profile by identifier, so Q can compare it?
-4. **T3** remains open: whether RugCheck and the bundler proxy are required for CPMM. Until it is
-   decided, `securityRequirementsComplete` stays literal `false` and the scoped result is the only
-   positive result this bundle can give.
+1. **T6 and L4**: T6 requires a valid, non-null completion timestamp for an observed exchange;
+   completion before dispatch is L4, preserved at sealing and reported as `MISMATCH` at
+   verification, blocking the scoped result.
+2. **PARTIAL comparison** respects Stage 4a's conditional provenance shape (§9.4).
+3. **N1** the numeric/boolean/`null` `error.data` object is transparent; its keys are still
+   sanitized and base64-scanned (§10.1).
+4. **N2** chronology remains `MISMATCH`, described as inconsistent or untrusted timing without
+   implying malicious evidence (§6.5).
+5. **N3** Stage 4c binds session limits to the reviewed profile identifier and limits digest; Q
+   checks that binding. Stage 4b labels them supplied (§5.1, §13).
+6. **T3** remains open: whether RugCheck and the bundler proxy are required for CPMM. Until it is
+   decided, `securityRequirementsComplete` stays literal `false`, and the scoped LP and authority
+   result is the only positive result this bundle can give. Optional providers may be limited
+   while that result stays established, but never contradicted (§9.6, §9.7).
+
+No question is open for Stage 4b itself. T3 belongs to the security requirements, not to this
+slice.
+
+## 15. Implementation record (revision 3, for review)
+
+### 15.1 What exists
+
+- `backend/src/scripts/cpmm-security-evidence.ts` (new): `captureCpmmSecurityExchange`,
+  `buildCpmmSecurityEvaluationInput`, `projectCpmmSecurityRuntimeClaim`,
+  `sealCpmmSecurityEvidence` (synchronous), `verifyCpmmSecurityEvidence` and
+  `verifyCpmmSecurityEvidenceForBinding` (asynchronous, read-only), and the constants in §3.2.
+  It imports Stage 4a, the sanitizer and `PaperRequestSession` types unchanged; the bounded graph
+  copy, payload sealer, decoded-base64 tuple scan, directory safety and residue scan are ported
+  with provenance notes.
+- `backend/src/scripts/cpmm-security-evidence.test.ts` (new): the §12 matrix with synthetic
+  fixtures only, in a per-run temporary directory, under the guarded CPMM selection (exact entry in
+  `scripts/vitest.cpmm-scripts.config.ts`, asserted in `scripts/verify-isolated.test.mjs`).
+- Pin allowances (separate commit): the two exact paths in
+  `ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER`, with near-miss refusals in the handoff test.
+- Unchanged: both Stage 4a modules, every accepted runtime module, component version, profile,
+  limit, dependency, historical evidence, wallet and operator script.
+
+### 15.2 Clarifications settled by the implementation
+
+1. **Additional exports**: `reconstructCpmmSecurityRawEvidence(dir)` (synchronous, read-only:
+   the raw evidence a verifier reconstructs, with `bodyUnavailable` and `requestUnavailable`, or
+   `null` when integrity fails; used by SV16 and never by a run), `CPMM_LP_MINT_SEED_PINNED` and
+   `CPMM_SECURITY_METADATA_DECIDED_CODES`.
+2. **Metadata-decided sets** exclude the accepted `INVALID_RETRIEVAL_TIME`, which the CPMM wrapper
+   makes unreachable (§9.4 item 5).
+3. **Ledger snapshot**: duplicate `seq` values (`LEDGER_SNAPSHOT_INVALID:SEQ_DUPLICATED`), two
+   exchanges for one component and two `SECURITY` dispatches with one component's purpose
+   (`COMPONENT_DUPLICATED`) refuse the seal. The sealed ledger marks each entry
+   `ownership: "OWNED"` (with its `component`) or `"UNRELATED"`; the verifier re-checks the marker
+   against the plan (L6), so an owned entry removed from a re-sealed ledger is
+   `MISMATCH:LEDGER_OWNERSHIP:OWNED_ENTRY_MISSING:<component>`, not `MISSING_EVIDENCE` (§9.6).
+4. **Entry error text**: `entry.error` must be `null` or a code matching `^[A-Z][A-Z0-9_]{0,63}$`;
+   free text (which could carry exception detail) refuses as `INPUT_INVALID`.
+5. **Fixed request descriptors**: JSON-RPC components record `{ kind: "JSON_RPC", method: "POST",
+endpointLabel: "SOLANA_RPC", body }`; RugCheck records `{ method: "GET", endpointLabel:
+"RUGCHECK_API", pathTemplate: "/v1/tokens/{mint}/report" }` and the bundler `{ method: "GET",
+endpointLabel: "SOLANA_TRACKER_API", pathTemplate: "/tokens/{mint}/bundlers" }`. The verifier
+   requires exactly these.
+6. **Handling outcomes** recorded per response: `RETAINED`, `REDACTED`, `NOT_CAPTURED`,
+   `WITHHELD_PARTIAL_BODY`, `WITHHELD_NOT_JSON`, `WITHHELD_OPAQUE_ENCODING`,
+   `WITHHELD_OPAQUE_SHAPE`, `WITHHELD_DECODED_CREDENTIAL`, `WITHHELD_BASE64_STRING_CREDENTIAL`,
+   `WITHHELD_SCAN_INCONCLUSIVE`, `WITHHELD_SANITIZER`.
+7. **Tuple recognition**: an array of exactly two strings whose second is one of `base64`,
+   `base58`, `base64+zstd`, `binary`, `jsonParsed` is an encoded tuple; only canonical `base64` is
+   decoded, every other label withholds. A clean tuple at an opaque position, `error.data`
+   included, is retained (§10.1); SE12 pins both outcomes.
+8. **Canonical base64 check** is a linear character scan plus re-encoding equality, not a regular
+   expression: a regular expression over a multi-megabyte string exhausted the stack and turned
+   an inconclusive scan into a sanitizer failure. SE13 pins the 4 MiB boundary.
+9. **Reading**: bundle files must parse as JSON with the exact key sets and match their manifest
+   digests; they need not be byte-identical to the sealer's rendering (a re-sealed reordering
+   verifies, SV20).
+10. **T6 at sealing** checks only that the completion time is a positive safe integer; order
+    against dispatch is L4 at verification (decision 1). **PARTIAL** comparison is as in §9.4
+    (decision 2): `MISMATCH:CLAIM_SHAPE:<component>` for a claim part that does not fit the
+    projection, a metadata-decided code when the request is available, LP `bindingCodes`, and
+    every exposed provenance field against the ledger; other fields are listed under
+    `limitedFields`.
+
+### 15.3 Verification
+
+Run offline on the restored candidate (module SHA-256
+`35b3d1bb0f84e54c31322d86f8bcc95a68ffd8e6f2d69298b5bf2e8467c2f2b0`), with `TEMP`, `TMP` and
+`TMPDIR` set to `.tmp/isolated`, no environment file, credential, socket or provider request.
+
+| Check                                                                            | Result                                                                                                                                                                                                         | Exit |
+| -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- |
+| New suite `cpmm-security-evidence.test.ts` (guarded CPMM config)                 | 1 file, 49 tests passed                                                                                                                                                                                        | 0    |
+| Full guarded CPMM selection (`scripts/vitest.cpmm-scripts.config.ts`)            | 16 files, 689 tests passed; 1 file reported failed only because the unchanged `cpmm-pool-observation-evidence.test.ts` `afterAll` cleanup (`rmSync` of its temporary directory) exceeded the 10 s hook timeout | 1    |
+| Standalone `cpmm-pool-observation-evidence.test.ts`, default hook timeout        | 107 tests passed; same cleanup hook timeout                                                                                                                                                                    | 1    |
+| Standalone `cpmm-pool-observation-evidence.test.ts`, `--hookTimeout 120000`      | 107 tests passed                                                                                                                                                                                               | 0    |
+| `node --test scripts/verify-isolated.test.mjs`                                   | 6 tests passed                                                                                                                                                                                                 | 0    |
+| Handoff suite (`scripts/vitest.handoff-watch.config.ts`) with the pin allowances | 16 tests passed                                                                                                                                                                                                | 0    |
+| Backend `tsc -p tsconfig.json --noEmit`                                          | clean                                                                                                                                                                                                          | 0    |
+| ESLint on the changed files                                                      | 0 errors (Markdown files reported as not configured)                                                                                                                                                           | 0    |
+| Prettier `--check` on the changed files                                          | clean                                                                                                                                                                                                          | 0    |
+| `git diff --check`                                                               | clean                                                                                                                                                                                                          | 0    |
+| `node scripts/check-secrets.mjs`                                                 | passed                                                                                                                                                                                                         | 0    |
+
+The observation suite and its module are byte-identical to `ca9a85c`; the cleanup timeout is local
+file-system slowness when deleting that suite's own temporary tree, not a Stage 4b effect.
+Invariants: `.tmp/virtual-wallet.json` unchanged (`7f2c2353...`), `.tmp/aw04-packet/attempt.started`
+preserved, nothing under `data/research/` or `.tmp/review-*` created or modified, no
+`data/research/cpmm-security/` directory exists.
+
+**Targeted mutations** (76, each applied alone to the module, the new suite run, the original
+restored and its hash verified after every batch; final hash as above):
+
+| Batch           | Area                                                               | Result                                             |
+| --------------- | ------------------------------------------------------------------ | -------------------------------------------------- |
+| C, B, R, T (18) | capture, builder, request regeneration, T1-T7                      | 16 killed; B02 and T06 survived first              |
+| L, O (14)       | L1-L5 chronology, ledger ownership                                 | 14 killed                                          |
+| K (14)          | opaque tuples, `error.data`, base64-string scan, residue, LP index | 14 killed                                          |
+| V, W (25)       | bases, PARTIAL comparison, precedence, constants, binding, writes  | 24 killed; V23 survived first                      |
+| E (3)           | predicted equivalent or redundant                                  | E03 killed after a regression; E01, E02 equivalent |
+
+- **B02** (builder `bodyComplete` ignoring `bodyState`): supported behavior, a raw exchange the
+  builder receives directly. Regression: SB01 `bodyComplete requires both the entry flag and a
+COMPLETE body state`. Killed on rerun.
+- **T06** (overflow excess not compared with `observed - max`): the sealer computes the excess, so
+  only a re-sealed bundle can disagree. Regression in SV05: a genuine overflow bundle verifies with
+  no contradiction, and the same bundle with `overflowExcessBytes + 1` is
+  `MISMATCH:TRANSPORT_T4:RUGCHECK`. Killed on rerun.
+- **V23** (scoped LP status taken from the claim): §9.7 requires recomputed values. Regression in
+  SV03: for every contradicted claim, the scoped LP, authority, token-program parts and both slots
+  equal the recomputed (genuine) values. Killed on rerun.
+- **E03** (`wx` replaced by `w`): exclusive directory creation hides it in a single process.
+  Regression in SE15: a manifest planted in the new bundle directory during the first write makes
+  the seal fail at the manifest, and the planted file is not overwritten. Killed on rerun.
+- **E01** (no rescan of the redacted document): equivalent. The first structural pass already ran
+  on the original document, and the sanitizer's fixed `[REDACTED]` marker contains brackets, so a
+  redaction cannot create an encoded tuple, a `data` value or a canonical-base64 candidate. The
+  rescan is kept as defense in depth; the rendered-file residue scan (K12, killed) is the
+  enclosing check for any secret left behind.
+- **E02** (no alphabet loop in `decodeCanonicalBase64`): equivalent. `Buffer.from(text, "base64")`
+  skips characters outside the alphabet and accepts base64url characters, but the enclosing
+  re-encoding equality (K11, killed) then cannot hold, so the same inputs are refused. The loop
+  only rejects early.
+
+### 15.4 Remaining limitations and next review step
+
+- All §13 limitations stand. The module is unwired: no run produces raw exchanges yet (Stage 4c),
+  no bundle has been sealed from real evidence, and capture 04 is not qualified retroactively.
+- E01 and E02 remain as equivalent mutations (§15.3); every other targeted mutation is killed.
+- The broader guarded selection exits `1` on this machine solely because of the unchanged
+  observation suite's cleanup hook timeout (§15.3); CI on Windows and Ubuntu is the authority.
+- **Next review step**: independent review of the implementation commit and the separate
+  pin-allowance commit (exact SHAs in the handoff), including the §12 matrix, the decision 1 and
+  decision 2 regressions and the mutation record. After acceptance and exact-SHA CI on Windows and
+  Ubuntu, the next slice is the Stage 4c retrieval and limits contract (design only), which must
+  bind session limits to the reviewed profile identifier and limits digest (N3).
