@@ -2752,6 +2752,18 @@ function transportResult(bundle: LoadedBundle): {
       plan.sessionLanes,
     );
     for (const rule of violations) contradictions.push(`MISMATCH:TRANSPORT_${rule}:${component}`);
+    // Retained form (§6.5): the sealer withholds every partial body whole and never captures an
+    // unread one, so a stored overflow prefix (ORIGINAL or REDACTED), a partial-body handling on
+    // another body state, or a captured unread body is a contradiction, whatever the digests say.
+    const overflowForm =
+      exchange.response.state === "WITHHELD" && exchange.handling === "WITHHELD_PARTIAL_BODY";
+    const notReadForm = exchange.response.state === "NOT_CAPTURED";
+    if (
+      (exchange.bodyState === "PARTIAL_OVERFLOW") !== overflowForm ||
+      (exchange.bodyState === "NOT_READ") !== notReadForm
+    ) {
+      contradictions.push(`MISMATCH:RESPONSE_FORM:${component}`);
+    }
     if (exchange.request.kind === "JSON_RPC" && exchange.request.body.state === "ORIGINAL") {
       const body = storedBytes(exchange.request.body)!.toString("utf8");
       const request = parseRpcRequest(

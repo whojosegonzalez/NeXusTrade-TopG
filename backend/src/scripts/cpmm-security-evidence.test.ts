@@ -1552,6 +1552,41 @@ describe("SE sealing", () => {
     }
   });
 
+  it("SE09 a redaction that breaks an encoded tuple is caught by the post-redaction rescan", async () => {
+    // An allowed synthetic credential equal to an encoding label. The mint's clean base64
+    // fallback tuple passes the first structural pass, then the sanitizer redacts its label, so
+    // `result.value.data` is no longer a tuple: only the rescan of the redacted document sees
+    // that, and it withholds the whole response. (No LP exchange: its fixed response-class label
+    // contains the same word, so the residue scan would refuse the seal before this matters.)
+    const label = "base64";
+    const response = mintResponse();
+    response.result.value.data = [mintBytes(1n).toString("base64"), label];
+    const evidence = evidenceOf({
+      lp: { absent: "NOT_REQUESTED" },
+      mintAccount: ex("MINT_ACCOUNT", { seq: 1, body: json(response) }),
+      rugCheck: ex("RUGCHECK", { seq: 2 }),
+      bundler: ex("BUNDLER", { seq: 3 }),
+    });
+    const withLabel = sealCpmmSecurityEvidence(
+      sealInput(evidence, null, {
+        credentials: {
+          urls: [...CREDENTIALS.urls],
+          additional: [...CREDENTIALS.additional, label],
+        },
+      }),
+    );
+    if (!withLabel.ok) throw new Error(`seal refused: ${withLabel.code}`);
+    expect(handling(withLabel.outDir, "MINT_ACCOUNT")).toEqual([
+      "WITHHELD_OPAQUE_SHAPE",
+      "WITHHELD",
+    ]);
+    expect(allBundleText(withLabel.outDir).toLowerCase()).not.toContain(label);
+    // Control: without that credential the same response is retained unchanged.
+    const control = sealCpmmSecurityEvidence(sealInput(evidence, null));
+    if (!control.ok) throw new Error(`seal refused: ${control.code}`);
+    expect(handling(control.outDir, "MINT_ACCOUNT")).toEqual(["RETAINED", "ORIGINAL"]);
+  });
+
   it("SE10 mint transparent: clean SPL Token and Token-2022 mints are retained; parsed credentials redacted", async () => {
     const token2022 = mintResponse({ owner: TOKEN_2022 });
     token2022.result.value.data.parsed.info.extensions = [
@@ -2947,6 +2982,87 @@ describe("SV verification", () => {
     expect(componentOf(v, "LP_BATCH")).toMatchObject({ status: "REPRODUCED", basis: "FULL" });
     expect(v.retention.status).toBe("COMPLETE");
     expect(v.scoped).toMatchObject({ status: "ESTABLISHED", lpAndAuthoritiesSatisfied: false });
+  });
+
+  it("SV12 a stored overflow prefix is a contradiction; the faithful withheld overflow binds", async () => {
+    const lpOverflow = () => evidenceOf({ lp: overflow("LP_BATCH", defaultBody("LP_BATCH"), 512) });
+    // Control: the genuine overflow bundle, withheld whole, verifies on a METADATA basis.
+    const { dir: control } = await sealed({ evidence: lpOverflow() });
+    expect(handling(control, "LP_BATCH")).toEqual(["WITHHELD_PARTIAL_BODY", "WITHHELD"]);
+    const genuine = await verifyCpmmSecurityEvidenceForBinding(control);
+    expect(genuine.verification.integrity.status).toBe("VERIFIED");
+    expect(genuine.verification.transport.contradictions).toEqual([]);
+    expect(componentOf(genuine.verification, "LP_BATCH")).toMatchObject({
+      status: "REPRODUCED",
+      basis: "METADATA",
+    });
+    expect(genuine.verification.scoped).toMatchObject({
+      status: "ESTABLISHED",
+      lp: { code: "RESPONSE_INCOMPLETE", basis: "METADATA" },
+      lpAndAuthoritiesSatisfied: false,
+    });
+    expect(genuine.context).not.toBeNull();
+    // The same overflow re-sealed with its 512-byte prefix stored, digests refreshed.
+    const prefix = defaultBody("LP_BATCH").subarray(0, 512).toString("utf8");
+    const redactedText = `[REDACTED]${prefix.slice(10)}`;
+    const stored = (state: "ORIGINAL" | "REDACTED") =>
+      state === "ORIGINAL"
+        ? utf8Payload(prefix)
+        : {
+            ...utf8Payload(redactedText),
+            state: "REDACTED",
+            originalBytes: 512,
+            originalSha256: sha(Buffer.from(prefix, "utf8")),
+          };
+    for (const [state, handlingValue, count] of [
+      ["ORIGINAL", "RETAINED", "original"],
+      ["REDACTED", "REDACTED", "redacted"],
+    ] as const) {
+      const { dir } = await sealed({ evidence: lpOverflow() });
+      reseal(dir, {
+        [F.exchanges.LP_BATCH]: (e) => {
+          e.response = stored(state);
+          e.handling = handlingValue;
+        },
+        [F.report]: (r) => {
+          r.payloads.withheld -= 1;
+          r.payloads[count] += 1;
+        },
+      });
+      expect(handling(dir, "LP_BATCH")).toEqual([handlingValue, state]);
+      const forged = await verifyCpmmSecurityEvidenceForBinding(dir);
+      const v = forged.verification;
+      expect(v.integrity).toEqual({ status: "VERIFIED", problems: [] });
+      expect(v.transport.contradictions).toEqual(["MISMATCH:RESPONSE_FORM:LP_BATCH"]);
+      expect(componentOf(v, "LP_BATCH").status).toBe("MISMATCH");
+      expect(v.scoped.status).toBe("NOT_ESTABLISHED");
+      expect(v.scoped.reasons).toContain("CONTRADICTION");
+      expect(v.scoped.lpAndAuthoritiesSatisfied).toBe(false);
+      expect(forged.context).toBeNull();
+      expect(forged.manifestSha256).toMatch(/^[0-9a-f]{64}$/);
+    }
+    // A partial-body handling on a complete body is the converse contradiction.
+    const { dir: complete } = await sealed();
+    reseal(complete, {
+      [F.exchanges.RUGCHECK]: (e) => {
+        e.response = {
+          state: "WITHHELD",
+          originalBytes: e.response.originalBytes,
+          originalSha256: e.response.originalSha256,
+        };
+        e.handling = "WITHHELD_PARTIAL_BODY";
+      },
+      [F.report]: (r) => {
+        r.payloads.original -= 1;
+        r.payloads.withheld += 1;
+      },
+    });
+    const converse = await verifyCpmmSecurityEvidenceForBinding(complete);
+    expect(converse.verification.integrity.status).toBe("VERIFIED");
+    expect(converse.verification.transport.contradictions).toEqual([
+      "MISMATCH:RESPONSE_FORM:RUGCHECK",
+    ]);
+    expect(converse.context).toBeNull();
   });
 
   it("SV13 missing evidence and absent components", async () => {
