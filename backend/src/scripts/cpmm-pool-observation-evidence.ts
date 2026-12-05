@@ -1476,7 +1476,34 @@ export interface CpmmEvidenceVerification {
    * usability and limitations.
    */
   readonly historyLinkage?: CpmmHistoryLinkage;
+  /**
+   * Only when `exposeSessionLedger` was requested (Stage 4c §10.1): the sealed session-ledger
+   * window, projected from the documents this call read and validated; null unless integrity holds
+   * and the window is complete and well formed. Additive: it never changes any other field.
+   */
+  readonly sessionLedger?: CpmmObservationSessionLedger | null;
   readonly flags: typeof CPMM_EVIDENCE_FALSE_FLAGS;
+}
+
+/** One session-ledger entry with exactly the session's eleven fields. */
+export interface CpmmObservationSessionLedgerEntry {
+  readonly seq: number;
+  readonly lane: string;
+  readonly owner: string;
+  readonly purpose: string;
+  readonly requestedIdentity: string;
+  readonly jsonRpcId: number | string | null;
+  readonly dispatchedAtMs: number;
+  readonly completedAtMs: number | null;
+  readonly httpStatus: number | null;
+  readonly bodyComplete: boolean;
+  readonly error: string | null;
+}
+/** The observation's verified session-ledger interval: `seq` `start + 1` to `endLength`. */
+export interface CpmmObservationSessionLedger {
+  readonly start: number;
+  readonly endLength: number;
+  readonly entries: readonly CpmmObservationSessionLedgerEntry[];
 }
 
 export type CpmmHistoryLinkStatus =
@@ -1613,6 +1640,8 @@ export interface CpmmEvidenceVerificationOptions {
   readonly acquisitionDir?: string;
   /** Schema 4 only (never read for schemas 1-3): the linked history bundles' directories. */
   readonly historyDirs?: { readonly bootstrap?: string; readonly enumeration?: string };
+  /** Stage 4c: also return the verified session-ledger projection (`sessionLedger`). */
+  readonly exposeSessionLedger?: boolean;
 }
 
 /**
@@ -2448,6 +2477,8 @@ function inspectObservation(
   const problems: string[] = [];
   let manifestSha256: string | null = null;
   let windowScoped = false;
+  const expose = readExposeSessionLedger(options);
+  let sessionLedger: CpmmObservationSessionLedger | null = null;
   const result = (
     retention: CpmmEvidenceVerification["retention"],
     poolContextProvenance: CpmmEvidenceVerification["poolContextProvenance"],
@@ -2468,6 +2499,7 @@ function inspectObservation(
       acquisitionProvenance: poolContextProvenance === ACQUIRED_BOUND ? ACQUIRED_BOUND : "OPEN_G3",
       ...(acquisitionBinding === undefined ? {} : { acquisitionBinding }),
       ...(historyLinkage === undefined ? {} : { historyLinkage }),
+      ...(expose ? { sessionLedger: problems.length === 0 ? sessionLedger : null } : {}),
       flags: CPMM_EVIDENCE_FALSE_FLAGS,
     });
   const integrityFailure = () => result({ status: "NOT_EVALUATED", reasons: [] }, null);
@@ -2630,6 +2662,15 @@ function inspectObservation(
   }
   if (problems.length > 0) return integrityFailure();
 
+  // The session-ledger projection, from the documents validated above (nothing is read again).
+  if (expose) {
+    try {
+      sessionLedger = projectSessionLedger(docs.get(CPMM_EVIDENCE_FILES.sessionLedger));
+    } catch {
+      sessionLedger = null;
+    }
+  }
+
   // 5. Retention, derived from the evidence alone.
   let reasons: string[];
   try {
@@ -2700,6 +2741,74 @@ function inspectObservation(
     problems.push("EVIDENCE_STRUCTURE_INVALID");
     return integrityFailure();
   }
+}
+
+const SESSION_LEDGER_ENTRY_FIELDS = [
+  "seq",
+  "lane",
+  "owner",
+  "purpose",
+  "requestedIdentity",
+  "jsonRpcId",
+  "dispatchedAtMs",
+  "completedAtMs",
+  "httpStatus",
+  "bodyComplete",
+  "error",
+] as const;
+const intOrNullValue = (v: unknown): v is number | null => v === null || isInt(v);
+const stringOrNullValue = (v: unknown): v is string | null => v === null || typeof v === "string";
+
+/**
+ * Stage 4c §10.1: the sealed window as an owned, frozen copy, or null unless it was read whole and
+ * every entry has exactly the eleven ledger fields with their types, in `seq` order without a gap.
+ */
+function projectSessionLedger(doc: unknown): CpmmObservationSessionLedger | null {
+  const start = get(doc, "start");
+  const end = get(doc, "endLength");
+  const window = get(doc, "window");
+  if (!isInt(start) || start < 0) return null;
+  if (get(end, "status") !== "READ" || !isInt(get(end, "value"))) return null;
+  if (get(window, "status") !== "READ") return null;
+  const value = get(window, "value");
+  const endLength = get(end, "value") as number;
+  if (!Array.isArray(value) || value.length !== endLength - start) return null;
+  const entries: CpmmObservationSessionLedgerEntry[] = [];
+  for (let i = 0; i < value.length; i++) {
+    const e: unknown = value[i];
+    if (!sameKeys(e, SESSION_LEDGER_ENTRY_FIELDS)) return null;
+    const r = e as Record<string, unknown>;
+    const id = r.jsonRpcId;
+    if (
+      r.seq !== start + 1 + i ||
+      typeof r.lane !== "string" ||
+      typeof r.owner !== "string" ||
+      typeof r.purpose !== "string" ||
+      typeof r.requestedIdentity !== "string" ||
+      !(id === null || isInt(id) || typeof id === "string") ||
+      !isInt(r.dispatchedAtMs) ||
+      !intOrNullValue(r.completedAtMs) ||
+      !intOrNullValue(r.httpStatus) ||
+      typeof r.bodyComplete !== "boolean" ||
+      !stringOrNullValue(r.error)
+    ) {
+      return null;
+    }
+    entries.push({
+      seq: r.seq as number,
+      lane: r.lane,
+      owner: r.owner,
+      purpose: r.purpose,
+      requestedIdentity: r.requestedIdentity,
+      jsonRpcId: id as number | string | null,
+      dispatchedAtMs: r.dispatchedAtMs,
+      completedAtMs: r.completedAtMs,
+      httpStatus: r.httpStatus,
+      bodyComplete: r.bodyComplete,
+      error: r.error,
+    });
+  }
+  return { start, endLength, entries };
 }
 
 function windowSemanticsReportsMatch(windowScoped: boolean, ...reports: unknown[]): boolean {
@@ -4349,6 +4458,23 @@ type AnalysisCredentials =
   | { readonly status: "INVALID" };
 
 /**
+ * Whether the caller opted into the sealed session-ledger projection (Stage 4c §10.1), read
+ * through an own data property only (no getter or proxy trap). Never throws: a revoked proxy or
+ * any other unreadable options value is simply not an opt-in.
+ */
+function readExposeSessionLedger(options: unknown): boolean {
+  if (options === undefined) return false;
+  try {
+    const o = plainRecord(options);
+    if (o === null) return false;
+    const d = getOwnDesc(o, "exposeSessionLedger");
+    return d !== undefined && "value" in d && d.value === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * The supplied analysis credentials, copied through own data properties (no getter or proxy
  * trap). The adapter's own `secrets` rule is mirrored here (1..64 printable-ASCII strings of at
  * least `CPMM_MIN_SECRET_CHARS`); the export's own refusal remains authoritative. Never throws.
@@ -4359,7 +4485,15 @@ function readAnalysisCredentials(options: unknown): AnalysisCredentials {
     const o = plainRecord(options);
     if (o === null) return { status: "INVALID" };
     const keys = reflectOwnKeys(o);
-    if (keys.some((k) => k !== "analysisSecrets" && k !== "acquisitionDir" && k !== "historyDirs"))
+    if (
+      keys.some(
+        (k) =>
+          k !== "analysisSecrets" &&
+          k !== "acquisitionDir" &&
+          k !== "historyDirs" &&
+          k !== "exposeSessionLedger",
+      )
+    )
       return { status: "INVALID" };
     const d = getOwnDesc(o, "analysisSecrets");
     if (d === undefined) return { status: "NOT_SUPPLIED" };

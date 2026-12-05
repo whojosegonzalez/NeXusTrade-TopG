@@ -4,7 +4,8 @@
  * plan and its digest, calls accepted functions, maps their frozen results to report lines and an
  * exit code, and settles the process. It never acquires, observes, enumerates, decides, seals,
  * verifies, evaluates or computes an outcome itself: `runCpmmActiveWindowComposition` and
- * `verifyCpmmActiveWindowResult` do, unchanged.
+ * `verifyCpmmActiveWindowResultWithSecurity` do (the latter returns exactly the synchronous
+ * `verifyCpmmActiveWindowResult` result for versions 1 and 2; Stage 4c adds the V3 security role).
  *
  * Help, the dry run and both verify modes never write. Configuration is read only for --live and
  * for --verify with --analysis-credentials; verify never loads `fetch` or `ws` and never makes a
@@ -48,6 +49,9 @@ import {
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1,
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2,
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2_LABEL,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL,
+  CPMM_ACTIVE_WINDOW_SECURITY_CONSTANTS,
   checkCpmmActiveWindowProfile,
   runCpmmActiveWindowComposition,
   type CpmmActiveWindowCompositionResult,
@@ -55,9 +59,11 @@ import {
 import {
   CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS,
   CPMM_ACTIVE_WINDOW_RESULT_ROOT_SEGMENTS,
-  verifyCpmmActiveWindowResult,
+  verifyCpmmActiveWindowResultWithSecurity,
+  type CpmmActiveWindowResultSecurityVerification,
   type CpmmActiveWindowResultVerification,
 } from "./cpmm-active-window-result-evidence.js";
+import { CPMM_SECURITY_EVIDENCE_ROOT_SEGMENTS } from "./cpmm-security-evidence.js";
 
 // ---------------------------------------------------------------------------------------------
 // Public contract
@@ -121,22 +127,52 @@ export const CPMM_ACTIVE_WINDOW_COMPOSITION_COMPONENT_SOURCES: Readonly<Record<s
     paperFlowPolicy: "backend/src/scripts/cpmm-paper-flow-policy.ts",
   });
 
+/**
+ * Stage 4c (V3 only): the Stage 4b bundle's component versions, pinned to their last-change
+ * commits; listed in the plan only for --profile v3.
+ */
+export const CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_VERSIONS: Readonly<Record<string, string>> =
+  Object.freeze({
+    lpEvidence: "ea19833",
+    securityContext: "6916c48",
+    acceptedSecurityContext: "1befecc",
+    mintParser: "26f0ddd",
+    poolStateAdapter: "52809e6",
+    requestSession: "bebe191",
+    sanitizer: "573738f",
+    securityEvidence: "e911753",
+  });
+export const CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_SOURCES: Readonly<Record<string, string>> =
+  Object.freeze({
+    lpEvidence: "backend/src/candidate-scanner/RaydiumCpmmLpEvidence.ts",
+    securityContext: "backend/src/candidate-scanner/CpmmPaperSecurityContext.ts",
+    acceptedSecurityContext: "backend/src/candidate-scanner/PaperCandidateSecurityContext.ts",
+    mintParser: "backend/src/providers/solana-rpc/SolanaRpcMintAccountParser.ts",
+    poolStateAdapter: "backend/src/candidate-scanner/RaydiumCpmmPoolStateAdapter.ts",
+    requestSession: "backend/src/candidate-scanner/PaperRequestSession.ts",
+    sanitizer: "backend/src/scripts/evidence-credential-sanitizer.ts",
+    securityEvidence: "backend/src/scripts/cpmm-security-evidence.ts",
+  });
+
 export const CPMM_ACTIVE_WINDOW_CLI_USAGE = [
-  "Usage: cpmm-active-window --help [--profile v1|v2]",
-  "     | cpmm-active-window --pool <address> --mint <address> --run-id <id> [--profile v1|v2] [--live]",
+  "Usage: cpmm-active-window --help [--profile v1|v2|v3]",
+  "     | cpmm-active-window --pool <address> --mint <address> --run-id <id> [--profile v1|v2|v3] [--live]",
   "     | cpmm-active-window --verify <result-dir> [--acquisition-dir <dir>] [--bootstrap-dir <dir>]",
-  "                          [--enumeration-dir <dir>] [--observation-dir <dir>] [--analysis-credentials]",
+  "                          [--enumeration-dir <dir>] [--observation-dir <dir>] [--security-dir <dir>]",
+  "                          [--analysis-credentials]",
   "  --help               Print this usage and the plan with placeholders (nothing loaded or written).",
   "  --pool <address>     The exact Raydium CPMM pool account (no discovery or selection).",
   "  --mint <address>     The exact candidate mint of that pool.",
   "  --run-id <id>        New run id for all five bundles (letters, digits, '_', '-'; up to 52).",
   "                       Without --live: dry run (plan and complete limits only; nothing written).",
-  "  --profile v1|v2      Default v1 (unqueued); v2 opts into the bounded queue.",
-  "                       Linked observation schema / decision state: v1 4/1, v2 5/2.",
+  "  --profile v1|v2|v3   Default v1 (unqueued); v2 opts into the bounded queue; v3 is v2 plus the",
+  "                       LP batch and mint account (two attempts) and a sealed security bundle.",
+  "                       Linked observation schema / decision state: v1 4/1, v2 5/2, v3 5/2.",
   "  --live               One composition under the proposed profile. Requires explicit",
   "                       SOLANA_RPC_URL (https) and SOLANA_WS_URL (wss). Not operator approval.",
   "  --verify <dir>       Verify a sealed result bundle read-only against the source directories",
   "                       given (each present role needs its directory; nothing written).",
+  "                       A v3 result's security role needs --security-dir.",
   "  --analysis-credentials  With --verify only: read SOLANA_RPC_URL from the configuration so the",
   "                       transaction analysis can be reproduced. No request is made.",
   "Exit codes: 0 verified decided result (eligible or policy-refused) or informational,",
@@ -175,7 +211,7 @@ export interface CpmmActiveWindowCliResult {
 // Plan
 // ---------------------------------------------------------------------------------------------
 
-type Profile = "v1" | "v2";
+type Profile = "v1" | "v2" | "v3";
 const PROFILES = {
   v1: {
     label: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_LABEL,
@@ -189,6 +225,12 @@ const PROFILES = {
     observationSchema: CPMM_QUEUE_CAPABLE_EVIDENCE_SCHEMA_VERSION,
     decisionState: 2,
   },
+  v3: {
+    label: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL,
+    limits: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3,
+    observationSchema: CPMM_QUEUE_CAPABLE_EVIDENCE_SCHEMA_VERSION,
+    decisionState: 2,
+  },
 } as const;
 
 export function buildCpmmActiveWindowPlan(input: {
@@ -199,6 +241,7 @@ export function buildCpmmActiveWindowPlan(input: {
   readonly profile?: Profile;
 }) {
   const selected = PROFILES[input.profile ?? "v1"];
+  const v3 = input.profile === "v3";
   const L = selected.limits;
   const C = CPMM_ACTIVE_WINDOW_CONSTANTS;
   const H = CPMM_RUN_COMPOSITION_LIMITS;
@@ -225,9 +268,15 @@ export function buildCpmmActiveWindowPlan(input: {
       changes: [
         "session.lifetimeMs 350000 -> 365000 (the bootstrap hook bound)",
         "adapter.maxTrackedSignatures 256 -> 22 (30 - (2 + 1 + 5))",
-        ...(input.profile === "v2"
+        ...(input.profile === "v2" || v3
           ? [
               "bounded FIFO: 8 queued, 20000 ms maximum wait, 128 transitions, 16 retained unprocessed",
+            ]
+          : []),
+        ...(v3
+          ? [
+              "session.maxHttpAttempts and SOLANA_RPC.maxAttempts 30 -> 32 (two security attempts)",
+              `security: LP batch then mint account after the enumeration, cancelled at D; settle wait ${CPMM_ACTIVE_WINDOW_SECURITY_CONSTANTS.settleMs} ms; sealed and verified as of D`,
             ]
           : []),
       ],
@@ -262,6 +311,7 @@ export function buildCpmmActiveWindowPlan(input: {
         acquisition: 2,
         bootstrap: 1,
         enumerationMax: 5,
+        ...(v3 ? { security: CPMM_ACTIVE_WINDOW_SECURITY_CONSTANTS.reservedAttempts } : {}),
         transactionsMax: L.adapter.maxTrackedSignatures,
         sharedBudgetReset: false,
         retries: 0,
@@ -300,6 +350,12 @@ export function buildCpmmActiveWindowPlan(input: {
       historySources: CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_SOURCES,
       composition: CPMM_ACTIVE_WINDOW_COMPOSITION_COMPONENT_VERSIONS,
       compositionSources: CPMM_ACTIVE_WINDOW_COMPOSITION_COMPONENT_SOURCES,
+      ...(v3
+        ? {
+            security: CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_VERSIONS,
+            securitySources: CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_SOURCES,
+          }
+        : {}),
     },
     eligibility: {
       basis: "VERIFIED_AFTER_CAPTURE_AS_OF_D",
@@ -342,6 +398,7 @@ const DIR_FLAGS = [
   "bootstrap-dir",
   "enumeration-dir",
   "observation-dir",
+  "security-dir",
 ] as const;
 
 type Parsed =
@@ -381,6 +438,7 @@ function parseCli(rawArgs: readonly string[]): Parsed {
         "bootstrap-dir": { type: "string" },
         "enumeration-dir": { type: "string" },
         "observation-dir": { type: "string" },
+        "security-dir": { type: "string" },
         "analysis-credentials": { type: "boolean" },
       },
       strict: true,
@@ -402,7 +460,9 @@ function parseCli(rawArgs: readonly string[]): Parsed {
     if (v === "") throw cliError(`--${k} needs a value`);
   }
   const profile = values.profile ?? "v1";
-  if (profile !== "v1" && profile !== "v2") throw cliError("--profile must be v1 or v2");
+  if (profile !== "v1" && profile !== "v2" && profile !== "v3") {
+    throw cliError("--profile must be v1, v2 or v3");
+  }
   if (values.help === true) {
     if ([...seen].some((k) => k !== "help" && k !== "profile"))
       throw cliError("--help cannot be combined with other options");
@@ -542,7 +602,10 @@ function scopedFailureFindings(reconciliation: unknown) {
     : {};
 }
 
-export function cpmmActiveWindowVerifyReport(v: CpmmActiveWindowResultVerification) {
+export function cpmmActiveWindowVerifyReport(
+  v: CpmmActiveWindowResultVerification | CpmmActiveWindowResultSecurityVerification,
+) {
+  const security = "security" in v ? v.security : null;
   const s = v.recomputed;
   const outcome = projectOutcome(v.outcome, SEALED_OUTCOMES);
   const overallVerified =
@@ -589,6 +652,18 @@ export function cpmmActiveWindowVerifyReport(v: CpmmActiveWindowResultVerificati
             paperFlowEligibleAsOfDecision: displayedEligibility,
             counts: eligible ? s.counts : null,
           },
+    // Stage 4c: version 3 results only; reported beside the flow, never combined with it.
+    ...(security === null
+      ? {}
+      : {
+          security: {
+            status: security.status,
+            findings: [...security.findings],
+            ledgerAgreement: security.ledgerAgreement?.status ?? NOT_AVAILABLE,
+            scoped:
+              (security.stage4b?.scoped as Record<string, unknown> | undefined) ?? NOT_AVAILABLE,
+          },
+        }),
     eligibilityBasis: "VERIFIED_AFTER_CAPTURE",
     answerAtDecisionTime: "NOT_AVAILABLE",
     flags: CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS,
@@ -647,6 +722,7 @@ export function cpmmActiveWindowLiveReport(
       signalReceived,
     },
     sources: r.sources.map((x) => ({ ...x })),
+    ...(r.security === undefined ? {} : { security: { ...r.security } }),
     linkedHistoryRoles: [...r.linkedHistoryRoles],
     verifiedAfterCapture:
       v === null
@@ -751,9 +827,12 @@ async function runVerify(
   for (const [flag, dir] of Object.entries(parsed.dirs)) {
     sources[flag.replace("-dir", "")] = path.resolve(projectRoot, dir);
   }
-  const v = verifyCpmmActiveWindowResult(resultDir, {
-    sources,
+  const { security: securityDir, ...roleSources } = sources;
+  // Always the asynchronous verifier: versions 1 and 2 get exactly the synchronous result.
+  const v = await verifyCpmmActiveWindowResultWithSecurity(resultDir, {
+    sources: roleSources,
     ...(analysisSecrets === null ? {} : { analysisSecrets }),
+    ...(securityDir === undefined ? {} : { securityDir }),
   });
   const report = cpmmActiveWindowVerifyReport(v);
   const exitCode = cpmmActiveWindowVerifyExitCode(v);
@@ -762,6 +841,11 @@ async function runVerify(
   );
   log(`[VERIFY] Verifier status: ${v.status}; outcome: ${report.verifier.outcome}`);
   log(`[VERIFY] Codes: ${v.codes.length ? v.codes.join(", ") : "none"}`);
+  if (v.security !== null) {
+    log(
+      `[VERIFY] Security role: ${v.security.status}; findings: ${v.security.findings.length ? v.security.findings.join(", ") : "none"}; ledger agreement: ${v.security.ledgerAgreement?.status ?? NOT_AVAILABLE}`,
+    );
+  }
   log(
     `[VERIFY] RUNTIME OBSERVATION: ${NOT_EXPOSED_BY_VERIFIER} (lifecycle, absence reasons, run status)`,
   );
@@ -796,7 +880,8 @@ async function runLive(
 ): Promise<CpmmActiveWindowCliResult> {
   const D = CPMM_OBSERVATION_DEPENDENCY_ERRORS;
   const profile = PROFILES[parsed.profile];
-  const profileCodes = checkCpmmActiveWindowProfile(profile.limits);
+  const securityRetrieval = parsed.profile === "v3";
+  const profileCodes = checkCpmmActiveWindowProfile(profile.limits, securityRetrieval);
   if (profileCodes.length > 0) throw refusal(`[PROFILE_REFUSED] ${profileCodes.join(", ")}`);
   const env = await readConfiguration(deps);
   const { resolveSolanaEndpoints, SOLANA_ENDPOINT_ERRORS } =
@@ -875,6 +960,13 @@ async function runLive(
         unsubscribeRequestId: CPMM_OBSERVATION_RUN_CONSTANTS.unsubscribeRequestId,
         limits: profile.limits,
         windowSemantics: CPMM_WINDOW_SCOPED_FAILURES,
+        ...(securityRetrieval
+          ? {
+              securityRetrieval: {
+                componentVersions: { ...CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_VERSIONS },
+              },
+            }
+          : {}),
       });
     }
   } finally {
@@ -917,6 +1009,11 @@ async function runLive(
   log(
     `[LIVE] Sources: ${report.sources.map((x) => `${x.role}=${x.status === "PRESENT" ? "PRESENT" : x.reason}`).join(", ")}; linked: ${report.linkedHistoryRoles.join(", ") || "none"}`,
   );
+  if (result.security !== undefined) {
+    log(
+      `[LIVE] Security: ${result.security.status === "PRESENT" ? `PRESENT ${result.security.relativeDir}` : result.security.reason} (reported beside the flow, never combined with it)`,
+    );
+  }
   log(
     `[LIVE] Entry-point cleanup failures: ${signalCleanupFailures.length ? signalCleanupFailures.join(", ") : "none"}`,
   );
@@ -952,12 +1049,15 @@ export async function runCpmmActiveWindowCli(
   const log = deps.log ?? ((line: string) => console.log(line));
   const parsed = parseCli(rawArgs);
   const X = CPMM_ACTIVE_WINDOW_CLI_EXIT_CODES;
-  const outputsFor = (runId: string) => ({
+  const outputsFor = (runId: string, profile: Profile) => ({
     acquisition: [...CPMM_ACQUISITION_ROOT_SEGMENTS, runId].join("/"),
     bootstrap: [...CPMM_HISTORY_EVIDENCE_ROOT_SEGMENTS, `${runId}-bootstrap`].join("/"),
     enumeration: [...CPMM_HISTORY_EVIDENCE_ROOT_SEGMENTS, `${runId}-enumeration`].join("/"),
     observation: [...CPMM_EVIDENCE_ROOT_SEGMENTS, runId].join("/"),
     result: [...CPMM_ACTIVE_WINDOW_RESULT_ROOT_SEGMENTS, runId].join("/"),
+    ...(profile === "v3"
+      ? { security: [...CPMM_SECURITY_EVIDENCE_ROOT_SEGMENTS, `${runId}-security`].join("/") }
+      : {}),
   });
 
   if (parsed.mode === "HELP") {
@@ -967,7 +1067,7 @@ export async function runCpmmActiveWindowCli(
         profile: parsed.profile,
         runId: "<run id>",
         target: { poolAddress: "<pool address>", candidateMint: "<candidate mint>" },
-        outputs: outputsFor("<run id>"),
+        outputs: outputsFor("<run id>", parsed.profile),
       }),
     );
     log(CPMM_ACTIVE_WINDOW_CLI_USAGE);
@@ -979,7 +1079,7 @@ export async function runCpmmActiveWindowCli(
   const projectRoot = path.resolve(deps.projectRoot ?? findWorkspaceRoot());
   if (parsed.mode === "VERIFY") return runVerify(parsed, projectRoot, deps, log);
 
-  const outputs = outputsFor(parsed.runId);
+  const outputs = outputsFor(parsed.runId, parsed.profile);
   for (const [role, dir] of Object.entries(outputs)) {
     if (existsSync(path.join(projectRoot, ...dir.split("/")))) {
       throw refusal(`[OUTPUT_EXISTS] ${role} ${posix(dir)} already exists; refusing to overwrite`);

@@ -73,16 +73,29 @@ import {
   CPMM_OBSERVATION_PROFILE_LIMITS,
 } from "./cpmm-pool-observation.js";
 import {
+  CPMM_EVIDENCE_FILES,
+  verifyCpmmObservationEvidence,
+} from "./cpmm-pool-observation-evidence.js";
+import {
   CPMM_RUN_COMPOSITION_LIMITS,
   runCpmmPoolObservation,
   type CpmmObservationRunComposition,
   type CpmmObservationRunOptions,
 } from "./cpmm-pool-observation-run.js";
 import { loadCpmmWindowReconciliationEvidence } from "./cpmm-window-reconciliation.js";
+import { CPMM_WINDOW_SCOPED_FAILURES } from "../candidate-scanner/CpmmWindowPlacement.js";
+import { syntheticMintAccountResponse } from "../candidate-scanner/fixtures/SyntheticPaperSecurityEvidenceFixture.js";
+import {
+  CPMM_LP_MINT_SEED_PINNED,
+  CPMM_SECURITY_PURPOSES,
+  verifyCpmmSecurityEvidenceForBinding,
+} from "./cpmm-security-evidence.js";
 import {
   CPMM_ACTIVE_WINDOW_CONSTANTS,
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1,
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL,
   checkCpmmActiveWindowProfile,
   isCpmmActiveWindowDecisionState,
   runCpmmActiveWindowComposition,
@@ -96,6 +109,7 @@ import {
   computeCpmmActiveWindowVerification,
   sealCpmmActiveWindowResult,
   verifyCpmmActiveWindowResult,
+  verifyCpmmActiveWindowResultWithSecurity,
   type CpmmActiveWindowSourceRole,
 } from "./cpmm-active-window-result-evidence.js";
 
@@ -523,6 +537,8 @@ interface Scenario {
   acquisition?: (n: number, req: RpcRequest) => Response | undefined;
   clock?: (h: Harness) => () => number;
   over?: Partial<Record<keyof CpmmActiveWindowCompositionOptions, unknown>>;
+  /** Stage 4c: answers a request before the scripted methods (undefined falls through). */
+  rpc?: (req: RpcRequest, h: Harness) => Promise<Response> | Response | undefined;
   runId?: string;
   root?: string;
 }
@@ -593,6 +609,8 @@ function harness(s: Scenario) {
     const req = JSON.parse(String(init?.body)) as RpcRequest;
     calls.push({ ...req, at: state.now });
     const reply = (text: string) => new Response(text, { status: 200 });
+    const custom = s.rpc?.(req, h as Harness);
+    if (custom !== undefined) return custom;
     if (req.method === "getMultipleAccounts") {
       const n = ++acquisitionCalls;
       return s.acquisition?.(n, req) ?? accountsResponse(req);
@@ -2184,5 +2202,588 @@ describe("Step 7 CPMM active-window composition (contract C01–C30)", () => {
         "ROLE_INTEGRITY_FAILED:ENUMERATION",
       ]),
     );
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Stage 4c: V3 security retrieval (contract
+// docs/research-planning/cpmm-security-retrieval-budget-step7-stage4c-contract.md, §13)
+// ---------------------------------------------------------------------------------------------
+
+const SECURITY_VERSIONS = {
+  lpEvidence: "1111111",
+  securityContext: "2222222",
+  acceptedSecurityContext: "3333333",
+  mintParser: "4444444",
+  poolStateAdapter: "5555555",
+  requestSession: "6666666",
+  sanitizer: "7777777",
+  securityEvidence: "8888888",
+};
+const V3_OVER = {
+  limits: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3,
+  windowSemantics: CPMM_WINDOW_SCOPED_FAILURES,
+  securityRetrieval: { componentVersions: { ...SECURITY_VERSIONS } },
+};
+interface SecurityScript {
+  /** Virtual-ms delay before the response (null: never answered; the session's timeout ends it). */
+  lpDelayMs?: number | null;
+  mintDelayMs?: number | null;
+  mintResponse?: () => Response;
+}
+let LP_MINT = "";
+function lpMintAccountBytes(supply: bigint): Buffer {
+  const bytes = Buffer.alloc(82);
+  bytes.set([1, 0, 0, 0], 0);
+  bytes.set(new PublicKey(RAYDIUM_CPMM_AUTHORITY).toBytes(), 4);
+  bytes.writeBigUInt64LE(supply, 36);
+  bytes[44] = 9;
+  bytes[45] = 1;
+  return bytes;
+}
+/** [SYNTHETIC] the LP batch: the pool (with the derived LP mint), both vaults and the LP mint. */
+function securityLpResponse(req: RpcRequest): Response {
+  const pool = createAuthoritativeRaydiumCpmmBuffer({
+    authBump: CANONICAL_CPMM_AUTH_BUMP,
+    token0MintBase58: CANDIDATE,
+    token1MintBase58: WSOL_MINT,
+    mint0Decimals: 6,
+    mint1Decimals: 9,
+    status: 0,
+    creatorFeeOn: 0,
+    enableCreatorFee: false,
+    lpMintBase58: LP_MINT,
+    lpMintDecimals: 9,
+    lpSupply: 1_000_100n,
+  });
+  const account = (data: Buffer, owner: string) => ({
+    data: [data.toString("base64"), "base64"],
+    executable: false,
+    lamports: 2_039_280,
+    owner,
+    space: data.length,
+  });
+  return Response.json({
+    jsonrpc: "2.0",
+    id: req.id,
+    result: {
+      context: { slot: S_C + 10 },
+      value: [
+        account(pool, RAYDIUM_CPMM_PROGRAM_ID),
+        account(ACCOUNTS[1]!.data, SPL_TOKEN_PROGRAM_ID),
+        account(ACCOUNTS[2]!.data, SPL_TOKEN_PROGRAM_ID),
+        account(lpMintAccountBytes(50_000n), SPL_TOKEN_PROGRAM_ID),
+      ],
+    },
+  });
+}
+const securityRpc =
+  (o: SecurityScript = {}) =>
+  (req: RpcRequest, h: Harness): Promise<Response> | Response | undefined => {
+    const answer = async (delay: number | null | undefined, make: () => Response) => {
+      if (delay === null) return new Promise<Response>(() => undefined);
+      if (delay !== undefined && delay > 0) await h.delay(delay);
+      return make();
+    };
+    const keys = req.params[0];
+    if (req.method === "getMultipleAccounts" && Array.isArray(keys) && keys.length === 4) {
+      return answer(o.lpDelayMs, () => securityLpResponse(req));
+    }
+    if (req.method === "getAccountInfo") {
+      return answer(
+        o.mintDelayMs,
+        o.mintResponse ??
+          (() =>
+            Response.json({ ...syntheticMintAccountResponse({ slot: S_C + 20 }), id: req.id })),
+      );
+    }
+    return undefined;
+  };
+const v3 = (extra: Scenario = {}, script: SecurityScript = {}): Scenario => ({
+  ...ACTIVE,
+  rpc: securityRpc(script),
+  ...extra,
+  over: { ...V3_OVER, ...extra.over },
+});
+const lifecycleOf = (r: CpmmActiveWindowCompositionResult) =>
+  readJson(resultDir(r), CPMM_ACTIVE_WINDOW_RESULT_FILES.lifecycle);
+const securityDirOf = (h: Harness, r: CpmmActiveWindowCompositionResult) =>
+  r.security?.status === "PRESENT"
+    ? path.join(h.root, ...r.security.relativeDir.split("/"))
+    : undefined;
+const verifyV3 = (h: Harness, r: CpmmActiveWindowCompositionResult, dir = resultDir(r)) => {
+  const securityDir = securityDirOf(h, r);
+  return verifyCpmmActiveWindowResultWithSecurity(dir, {
+    sources: sourcesOf(h, r),
+    analysisSecrets: ANALYSIS,
+    ...(securityDir === undefined ? {} : { securityDir }),
+  });
+};
+
+describe("Stage 4c: V3 security retrieval in the composition (S, W, F, E, V)", () => {
+  beforeAll(async () => {
+    const [pda] = await PublicKey.findProgramAddress(
+      [Buffer.from(CPMM_LP_MINT_SEED_PINNED), new PublicKey(FIXTURE_CPMM_POOL_ADDRESS).toBytes()],
+      new PublicKey(RAYDIUM_CPMM_PROGRAM_ID),
+    );
+    LP_MINT = pda.toBase58();
+  });
+
+  /** The Stage 4b bundle's verified ledger and scoped result. */
+  const bundleOf = async (h: Harness, r: CpmmActiveWindowCompositionResult) => {
+    const dir = securityDirOf(h, r);
+    if (dir === undefined) throw new Error("no security bundle");
+    return verifyCpmmSecurityEvidenceForBinding(dir);
+  };
+  const owned = (ledger: { entries: readonly object[] } | null, c: string) =>
+    (ledger?.entries as readonly Doc[] | undefined)?.find(
+      (e) => e.ownership === "OWNED" && e.purpose === (CPMM_SECURITY_PURPOSES as Doc)[c],
+    ) as Doc | undefined;
+  const R_OF = (r: CpmmActiveWindowCompositionResult) =>
+    r.decision.state!.enumeration.cutoff as unknown as { retrievedAtMs: number; slot: number };
+
+  let genuine: { h: Harness; r: CpmmActiveWindowCompositionResult };
+  beforeAll(async () => {
+    genuine = await compose(v3());
+  });
+
+  it("P01: V3 passes the check with two more reserved attempts; V1 and V2 checks are unchanged", () => {
+    const V3 = PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3;
+    expect(checkCpmmActiveWindowProfile(V3, true)).toEqual([]);
+    expect(V3.session.maxHttpAttempts).toBe(32);
+    expect(V3.session.lanes.SOLANA_RPC.maxAttempts).toBe(32);
+    const short = {
+      ...V3,
+      session: {
+        ...V3.session,
+        maxHttpAttempts: 31,
+        lanes: {
+          ...V3.session.lanes,
+          SOLANA_RPC: { ...V3.session.lanes.SOLANA_RPC, maxAttempts: 31 },
+        },
+      },
+    };
+    expect(checkCpmmActiveWindowProfile(short, true)).toEqual(["PROFILE_INSUFFICIENT:ALLOCATION"]);
+    expect(
+      checkCpmmActiveWindowProfile(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2, true),
+    ).toEqual(["PROFILE_INSUFFICIENT:ALLOCATION"]);
+    expect(checkCpmmActiveWindowProfile(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2)).toEqual([]);
+    expect(checkCpmmActiveWindowProfile(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1)).toEqual([]);
+  });
+
+  it("V3 setup: explicit selection only, its own limits and window semantics, fixed versions, no existing output", async () => {
+    const refused = async (over: Record<string, unknown>, root?: string) => {
+      const { h, r } = await compose({ ...ACTIVE, over, ...(root === undefined ? {} : { root }) });
+      expect(r.outcome).toBe("SETUP_REFUSED");
+      expect(h.calls).toHaveLength(0);
+      return r.firstFailure?.code;
+    };
+    expect(await refused({ limits: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3 })).toBe(
+      "PROFILE_V3_REQUIRES_SECURITY_RETRIEVAL",
+    );
+    expect(
+      await refused({ ...V3_OVER, limits: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2 }),
+    ).toBe("SECURITY_REQUIRES_PROFILE_V3");
+    expect(await refused({ ...V3_OVER, windowSemantics: undefined })).toBe(
+      "SECURITY_REQUIRES_WINDOW_SEMANTICS",
+    );
+    for (const componentVersions of [
+      { ...SECURITY_VERSIONS, securityEvidence: "HEAD" },
+      { ...SECURITY_VERSIONS, extra: "1234567" },
+      Object.fromEntries(Object.entries(SECURITY_VERSIONS).filter(([k]) => k !== "sanitizer")),
+    ]) {
+      expect(await refused({ ...V3_OVER, securityRetrieval: { componentVersions } })).toBe(
+        "SECURITY_COMPONENT_VERSIONS_INVALID",
+      );
+    }
+    const root = freshRoot();
+    mkdirSync(path.join(root, "data", "research", "cpmm-security", "aw-1-security"), {
+      recursive: true,
+    });
+    expect(await refused(V3_OVER, root)).toBe("OUTPUT_EXISTS:SECURITY");
+  });
+
+  it("S01/S02/W01: both calls after the enumeration returns, LP first, at or after R, before the first readiness poll; snapshot after both settle", async () => {
+    const { h, r } = genuine;
+    expect(r.outcome, JSON.stringify(r.refusals)).toBe("DECIDED_PAPER_FLOW_ELIGIBLE");
+    expect(r.security).toMatchObject({
+      role: "SECURITY",
+      status: "PRESENT",
+      bundleId: "aw-1-security",
+      relativeDir: "data/research/cpmm-security/aw-1-security",
+      profileLabel: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL,
+    });
+    const order = h.calls.map((c) => c.method);
+    const lpAt = h.calls.findIndex(
+      (c) =>
+        c.method === "getMultipleAccounts" &&
+        c.params[0] instanceof Array &&
+        (c.params[0] as unknown[]).length === 4,
+    );
+    const mintAt = order.indexOf("getAccountInfo");
+    const lastPage = order.lastIndexOf("getSignaturesForAddress");
+    expect(lpAt).toBeGreaterThan(lastPage);
+    expect(mintAt).toBe(lpAt + 1);
+    const R = R_OF(r).retrievedAtMs;
+    const { ledger, verification } = await bundleOf(h, r);
+    expect(verification.integrity.status).toBe("VERIFIED");
+    const lp = owned(ledger, "LP_BATCH")!;
+    const mint = owned(ledger, "MINT_ACCOUNT")!;
+    expect(lp.dispatchedAtMs).toBeGreaterThanOrEqual(R);
+    expect(mint.dispatchedAtMs).toBeGreaterThanOrEqual(lp.dispatchedAtMs);
+    expect(lp.seq).toBeLessThan(mint.seq);
+    expect(r.decision.state!.enumeration.decidedAtMs as number).toBeLessThanOrEqual(
+      lp.dispatchedAtMs,
+    );
+    // Explicit, caller-assigned ids: the ledger and the body carry the same id.
+    expect(h.calls[lpAt]!.id).toBe(lp.jsonRpcId);
+    expect(h.calls[mintAt]!.id).toBe(mint.jsonRpcId);
+    expect(new Set(h.calls.map((c) => c.id)).size).toBe(h.calls.length);
+    expect(h.calls[lpAt]!.params).toEqual([
+      [FIXTURE_CPMM_POOL_ADDRESS, POOL.baseVaultAddress, POOL.quoteVaultAddress, LP_MINT],
+      { commitment: "confirmed", encoding: "base64", minContextSlot: R_OF(r).slot },
+    ]);
+    expect(h.calls[mintAt]!.params).toEqual([
+      CANDIDATE,
+      { encoding: "jsonParsed", commitment: "confirmed" },
+    ]);
+    // Readiness waited for both tracked requests: D is at or after the mint completion.
+    const D = r.decision.decisionTimeMs!;
+    expect(r.decision.state!.readiness.kind).toBe("READY");
+    expect(D).toBeGreaterThanOrEqual(mint.completedAtMs);
+    const lc = lifecycleOf(r);
+    expect(lc.profile.label).toBe(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL);
+    expect(lc.security).toMatchObject({
+      role: r.security,
+      floor: R_OF(r).slot,
+      lpRequest: "DERIVED",
+      settleWait: { boundMs: 2_000, waited: false, boundReached: false },
+      observerFailures: [],
+      evaluation: {
+        attempted: true,
+        status: "EVALUATED",
+        preconditions: { lpRequestIdentity: "MATCHES", mintRequestIdentity: "MATCHES" },
+      },
+      requests: {
+        LP_BATCH: { called: true, settled: true, dispatched: true, seq: lp.seq, refusal: null },
+        MINT_ACCOUNT: {
+          called: true,
+          settled: true,
+          dispatched: true,
+          seq: mint.seq,
+          refusal: null,
+        },
+      },
+    });
+    // Stage 4a at the recorded D: both components fresh and complete.
+    expect(verification.scoped.lp?.code ?? null).not.toBe("COMPLETED_AFTER_DECISION");
+    expect(verification.scoped.mintAuthority).toMatchObject({ passed: true });
+    expect(verification.scoped.lpAndAuthoritiesSatisfied).toBe(true);
+    expect(verification.scoped.securityRequirementsComplete).toBe(false);
+    expect(verification.sealedClaims).toBeTruthy();
+    // V1 and V2 runs make no security request and carry no security field.
+    const v2 = await compose({
+      ...ACTIVE,
+      over: { limits: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2 },
+    });
+    for (const run of [v2]) {
+      expect(run.h.method("getAccountInfo")).toBe(0);
+      expect(run.h.calls.filter((c) => c.method === "getMultipleAccounts")).toHaveLength(2);
+      expect(run.r).not.toHaveProperty("security");
+      expect(lifecycleOf(run.r)).not.toHaveProperty("security");
+      expect(readJson(resultDir(run.r), CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest).version).toBe(1);
+    }
+    // F02: V3's readiness waits for the tracked requests, so its D is later than V2's, never past F.
+    expect(D).toBeGreaterThan(v2.r.decision.decisionTimeMs!);
+    expect(D).toBeLessThanOrEqual(R + CPMM_ACTIVE_WINDOW_CONSTANTS.maxDecisionAgeMs);
+    expect(v2.r.verifiedAfterCapture!.counts).toEqual(r.verifiedAfterCapture!.counts);
+  });
+
+  it("L01/L02: each ledger projection comes from its verifier's own verified read, is additive, and is null when integrity fails", async () => {
+    const { h, r } = genuine;
+    const src = sourcesOf(h, r);
+    const base = {
+      acquisitionDir: src.acquisition!,
+      historyDirs: { bootstrap: src.bootstrap!, enumeration: src.enumeration! },
+      analysisSecrets: ANALYSIS,
+    };
+    const plain = verifyCpmmObservationEvidence(src.observation!, base);
+    const exposed = verifyCpmmObservationEvidence(src.observation!, {
+      ...base,
+      exposeSessionLedger: true,
+    });
+    expect(plain).not.toHaveProperty("sessionLedger");
+    const { sessionLedger, ...rest } = exposed;
+    expect(JSON.stringify(rest)).toBe(JSON.stringify(plain));
+    const sealedWindow = readJson(src.observation!, CPMM_EVIDENCE_FILES.sessionLedger);
+    expect(sessionLedger).toEqual({
+      start: sealedWindow.start,
+      endLength: sealedWindow.endLength.value,
+      entries: sealedWindow.window.value,
+    });
+    expect(sessionLedger!.entries.map((e) => e.seq)).toEqual(
+      Array.from(
+        { length: sessionLedger!.endLength - sessionLedger!.start },
+        (_, i) => sessionLedger!.start + 1 + i,
+      ),
+    );
+    const bundle = await bundleOf(h, r);
+    expect(bundle.ledger!.endLength).toBe(sessionLedger!.endLength);
+    expect(bundle.ledger!.entries.map((e) => e.seq)).toEqual(
+      Array.from({ length: bundle.ledger!.endLength }, (_, i) => i + 1),
+    );
+    expect(bundle.sessionLanes).toEqual(
+      Object.fromEntries(
+        Object.entries(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3.session.lanes).map(
+          ([k, v]) => [k, { pacingMs: v.pacingMs, maxResponseBytes: v.maxResponseBytes }],
+        ),
+      ),
+    );
+    // A sealed window changed after sealing fails integrity: no projection.
+    const copy = copyDir(src.observation!);
+    const file = path.join(copy, CPMM_EVIDENCE_FILES.sessionLedger);
+    writeFileSync(file, readFileSync(file, "utf8").replace('"seq": 1', '"seq": 1 '));
+    const broken = verifyCpmmObservationEvidence(copy, { ...base, exposeSessionLedger: true });
+    expect(broken.integrity.ok).toBe(false);
+    expect(broken.sessionLedger).toBeNull();
+  });
+
+  it("V01: the sync verifier returns SECURITY_ROLE_REQUIRES_ASYNC_VERIFICATION; the async one VERIFIED; a missing security directory is a missing source", async () => {
+    const { h, r } = genuine;
+    const manifest = readJson(resultDir(r), CPMM_ACTIVE_WINDOW_RESULT_FILES.manifest);
+    expect(manifest.version).toBe(3);
+    expect(manifest.security).toEqual(r.security);
+    expect(r.resultBundle!.verification).toMatchObject({ status: "VERIFIED", codes: [] });
+    const sync = verifyResult(h, r);
+    expect(sync.status).toBe("SECURITY_ROLE_REQUIRES_ASYNC_VERIFICATION");
+    const full = await verifyV3(h, r);
+    expect(full).toMatchObject({ status: "VERIFIED", codes: [] });
+    expect(full.security).toMatchObject({ status: "VERIFIED", findings: [] });
+    expect(full.security?.ledgerAgreement).toMatchObject({ status: "AGREES", findings: [] });
+    const missing = await verifyCpmmActiveWindowResultWithSecurity(resultDir(r), {
+      sources: sourcesOf(h, r),
+      analysisSecrets: ANALYSIS,
+    });
+    expect(missing.status).toBe("SOURCE_FAILED");
+    expect(missing.codes).toContain("SOURCE_MISSING:SECURITY");
+    // Another role failing keeps its own status, synchronously and asynchronously.
+    const noObservation = Object.fromEntries(
+      Object.entries(sourcesOf(h, r)).filter(([k]) => k !== "observation"),
+    );
+    const other = verifyResult(h, r, resultDir(r), noObservation);
+    expect(other.status).not.toBe("SECURITY_ROLE_REQUIRES_ASYNC_VERIFICATION");
+    expect(other.status).not.toBe("VERIFIED");
+    const otherAsync = await verifyCpmmActiveWindowResultWithSecurity(resultDir(r), {
+      sources: noObservation,
+      analysisSecrets: ANALYSIS,
+      securityDir: securityDirOf(h, r)!,
+    });
+    expect(otherAsync.status).not.toBe("VERIFIED");
+  });
+
+  it("V02/V04: a changed profile limit, label or digest, or a role digest that differs from the bundle, fails the security role only", async () => {
+    const { h, r } = genuine;
+    const f = CPMM_ACTIVE_WINDOW_RESULT_FILES;
+    const securityDir = securityDirOf(h, r)!;
+    const check = async (dir: string) =>
+      verifyCpmmActiveWindowResultWithSecurity(dir, {
+        sources: sourcesOf(h, r),
+        analysisSecrets: ANALYSIS,
+        securityDir,
+      });
+    for (const [edit, finding] of [
+      [(l: Doc) => (l.profile.limits.session.maxHttpAttempts = 33), "PROFILE_LIMITS"],
+      [(l: Doc) => (l.profile.limits.session.lanes.SOLANA_RPC.maxAttempts = 33), "PROFILE_LIMITS"],
+      [(l: Doc) => (l.profile.limits.session.lanes.SOLANA_RPC.pacingMs = 2_000), "PROFILE_LIMITS"],
+      [(l: Doc) => (l.profile.limits.session.requestTimeoutMs = 9_000), "PROFILE_LIMITS"],
+      [
+        (l: Doc) => (l.profile.label = "PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2"),
+        "PROFILE_LABEL",
+      ],
+    ] as const) {
+      const forged = tamper(resultDir(r), f.lifecycle, edit as (d: Doc) => void);
+      const out = await check(forged);
+      expect(out.status, finding).toBe("SOURCE_FAILED");
+      expect(out.codes).toContain(`SECURITY_ROLE:${finding}`);
+    }
+    // The role's digests, changed consistently in the manifest and the lifecycle.
+    for (const [field, finding] of [
+      ["profileSha256", "PROFILE_DIGEST"],
+      ["sessionLanesSha256", "SESSION_LANES_DIGEST"],
+      ["manifestSha256", "SOURCE_BINDING_MISMATCH"],
+    ] as const) {
+      const once = tamper(resultDir(r), f.manifest, (m) => (m.security[field] = "0".repeat(64)));
+      const twice = tamper(once, f.lifecycle, (l) => (l.security.role[field] = "0".repeat(64)));
+      const out = await check(twice);
+      expect(out.status, field).toBe("SOURCE_FAILED");
+      expect(out.codes).toContain(`SECURITY_ROLE:${finding}`);
+    }
+  });
+
+  it("S04/S05/E02: a mint account in flight at F gives FRESHNESS_DEADLINE at exactly F and COMPLETED_AFTER_DECISION; the flow is not stale", async () => {
+    const { h, r } = await compose(v3({}, { mintDelayMs: 9_000 }));
+    const R = R_OF(r).retrievedAtMs;
+    const F = R + CPMM_ACTIVE_WINDOW_CONSTANTS.maxDecisionAgeMs;
+    expect(r.decision.decisionTimeMs).toBe(F);
+    expect(r.decision.state!.readiness.kind).toBe("FRESHNESS_DEADLINE");
+    expect((r.verifiedAfterCapture as Doc).reconciliation.blocking ?? []).not.toContain(
+      "STALE_DATA",
+    );
+    const { ledger, verification } = await bundleOf(h, r);
+    const mint = owned(ledger, "MINT_ACCOUNT")!;
+    expect(mint.dispatchedAtMs).toBeLessThan(F);
+    expect(mint.completedAtMs).toBeGreaterThan(F);
+    expect(verification.scoped.mintAuthority).toMatchObject({ code: "COMPLETED_AFTER_DECISION" });
+    expect(owned(ledger, "LP_BATCH")!.completedAtMs).toBeLessThanOrEqual(F);
+    expect((await verifyV3(h, r)).status).toBe(r.resultBundle!.verification!.status);
+  });
+
+  it("S07: a call still queued at D is refused CALLER_CANCELLED with no ledger entry, recorded DECLINED; nothing dispatches after D", async () => {
+    // The page returns late and the LP batch is never answered, so the mint account waits on the
+    // SOLANA_RPC chain past F; the LP batch times out after D.
+    const { h, r } = await compose(v3({ pageDelayMs: 9_000 }, { lpDelayMs: null }));
+    const R = R_OF(r).retrievedAtMs;
+    const D = r.decision.decisionTimeMs!;
+    expect(D).toBe(R + CPMM_ACTIVE_WINDOW_CONSTANTS.maxDecisionAgeMs);
+    expect(r.decision.state!.readiness.kind).toBe("FRESHNESS_DEADLINE");
+    expect(h.method("getAccountInfo")).toBe(0);
+    const { ledger, verification } = await bundleOf(h, r);
+    expect(owned(ledger, "MINT_ACCOUNT")).toBeUndefined();
+    const lp = owned(ledger, "LP_BATCH")!;
+    expect(lp.dispatchedAtMs).toBeLessThanOrEqual(D);
+    expect(lp.completedAtMs).toBeGreaterThan(D);
+    expect(lp.error).toBe("REQUEST_TIMED_OUT");
+    expect(
+      ledger!.entries.every((e) => (e.dispatchedAtMs as number) <= D || e.owner !== "SECURITY"),
+    ).toBe(true);
+    expect(lifecycleOf(r).security.requests.MINT_ACCOUNT).toMatchObject({
+      called: true,
+      settled: true,
+      dispatched: false,
+      seq: null,
+      refusal: "CALLER_CANCELLED",
+      slot: { slot: "DECLINED", refusal: "SECURITY_NOT_DISPATCHED_BY_D:CALLER_CANCELLED" },
+    });
+    expect(verification.retention.components?.MINT_ACCOUNT).toMatchObject({
+      presence: "ABSENT",
+      reason: "DECLINED",
+    });
+    expect(verification.scoped.lpAndAuthoritiesSatisfied).toBe(false);
+    expect(r.security?.status).toBe("PRESENT");
+    expect((await verifyV3(h, r)).security?.status).toBe("VERIFIED");
+  });
+
+  it("S08: a request in flight at D settles by its timeout; the observer evidence is present", async () => {
+    const { h, r } = await compose(v3({}, { mintDelayMs: null }));
+    const D = r.decision.decisionTimeMs!;
+    const { ledger } = await bundleOf(h, r);
+    const mint = owned(ledger, "MINT_ACCOUNT")!;
+    expect(mint.dispatchedAtMs).toBeLessThanOrEqual(D);
+    expect(mint.completedAtMs).toBe(mint.dispatchedAtMs + 10_000);
+    expect(mint.error).toBe("REQUEST_TIMED_OUT");
+    expect(r.security?.status).toBe("PRESENT");
+    expect((await verifyV3(h, r)).security?.status).toBe("VERIFIED");
+  });
+
+  it("S06/S09: a poll that wakes after F: D > F makes the flow stale while a mint account dispatched in (F, D] is fresh by itself", async () => {
+    // The LP batch is never answered and times out exactly at F; the mint account then dispatches
+    // at F and completes at F + 300; the readiness poll due at F wakes 400 ms late.
+    let F_ABS = Number.NaN;
+    const s = v3({}, { lpDelayMs: null, mintDelayMs: 300 });
+    const h0 = harness(s);
+    const timers: PaperRequestSessionTimers = {
+      setTimeout: (fn, ms) =>
+        h0.timers.setTimeout(fn, ms <= 100 && h0.state.now + ms === F_ABS ? ms + 400 : ms),
+      clearTimeout: (handle) => h0.timers.clearTimeout(handle),
+    };
+    const options = { ...h0.options(), timers } as CpmmActiveWindowCompositionOptions;
+    const pending = runCpmmActiveWindowComposition(options);
+    // F is R + 15,000; R is the cutoff's getBlockTime dispatch, scripted at a fixed virtual time.
+    F_ABS = T0 + 72_750 + CPMM_ACTIVE_WINDOW_CONSTANTS.maxDecisionAgeMs;
+    const r = await drive(h0, s, pending);
+    runs.push({ h: h0, r });
+    expect(R_OF(r).retrievedAtMs + 15_000).toBe(F_ABS);
+    expect(r.decision.decisionTimeMs).toBe(F_ABS + 400);
+    expect((r.verifiedAfterCapture as Doc).reconciliation.blocking).toContain("STALE_DATA");
+    const { ledger, verification } = await bundleOf(h0, r);
+    const lp = owned(ledger, "LP_BATCH")!;
+    const mint = owned(ledger, "MINT_ACCOUNT")!;
+    expect(lp.error).toBe("REQUEST_TIMED_OUT");
+    expect(mint.dispatchedAtMs).toBe(F_ABS);
+    expect(mint.completedAtMs).toBe(F_ABS + 300);
+    expect(verification.scoped.mintAuthority).toMatchObject({ passed: true });
+    expect(verification.scoped.lpAndAuthoritiesSatisfied).toBe(false);
+    expect(r.paperOnlyFlowEligible).toBe(false);
+  });
+
+  it("W02: a tracked request that never settles gives SECURITY_CALL_UNRESOLVED, no snapshot, no seal, the flow unchanged", async () => {
+    const { h, r } = await compose(
+      v3({
+        over: {
+          ...V3_OVER,
+          testSeams: { holdSecurityRequest: (c: string) => c === "MINT_ACCOUNT" },
+        },
+      }),
+    );
+    expect(r.security).toEqual({
+      role: "SECURITY",
+      status: "ABSENT",
+      reason: "SECURITY_CALL_UNRESOLVED:MINT_ACCOUNT",
+    });
+    expect(existsSync(path.join(h.root, "data", "research", "cpmm-security"))).toBe(false);
+    const lc = lifecycleOf(r);
+    expect(lc.security.settleWait).toMatchObject({
+      waited: true,
+      boundReached: true,
+      boundMs: 2_000,
+    });
+    expect(lc.security.evaluation).toEqual({ attempted: false });
+    expect(r.decision.state!.readiness.kind).toBe("FRESHNESS_DEADLINE");
+    expect(r.resultBundle!.verification!.status).toBe("VERIFIED");
+    expect((await verifyV3(h, r)).security?.status).toBe("ABSENT");
+  });
+
+  it("E03: missing or mismatching observer evidence gives no evaluation and no seal", async () => {
+    const { h, r } = await compose(
+      v3({
+        over: {
+          ...V3_OVER,
+          testSeams: { dropSecurityCapture: (c: string) => c === "MINT_ACCOUNT" },
+        },
+      }),
+    );
+    expect(r.security).toEqual({
+      role: "SECURITY",
+      status: "ABSENT",
+      reason: "OBSERVER_EVIDENCE_MISSING:MINT_ACCOUNT",
+    });
+    expect(existsSync(path.join(h.root, "data", "research", "cpmm-security"))).toBe(false);
+    const lc = lifecycleOf(r);
+    expect(lc.security.evaluation).toEqual({ attempted: false });
+    expect(lc.security.observerFailures).toEqual(["CAPTURE_DROPPED:MINT_ACCOUNT"]);
+    expect(r.outcome).toBe(genuine.r.outcome);
+  });
+
+  it("E04: a seal refusal is recorded in the role and changes no other result", async () => {
+    const root = freshRoot();
+    const { h, r } = await compose(
+      v3({
+        root,
+        events: [
+          {
+            at: E_REL + 1_000,
+            fn: () =>
+              mkdirSync(path.join(root, "data", "research", "cpmm-security", "aw-1-security"), {
+                recursive: true,
+              }),
+          },
+        ],
+      }),
+    );
+    expect(r.security?.status).toBe("ABSENT");
+    expect((r.security as { reason: string }).reason).toMatch(/^SEAL_REFUSED:/);
+    expect(r.outcome).toBe(genuine.r.outcome);
+    expect(r.resultBundle!.verification!.status).toBe("VERIFIED");
+    void h;
   });
 });

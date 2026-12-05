@@ -17,6 +17,10 @@ import {
   CPMM_WINDOW_SCOPED_FAILURES,
   type CpmmWindowSemantics,
 } from "../candidate-scanner/CpmmWindowPlacement.js";
+import {
+  PAPER_REQUEST_LANES,
+  type PaperRequestLane,
+} from "../candidate-scanner/PaperRequestSession.js";
 import { verifyCpmmPoolAcquisitionEvidence } from "./cpmm-pool-acquisition-evidence.js";
 import { verifyCpmmHistoryEvidence } from "./cpmm-history-evidence.js";
 import {
@@ -24,14 +28,23 @@ import {
   CPMM_EVIDENCE_FALSE_FLAGS,
   readCpmmObservationTransactionEvents,
   verifyCpmmObservationEvidence,
+  type CpmmObservationSessionLedger,
 } from "./cpmm-pool-observation-evidence.js";
+import {
+  verifyCpmmSecurityEvidenceForBinding,
+  type CpmmSecurityLedgerProjection,
+} from "./cpmm-security-evidence.js";
 import {
   evaluateCpmmWindowReconciliation,
   loadCpmmWindowReconciliationEvidence,
 } from "./cpmm-window-reconciliation.js";
 import { evaluateCpmmPaperActiveWindowFlow } from "./cpmm-paper-flow-policy.js";
 import { deriveEvidenceSecrets, sanitizeEvidenceBytes } from "./evidence-credential-sanitizer.js";
-import { isCpmmActiveWindowDecisionState } from "./cpmm-active-window-composition.js";
+import {
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL,
+  isCpmmActiveWindowDecisionState,
+} from "./cpmm-active-window-composition.js";
 
 // ---------------------------------------------------------------------------------------------
 // Public contract
@@ -81,6 +94,26 @@ export type CpmmActiveWindowSourceRole =
       readonly status: "ABSENT";
       readonly reason: CpmmActiveWindowAbsenceReason;
     };
+
+/**
+ * Stage 4c §9.1: the security role of a version 3 result (V3 profile only). It is kept apart from
+ * the four source roles, so the role table of §7.2 is unchanged.
+ */
+export type CpmmActiveWindowSecurityRole =
+  | {
+      readonly role: "SECURITY";
+      readonly status: "PRESENT";
+      /** Relative to the project root, with forward slashes. */
+      readonly relativeDir: string;
+      readonly manifestSha256: string;
+      readonly bundleId: string;
+      readonly profileLabel: string;
+      readonly profileSha256: string;
+      readonly sessionLanesSha256: string;
+    }
+  | { readonly role: "SECURITY"; readonly status: "ABSENT"; readonly reason: string };
+const SECURITY_ABSENCE =
+  /^(RUN_STOPPED_BEFORE_SECURITY|DECISION_NOT_CAPTURED|(SECURITY_CALL_UNRESOLVED|OBSERVER_EVIDENCE_MISSING|OBSERVER_EVIDENCE_MISMATCH):(LP_BATCH|MINT_ACCOUNT)|SEAL_REFUSED:[A-Za-z0-9_:./-]{1,200})$/;
 
 export type CpmmActiveWindowOutcome =
   | "SETUP_REFUSED"
@@ -393,6 +426,37 @@ function countsValid(c: unknown): boolean {
   );
 }
 
+function securityRoleValid(r: unknown): boolean {
+  if (!isRec(r) || r.role !== "SECURITY") return false;
+  if (r.status === "PRESENT") {
+    return (
+      exactKeys(r, [
+        "role",
+        "status",
+        "relativeDir",
+        "manifestSha256",
+        "bundleId",
+        "profileLabel",
+        "profileSha256",
+        "sessionLanesSha256",
+      ]) &&
+      typeof r.relativeDir === "string" &&
+      r.relativeDir.split("/").every((x) => /^[a-zA-Z0-9_-]+$/.test(x)) &&
+      typeof r.bundleId === "string" &&
+      typeof r.profileLabel === "string" &&
+      [r.manifestSha256, r.profileSha256, r.sessionLanesSha256].every(
+        (x) => typeof x === "string" && SHA256.test(x),
+      )
+    );
+  }
+  return (
+    exactKeys(r, ["role", "status", "reason"]) &&
+    r.status === "ABSENT" &&
+    typeof r.reason === "string" &&
+    SECURITY_ABSENCE.test(r.reason)
+  );
+}
+
 function sourceRoleValid(r: unknown): boolean {
   if (!isRec(r) || !CPMM_ACTIVE_WINDOW_ROLES.includes(r.role as never)) return false;
   if (r.status === "PRESENT") {
@@ -427,9 +491,20 @@ export function checkCpmmActiveWindowDocuments(docs: {
     const m = docs.manifest;
     const bad = (file: string, field: string) => schema.add(`SCHEMA_INVALID:${file}:${field}`);
     // The manifest.
-    const scoped = own(m, "version") === 2;
-    if (!exactKeys(m, scoped ? [...MANIFEST_KEYS, "windowSemantics"] : MANIFEST_KEYS))
+    const v3 = own(m, "version") === 3;
+    const scoped = own(m, "version") === 2 || v3;
+    if (
+      !exactKeys(
+        m,
+        v3
+          ? [...MANIFEST_KEYS, "windowSemantics", "security"]
+          : scoped
+            ? [...MANIFEST_KEYS, "windowSemantics"]
+            : MANIFEST_KEYS,
+      )
+    )
       bad("MANIFEST", "keys");
+    if (v3 && !securityRoleValid(own(m, "security"))) bad("MANIFEST", "security");
     if (
       own(m, "kind") !== "CPMM_ACTIVE_WINDOW_RESULT" ||
       (scoped ? own(m, "windowSemantics") !== CPMM_WINDOW_SCOPED_FAILURES : own(m, "version") !== 1)
@@ -470,7 +545,9 @@ export function checkCpmmActiveWindowDocuments(docs: {
 
     // The runtime lifecycle.
     const l = docs.lifecycle;
-    if (!exactKeys(l, LIFECYCLE_DOC_KEYS)) bad("LIFECYCLE", "keys");
+    if (!exactKeys(l, v3 ? [...LIFECYCLE_DOC_KEYS, "security"] : LIFECYCLE_DOC_KEYS))
+      bad("LIFECYCLE", "keys");
+    if (v3 && !isRec(own(l, "security"))) bad("LIFECYCLE", "security");
     if (
       own(l, "kind") !== "CPMM_ACTIVE_WINDOW_RUNTIME_LIFECYCLE" ||
       own(l, "version") !== 1 ||
@@ -529,6 +606,7 @@ export function checkCpmmActiveWindowDocuments(docs: {
     if (get(l, "phases", "decisionTimeMs") !== D || own(v, "decisionTimeMs") !== D)
       claim("DECISION_TIME");
     if (own(l, "runId") !== runId) claim("RUN_ID");
+    if (v3 && !same(get(l, "security", "role"), own(m, "security"))) claim("SECURITY_ROLE");
     if (own(l, "outcome") !== own(m, "outcome")) claim("OUTCOME");
     if (!same(own(l, "firstFailure"), ff)) claim("FIRST_FAILURE");
     if (!same(own(l, "sources"), sources)) claim("SOURCES");
@@ -589,6 +667,8 @@ interface RoleVerification {
   readonly sourceCodes: readonly string[];
   readonly linkage: readonly { role: string; status: string }[] | null;
   readonly queueEvidence?: boolean;
+  /** Observation only: the verifier's session-ledger projection from the same read. */
+  readonly sessionLedger?: CpmmObservationSessionLedger | null;
 }
 
 function absentCheck(role: CpmmActiveWindowRole, findings: string[] = []): RoleVerification {
@@ -747,6 +827,7 @@ function verifyObservationRole(
     acquisitionDir,
     ...(linked.length === 0 ? {} : { historyDirs }),
     ...(analysisSecrets.length === 0 ? {} : { analysisSecrets: [...analysisSecrets] }),
+    exposeSessionLedger: true,
   });
   const findings: string[] = [];
   const src = sourceState("OBSERVATION", dir, entry.manifestSha256, v.manifestSha256);
@@ -799,6 +880,7 @@ function verifyObservationRole(
     sourceCodes,
     linkage,
     queueEvidence: r.components?.ownerQueue !== undefined,
+    sessionLedger: v.sessionLedger ?? null,
   };
 }
 
@@ -1189,7 +1271,10 @@ export interface CpmmActiveWindowVerificationInput {
 export function computeCpmmActiveWindowVerification(input: CpmmActiveWindowVerificationInput): {
   readonly section: CpmmActiveWindowVerifiedSection;
   readonly sourceCodes: readonly string[];
+  /** Stage 4c §10.1: the observation verifier's projection from its own read (never sealed). */
+  readonly observationSessionLedger: CpmmObservationSessionLedger | null;
 } {
+  let observationSessionLedger: CpmmObservationSessionLedger | null = null;
   const sourceCodes: string[] = [];
   const present = new Map<CpmmActiveWindowRole, PresentRole>();
   for (const r of input.roles) if (r.status === "PRESENT") present.set(r.role, r);
@@ -1231,6 +1316,7 @@ export function computeCpmmActiveWindowVerification(input: CpmmActiveWindowVerif
         );
         observationLinkage = rv.linkage === null ? null : [...rv.linkage];
         queueEvidence = rv.queueEvidence === true;
+        observationSessionLedger = rv.sessionLedger ?? null;
       }
     } catch {
       rv = {
@@ -1353,6 +1439,7 @@ export function computeCpmmActiveWindowVerification(input: CpmmActiveWindowVerif
   return {
     section: plain(section) as CpmmActiveWindowVerifiedSection,
     sourceCodes: [...new Set(sourceCodes)].sort(),
+    observationSessionLedger,
   };
 }
 
@@ -1400,6 +1487,11 @@ export interface SealCpmmActiveWindowResultInput {
     readonly urls: readonly string[];
     readonly additional: readonly string[];
   };
+  /**
+   * Stage 4c (V3 only): the security role. Requires `windowSemantics`; the manifest is then
+   * version 3 and the lifecycle must carry a `security` record whose `role` equals it.
+   */
+  readonly security?: CpmmActiveWindowSecurityRole;
 }
 
 export type SealCpmmActiveWindowResult =
@@ -1487,10 +1579,14 @@ export function sealCpmmActiveWindowResult(
       const r = residue(content[f]!, f, secrets);
       if (r !== null) return { ok: false, code: r, outDir: null };
     }
+    if (input.security !== undefined && input.windowSemantics === undefined) {
+      return { ok: false, code: "SECURITY_REQUIRES_WINDOW_SEMANTICS", outDir: null };
+    }
     const manifest = json({
       kind: "CPMM_ACTIVE_WINDOW_RESULT",
-      version: input.windowSemantics === undefined ? 1 : 2,
+      version: input.security !== undefined ? 3 : input.windowSemantics === undefined ? 1 : 2,
       ...(input.windowSemantics === undefined ? {} : { windowSemantics: input.windowSemantics }),
+      ...(input.security === undefined ? {} : { security: input.security }),
       runId: input.runId,
       outcome: input.outcome,
       firstFailure: input.firstFailure,
@@ -1560,7 +1656,12 @@ export type CpmmActiveWindowResultStatus =
   /** Valid documents that disagree with each other or with the recomputation (2414c8f review). */
   | "CLAIMS_INCONSISTENT"
   | "RECOMPUTATION_MISMATCH"
-  | "ANALYSIS_UNAVAILABLE";
+  | "ANALYSIS_UNAVAILABLE"
+  /**
+   * Stage 4c §9.2: a version 3 manifest whose other roles all verify. Only the asynchronous
+   * `verifyCpmmActiveWindowResultWithSecurity` can verify its security role; never `VERIFIED`.
+   */
+  | "SECURITY_ROLE_REQUIRES_ASYNC_VERIFICATION";
 
 export interface CpmmActiveWindowResultVerification {
   readonly status: CpmmActiveWindowResultStatus;
@@ -1644,6 +1745,21 @@ export function verifyCpmmActiveWindowResult(
   resultDir: string,
   options: CpmmActiveWindowResultVerifyOptions,
 ): CpmmActiveWindowResultVerification {
+  return verifyResultCore(resultDir, options, null);
+}
+
+/** What the asynchronous verifier takes from the one synchronous pass (never re-read). */
+interface CoreCapture {
+  manifest?: unknown;
+  lifecycle?: unknown;
+  observationSessionLedger?: CpmmObservationSessionLedger | null;
+}
+
+function verifyResultCore(
+  resultDir: string,
+  options: CpmmActiveWindowResultVerifyOptions,
+  capture: CoreCapture | null,
+): CpmmActiveWindowResultVerification {
   const codes = new Set<string>();
   const done = (
     status: CpmmActiveWindowResultStatus,
@@ -1678,7 +1794,10 @@ export function verifyCpmmActiveWindowResult(
     }
     const outcome = own(manifest, "outcome");
     const version = own(manifest, "version");
-    if (own(manifest, "kind") !== "CPMM_ACTIVE_WINDOW_RESULT" || (version !== 1 && version !== 2)) {
+    if (
+      own(manifest, "kind") !== "CPMM_ACTIVE_WINDOW_RESULT" ||
+      (version !== 1 && version !== 2 && version !== 3)
+    ) {
       codes.add("MANIFEST_INVALID");
       return done("INTEGRITY_FAILED", manifestSha256, outcome, null);
     }
@@ -1764,14 +1883,19 @@ export function verifyCpmmActiveWindowResult(
     const state = own(decisionDoc, "state") ?? null;
     // Every source check that needs no credentials runs either way: existence, digests,
     // integrity, dependencies and linkage. Only the transaction analysis needs credentials.
-    const { section, sourceCodes } = computeCpmmActiveWindowVerification({
+    const { section, sourceCodes, observationSessionLedger } = computeCpmmActiveWindowVerification({
       roles,
       linkedHistoryRoles: linked,
       dirs,
       decisionState: state,
       analysisSecrets: secrets,
-      ...(version === 2 ? { windowSemantics: CPMM_WINDOW_SCOPED_FAILURES } : {}),
+      ...(version === 2 || version === 3 ? { windowSemantics: CPMM_WINDOW_SCOPED_FAILURES } : {}),
     });
+    if (capture !== null) {
+      capture.manifest = manifest;
+      capture.lifecycle = docs[CPMM_ACTIVE_WINDOW_RESULT_FILES.lifecycle];
+      capture.observationSessionLedger = observationSessionLedger;
+    }
     for (const c of sourceCodes) codes.add(c);
     for (const c of section.roles) {
       if (c.integrity === "FAILED") codes.add(`ROLE_INTEGRITY_FAILED:${c.role}`);
@@ -1786,7 +1910,7 @@ export function verifyCpmmActiveWindowResult(
     const runSucceeded = get(lifecycle, "run", "status") === "SUCCEEDED";
     const observation = section.roles.find((r) => r.role === "OBSERVATION");
     if (
-      version === 2 &&
+      (version === 2 || version === 3) &&
       runSucceeded &&
       observation?.integrity === "VERIFIED" &&
       observation.recorded.class !== "REPLAYABLE"
@@ -1847,7 +1971,9 @@ export function verifyCpmmActiveWindowResult(
           ? "CLAIMS_INCONSISTENT"
           : all.length > 0
             ? "RECOMPUTATION_MISMATCH"
-            : "VERIFIED";
+            : version === 3
+              ? "SECURITY_ROLE_REQUIRES_ASYNC_VERIFICATION"
+              : "VERIFIED";
     if (section.decisionStateChecks?.status === "INCONSISTENT") {
       for (const f of section.decisionStateChecks.failures) codes.add(f);
     }
@@ -1856,6 +1982,331 @@ export function verifyCpmmActiveWindowResult(
     codes.add("VERIFIER_THREW");
     return done("INTEGRITY_FAILED", null, null, null);
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stage 4c: the enforced profile, ledger agreement and the asynchronous security verifier
+// ---------------------------------------------------------------------------------------------
+
+/** Sorted-key JSON of plain data (arrays keep their order); the profile and lane digests' basis. */
+function canonicalJson(v: unknown): string {
+  const norm = (x: unknown): unknown =>
+    Array.isArray(x)
+      ? x.map(norm)
+      : isRec(x)
+        ? Object.fromEntries(
+            Object.keys(x)
+              .sort()
+              .map((k) => [k, norm(x[k])]),
+          )
+        : x;
+  return JSON.stringify(norm(v));
+}
+
+/** Stage 4c §6: SHA-256 of the canonical JSON of the complete enforced limits object. */
+export function cpmmActiveWindowProfileSha256(limits: unknown): string {
+  return sha256(canonicalJson(limits));
+}
+
+/** The per-lane `{ pacingMs, maxResponseBytes }` record the run passes to the Stage 4b sealer. */
+export function cpmmActiveWindowSessionLanes(
+  limits: unknown,
+): Record<PaperRequestLane, { pacingMs: number; maxResponseBytes: number }> | null {
+  const out: Partial<Record<PaperRequestLane, { pacingMs: number; maxResponseBytes: number }>> = {};
+  for (const lane of PAPER_REQUEST_LANES) {
+    const l = get(limits, "session", "lanes", lane);
+    const pacingMs = own(l, "pacingMs");
+    const maxResponseBytes = own(l, "maxResponseBytes");
+    if (!isInt(pacingMs) || !isInt(maxResponseBytes)) return null;
+    out[lane] = { pacingMs, maxResponseBytes };
+  }
+  return out as Record<PaperRequestLane, { pacingMs: number; maxResponseBytes: number }>;
+}
+
+/** Stage 4c §6: SHA-256 of the canonical JSON of the lanes record. */
+export function cpmmActiveWindowSessionLanesSha256(lanes: unknown): string {
+  return sha256(canonicalJson(lanes));
+}
+
+export interface CpmmSecurityLedgerAgreement {
+  readonly status: "AGREES" | "CONTRADICTED" | "UNAVAILABLE";
+  /** Fixed codes, sorted (empty only when the ledgers agree). */
+  readonly findings: readonly string[];
+  /** Rows of the observation interval compared. */
+  readonly compared: number;
+  /** Rows pending in the observation snapshot and settled in the security snapshot. */
+  readonly pendingTransitions: number;
+  /** `T_obs`: the greatest time the observation window records (a lower bound on its read). */
+  readonly observationReadLowerBoundMs: number | null;
+}
+
+/**
+ * Stage 4c §10.2-§10.3: the observation's verified session-ledger interval against the Stage 4b
+ * bundle's verified whole-session ledger. Pure; never throws.
+ *
+ * - Coverage: the Stage 4b ledger runs from `seq` 1 without a gap and ends exactly where the
+ *   observation interval ends.
+ * - Every `seq` of the interval is on both sides; dispatch fields (`lane`, `owner`, `purpose`,
+ *   `dispatchedAtMs`, and for an owned entry `requestedIdentity` and `jsonRpcId`) agree.
+ * - A row completed in the observation keeps every completion field both sides carry.
+ * - A row pending in the observation must have the session's pending form (`completedAtMs` null,
+ *   `bodyComplete` false, `error` null; `httpStatus` null or the status already received from the
+ *   headers). In Stage 4b it is still pending (unrelated rows only) or completed at or after both
+ *   its dispatch and `T_obs`; an owned row keeps a status the observation already recorded.
+ */
+export function checkCpmmSecurityLedgerAgreement(
+  observation: CpmmObservationSessionLedger | null,
+  security: CpmmSecurityLedgerProjection | null,
+): CpmmSecurityLedgerAgreement {
+  const unavailable = (side: string): CpmmSecurityLedgerAgreement => ({
+    status: "UNAVAILABLE",
+    findings: [`LEDGER_AGREEMENT_UNAVAILABLE:${side}`],
+    compared: 0,
+    pendingTransitions: 0,
+    observationReadLowerBoundMs: null,
+  });
+  if (observation === null) return unavailable("OBSERVATION");
+  if (security === null) return unavailable("SECURITY");
+  const findings = new Set<string>();
+  let compared = 0;
+  let pendingTransitions = 0;
+  let tObs: number | null = null;
+  try {
+    const sec = security.entries;
+    if (sec.length !== security.endLength || sec.some((e, i) => e.seq !== i + 1)) {
+      findings.add("SECURITY_LEDGER_COVERAGE:NOT_CONTIGUOUS");
+    }
+    if (security.endLength !== observation.endLength) {
+      findings.add("SECURITY_LEDGER_COVERAGE:END_LENGTH");
+    }
+    const obsBySeq = new Map(observation.entries.map((e) => [e.seq, e]));
+    const secBySeq = new Map(sec.map((e) => [e.seq, e]));
+    for (const e of observation.entries) {
+      for (const t of [e.dispatchedAtMs, e.completedAtMs]) {
+        if (isInt(t)) tObs = tObs === null ? t : Math.max(tObs, t);
+      }
+    }
+    for (let seq = observation.start + 1; seq <= observation.endLength; seq++) {
+      const o = obsBySeq.get(seq);
+      const x = secBySeq.get(seq);
+      if (o === undefined) findings.add(`LEDGER_ROW_MISSING:OBSERVATION:${seq}`);
+      if (x === undefined) findings.add(`LEDGER_ROW_MISSING:SECURITY:${seq}`);
+      if (o === undefined || x === undefined) continue;
+      compared++;
+      const owned = x.ownership === "OWNED";
+      const ox = o as unknown as Record<string, unknown>;
+      const xx = x as unknown as Record<string, unknown>;
+      const dispatch = ["lane", "owner", "purpose", "dispatchedAtMs"];
+      if (owned) dispatch.push("requestedIdentity", "jsonRpcId");
+      for (const f of dispatch) {
+        if (ox[f] !== xx[f]) findings.add(`LEDGER_DISPATCH_MISMATCH:${seq}:${f}`);
+      }
+      if (o.completedAtMs !== null) {
+        const completion = ["completedAtMs"];
+        if (owned) completion.push("httpStatus", "bodyComplete", "error");
+        for (const f of completion) {
+          if (ox[f] !== xx[f]) findings.add(`LEDGER_COMPLETION_MISMATCH:${seq}:${f}`);
+        }
+        continue;
+      }
+      if (
+        o.bodyComplete !== false ||
+        o.error !== null ||
+        !(o.httpStatus === null || isInt(o.httpStatus))
+      ) {
+        findings.add(`LEDGER_TRANSITION_INVALID:${seq}:FORM`);
+      }
+      if (x.completedAtMs === null) {
+        if (owned) findings.add(`LEDGER_TRANSITION_INVALID:${seq}:OWNED_PENDING`);
+        continue;
+      }
+      if (
+        !isInt(x.completedAtMs) ||
+        x.completedAtMs < o.dispatchedAtMs ||
+        (tObs !== null && x.completedAtMs < tObs)
+      ) {
+        findings.add(`LEDGER_TRANSITION_INVALID:${seq}:BEFORE_OBSERVATION_READ`);
+      }
+      if (owned && o.httpStatus !== null && xx.httpStatus !== o.httpStatus) {
+        findings.add(`LEDGER_TRANSITION_INVALID:${seq}:STATUS_CHANGED`);
+      }
+      pendingTransitions++;
+    }
+    for (const x of sec) {
+      if (x.ownership !== "OWNED") continue;
+      if (x.seq <= observation.start || x.seq > observation.endLength) {
+        findings.add(`LEDGER_OWNED_OUTSIDE_INTERVAL:${x.seq}`);
+      }
+      if (x.owner !== "SECURITY") findings.add(`LEDGER_DISPATCH_MISMATCH:${x.seq}:ownership`);
+    }
+  } catch {
+    findings.add("LEDGER_AGREEMENT_UNREADABLE");
+  }
+  return {
+    status: findings.size === 0 ? "AGREES" : "CONTRADICTED",
+    findings: [...findings].sort(),
+    compared,
+    pendingTransitions,
+    observationReadLowerBoundMs: tObs,
+  };
+}
+
+export interface CpmmActiveWindowSecurityCheck {
+  /** ABSENT: the manifest records the role absent (with its reason in `findings`). */
+  readonly status: "VERIFIED" | "FAILED" | "ABSENT" | "SOURCE_MISSING";
+  readonly findings: readonly string[];
+  /** The Stage 4b verification, reported beside the other roles; never combined with flow. */
+  readonly stage4b: {
+    readonly integrity: unknown;
+    readonly retention: unknown;
+    readonly transport: unknown;
+    readonly recomputation: unknown;
+    readonly scoped: unknown;
+  } | null;
+  readonly ledgerAgreement: CpmmSecurityLedgerAgreement | null;
+}
+
+export interface CpmmActiveWindowResultSecurityVerification extends CpmmActiveWindowResultVerification {
+  /** Null for manifest versions 1 and 2 (and when the manifest could not be read). */
+  readonly security: CpmmActiveWindowSecurityCheck | null;
+}
+
+export interface CpmmActiveWindowResultSecurityVerifyOptions extends CpmmActiveWindowResultVerifyOptions {
+  /** Absolute path to the Stage 4b bundle a version 3 result links. */
+  readonly securityDir?: string;
+}
+
+/**
+ * Stage 4c §9.2-§10: the synchronous checks, then the security role, awaiting the Stage 4b
+ * verifier. Versions 1 and 2 return exactly the synchronous result (`security` null). Read-only;
+ * never throws.
+ */
+export async function verifyCpmmActiveWindowResultWithSecurity(
+  resultDir: string,
+  options: CpmmActiveWindowResultSecurityVerifyOptions,
+): Promise<CpmmActiveWindowResultSecurityVerification> {
+  const capture: CoreCapture = {};
+  const base = verifyResultCore(resultDir, options, capture);
+  const freeze = (
+    v: CpmmActiveWindowResultSecurityVerification,
+  ): CpmmActiveWindowResultSecurityVerification => Object.freeze(v);
+  if (own(capture.manifest, "version") !== 3) return freeze({ ...base, security: null });
+  const codes = new Set(base.codes);
+  let check: CpmmActiveWindowSecurityCheck;
+  try {
+    check = await checkSecurityRole(capture, own(options, "securityDir"));
+  } catch {
+    check = {
+      status: "FAILED",
+      findings: ["VERIFIER_THREW"],
+      stage4b: null,
+      ledgerAgreement: null,
+    };
+  }
+  if (check.status === "SOURCE_MISSING") codes.add("SOURCE_MISSING:SECURITY");
+  if (check.status === "FAILED") {
+    for (const f of check.findings) codes.add(`SECURITY_ROLE:${f}`);
+  }
+  const failed = check.status === "FAILED" || check.status === "SOURCE_MISSING";
+  const status: CpmmActiveWindowResultStatus =
+    base.status === "INTEGRITY_FAILED"
+      ? base.status
+      : failed
+        ? "SOURCE_FAILED"
+        : base.status === "SECURITY_ROLE_REQUIRES_ASYNC_VERIFICATION"
+          ? "VERIFIED"
+          : base.status;
+  return freeze({
+    status,
+    codes: Object.freeze([...codes].sort()),
+    manifestSha256: base.manifestSha256,
+    outcome: base.outcome,
+    recomputed: base.recomputed,
+    security: check,
+  });
+}
+
+async function checkSecurityRole(
+  capture: CoreCapture,
+  securityDir: unknown,
+): Promise<CpmmActiveWindowSecurityCheck> {
+  const role = own(capture.manifest, "security");
+  if (!securityRoleValid(role)) {
+    return { status: "FAILED", findings: ["ROLE_INVALID"], stage4b: null, ledgerAgreement: null };
+  }
+  const r = role as CpmmActiveWindowSecurityRole;
+  if (r.status === "ABSENT") {
+    return securityDir === undefined
+      ? { status: "ABSENT", findings: [r.reason], stage4b: null, ledgerAgreement: null }
+      : {
+          status: "FAILED",
+          findings: ["SOURCE_ROLE_UNEXPECTED"],
+          stage4b: null,
+          ledgerAgreement: null,
+        };
+  }
+  if (typeof securityDir !== "string" || !path.isAbsolute(securityDir)) {
+    return { status: "SOURCE_MISSING", findings: [], stage4b: null, ledgerAgreement: null };
+  }
+  const findings = new Set<string>();
+  const bound = await verifyCpmmSecurityEvidenceForBinding(securityDir);
+  const v = bound.verification;
+  const stage4b = {
+    integrity: plain(v.integrity),
+    retention: plain(v.retention),
+    transport: plain(v.transport),
+    recomputation: plain({ status: v.recomputation.status, findings: v.recomputation.findings }),
+    scoped: plain(v.scoped),
+  };
+  // 1-2. The bundle bytes read, and their integrity.
+  if (bound.manifestSha256 !== r.manifestSha256) findings.add("SOURCE_BINDING_MISMATCH");
+  if (v.integrity.status !== "VERIFIED") findings.add("STAGE4B_INTEGRITY_FAILED");
+  if (v.transport.contradictions.length > 0) findings.add("STAGE4B_TRANSPORT_CONTRADICTED");
+  if (v.recomputation.status === "MISMATCH") findings.add("STAGE4B_RECOMPUTATION_MISMATCH");
+  // 3. The enforced profile: the explicit label, the frozen V3 limits and their digest.
+  const profile = own(capture.lifecycle, "profile");
+  const limits = own(profile, "limits");
+  const expected = PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3;
+  const label = PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL;
+  if (own(profile, "label") !== label || r.profileLabel !== label) findings.add("PROFILE_LABEL");
+  if (canonicalJson(limits) !== canonicalJson(expected)) findings.add("PROFILE_LIMITS");
+  if (cpmmActiveWindowProfileSha256(limits) !== r.profileSha256) findings.add("PROFILE_DIGEST");
+  // 4. The bundle's lanes against the profile.
+  const lanes = cpmmActiveWindowSessionLanes(limits);
+  if (lanes === null || canonicalJson(bound.sessionLanes) !== canonicalJson(lanes)) {
+    findings.add("SESSION_LANES_MISMATCH");
+  }
+  if (cpmmActiveWindowSessionLanesSha256(bound.sessionLanes) !== r.sessionLanesSha256) {
+    findings.add("SESSION_LANES_DIGEST");
+  }
+  // 5. Attempt ceilings against the bundle's ledger.
+  const ledger = bound.ledger;
+  if (ledger !== null) {
+    const maxHttp = get(limits, "session", "maxHttpAttempts");
+    if (!isInt(maxHttp) || ledger.entries.length > maxHttp) findings.add("CEILING:TOTAL");
+    for (const lane of PAPER_REQUEST_LANES) {
+      const ceiling = get(limits, "session", "lanes", lane, "maxAttempts");
+      const used = ledger.entries.filter((e) => e.lane === lane).length;
+      if (!isInt(ceiling) || used > ceiling) findings.add(`CEILING:${lane}`);
+      if (ceiling === 0 && used > 0) findings.add(`DISABLED_LANE:${lane}`);
+    }
+    const owned = ledger.entries.filter((e) => e.owner === "SECURITY");
+    if (owned.length > 2 || new Set(owned.map((e) => e.purpose)).size !== owned.length) {
+      findings.add("SECURITY_ENTRIES");
+    }
+  }
+  // 6. Ledger agreement with the observation's verified interval.
+  const agreement = checkCpmmSecurityLedgerAgreement(
+    capture.observationSessionLedger ?? null,
+    ledger,
+  );
+  for (const f of agreement.findings) findings.add(f);
+  return {
+    status: findings.size === 0 ? "VERIFIED" : "FAILED",
+    findings: [...findings].sort(),
+    stage4b,
+    ledgerAgreement: agreement,
+  };
 }
 
 /** The project-relative, forward-slash form of a source directory. */

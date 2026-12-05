@@ -14,12 +14,18 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { types as utilTypes } from "node:util";
+import { PublicKey } from "@solana/web3.js";
+import { evaluateCpmmPaperSecurityContext } from "../candidate-scanner/CpmmPaperSecurityContext.js";
+import { RAYDIUM_CPMM_PROGRAM_ID } from "../candidate-scanner/RaydiumCpmmSwapDecoder.js";
 import type { CpmmOwnerQueueTransition } from "../candidate-scanner/CpmmPoolConnectionOwner.js";
 import {
   CpmmWitnessedHistoryCollector,
   type CpmmHistoryOperationResult,
 } from "../candidate-scanner/CpmmWitnessedHistory.js";
 import type {
+  PaperRequestExchange,
+  PaperRequestExchangeEvidence,
+  PaperRequestLedgerEntry,
   PaperRequestSession,
   PaperRequestSessionTimers,
 } from "../candidate-scanner/PaperRequestSession.js";
@@ -30,6 +36,17 @@ import {
   sealCpmmHistoryEvidence,
 } from "./cpmm-history-evidence.js";
 import { CPMM_EXTENDED_OBSERVATION_PROFILE_LIMITS } from "./cpmm-pool-observation.js";
+import {
+  CPMM_LP_MINT_SEED_PINNED,
+  CPMM_SECURITY_EVIDENCE_ROOT_SEGMENTS,
+  CPMM_SECURITY_PURPOSES,
+  buildCpmmSecurityEvaluationInput,
+  captureCpmmSecurityExchange,
+  sealCpmmSecurityEvidence,
+  type CpmmSecurityComponentSlot,
+  type CpmmSecurityRawExchange,
+  type SealCpmmSecurityEvidenceInput,
+} from "./cpmm-security-evidence.js";
 import {
   runCpmmPoolObservation,
   type CpmmObservationRunLimits,
@@ -46,12 +63,17 @@ import {
   cpmmActiveWindowContradicts,
   cpmmActiveWindowDecidedOutcome,
   cpmmActiveWindowRelativeDir,
+  cpmmActiveWindowProfileSha256,
+  cpmmActiveWindowSessionLanes,
+  cpmmActiveWindowSessionLanesSha256,
   sealCpmmActiveWindowResult,
   verifyCpmmActiveWindowResult,
+  verifyCpmmActiveWindowResultWithSecurity,
   type CpmmActiveWindowAbsenceReason,
   type CpmmActiveWindowHistoryRole,
   type CpmmActiveWindowOutcome,
   type CpmmActiveWindowResultVerification,
+  type CpmmActiveWindowSecurityRole,
   type CpmmActiveWindowSourceRole,
   type CpmmActiveWindowVerifiedSection,
   type SealCpmmActiveWindowResult,
@@ -114,10 +136,54 @@ export const PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2: CpmmObservationRunLi
 });
 
 /**
- * Contract §5.2: the joint relations a profile must meet; every failing code is returned (empty
- * when the profile fits). Pure; never throws.
+ * Stage 4c §5 (contract docs/research-planning/cpmm-security-retrieval-budget-step7-stage4c-
+ * contract.md): V2 with exactly two changes, 32 HTTP and 32 `SOLANA_RPC` attempts (8 reserved, 2
+ * for the LP batch and the mint account, 22 transactions). Every provider lane stays disabled while
+ * T3 is open. Proposed for offline planning only; not approved for live use.
  */
-export function checkCpmmActiveWindowProfile(limits: unknown): string[] {
+export const PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL =
+  "PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3" as const;
+export const PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3: CpmmObservationRunLimits = deepFreeze({
+  ...PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2,
+  session: {
+    ...PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2.session,
+    maxHttpAttempts: 32,
+    lanes: {
+      ...PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2.session.lanes,
+      SOLANA_RPC: {
+        ...PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2.session.lanes.SOLANA_RPC,
+        maxAttempts: 32,
+      },
+    },
+  },
+});
+
+/** Stage 4c: fixed, not configurable, kept apart from the V1/V2 constants (§5, §8.1). */
+export const CPMM_ACTIVE_WINDOW_SECURITY_CONSTANTS = Object.freeze({
+  /** The LP batch and the mint account, on top of the eight reserved attempts. */
+  reservedAttempts: 2,
+  /** The bounded wait for the two tracked requests before the final snapshot (§8.1). */
+  settleMs: 2_000,
+});
+
+/** Stage 4b's component-version keys, which the V3 security bundle records. */
+export const CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_VERSION_KEYS = Object.freeze([
+  "lpEvidence",
+  "securityContext",
+  "acceptedSecurityContext",
+  "mintParser",
+  "poolStateAdapter",
+  "requestSession",
+  "sanitizer",
+  "securityEvidence",
+] as const);
+
+/**
+ * Contract §5.2: the joint relations a profile must meet; every failing code is returned (empty
+ * when the profile fits). With `security` (Stage 4c §5.2) the allocation also reserves the two
+ * security attempts. Pure; never throws.
+ */
+export function checkCpmmActiveWindowProfile(limits: unknown, security = false): string[] {
   try {
     const l = limits as CpmmObservationRunLimits;
     const o = l.owner;
@@ -157,7 +223,10 @@ export function checkCpmmActiveWindowProfile(limits: unknown): string[] {
     }
     if (
       s.maxHttpAttempts !== s.lanes.SOLANA_RPC.maxAttempts ||
-      s.maxHttpAttempts < C.reservedAttempts + l.adapter.maxTrackedSignatures
+      s.maxHttpAttempts <
+        C.reservedAttempts +
+          (security ? CPMM_ACTIVE_WINDOW_SECURITY_CONSTANTS.reservedAttempts : 0) +
+          l.adapter.maxTrackedSignatures
     ) {
       codes.push("PROFILE_INSUFFICIENT:ALLOCATION");
     }
@@ -224,7 +293,21 @@ export interface CpmmActiveWindowCompositionOptions extends Omit<
    * Tests only, default absent (as slice 3's loader seams): runs at the start of the
    * `beforeObservationSeal` hook, so a test can make the hook throw (contract C24, C30).
    */
-  readonly testSeams?: { readonly beforeObservationSeal?: () => void };
+  readonly testSeams?: {
+    readonly beforeObservationSeal?: () => void;
+    /** Stage 4c tests only: drop the captured evidence of a security exchange (§8.3). */
+    readonly dropSecurityCapture?: (component: string) => boolean;
+    /** Stage 4c tests only: treat a tracked security request as never settling (§8.1). */
+    readonly holdSecurityRequest?: (component: string) => boolean;
+  };
+  /**
+   * Stage 4c (V3 only): retrieve, evaluate and seal the LP batch and the mint account. Requires the
+   * V3 limits and the scoped window semantics; selects the V3 profile label explicitly.
+   */
+  readonly securityRetrieval?: {
+    /** Stage 4b's `componentVersions` (`CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_VERSION_KEYS`). */
+    readonly componentVersions: Readonly<Record<string, string>>;
+  };
 }
 
 export interface CpmmActiveWindowCompositionResult {
@@ -252,6 +335,8 @@ export interface CpmmActiveWindowCompositionResult {
   readonly paperOnlyFlowEligible: boolean;
   readonly counts: unknown;
   readonly nonCertifications: typeof CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS;
+  /** V3 only: the security role recorded in the result (Stage 4c §9.1). */
+  readonly security?: CpmmActiveWindowSecurityRole;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -329,6 +414,66 @@ function sleep(
   });
 }
 
+// --- Stage 4c module-private helpers ------------------------------------------------------------
+
+type SecurityComponent = "LP_BATCH" | "MINT_ACCOUNT";
+const SECURITY_COMPONENTS: readonly SecurityComponent[] = ["LP_BATCH", "MINT_ACCOUNT"];
+const SECURITY_COMPONENT_OF_PURPOSE = new Map<string, SecurityComponent>(
+  SECURITY_COMPONENTS.map((c) => [CPMM_SECURITY_PURPOSES[c], c]),
+);
+interface TrackedSecurityRequest {
+  called: boolean;
+  jsonRpcId: number | null;
+  /** Settles when the dispatch promise settles (never, for a held request). */
+  promise: Promise<void> | null;
+  exchange: PaperRequestExchange | null;
+  settled: boolean;
+  rejected: boolean;
+  held: boolean;
+}
+const tracked = (): TrackedSecurityRequest => ({
+  called: false,
+  jsonRpcId: null,
+  promise: null,
+  exchange: null,
+  settled: false,
+  rejected: false,
+  held: false,
+});
+/** Stage 4b §6.1 (I4): rendered exactly as the verifier regenerates them. */
+const cpmmLpRequestBody = (id: number, keys: readonly string[], floor: number): string =>
+  JSON.stringify({
+    jsonrpc: "2.0",
+    id,
+    method: "getMultipleAccounts",
+    params: [keys, { commitment: "confirmed", encoding: "base64", minContextSlot: floor }],
+  });
+const cpmmMintRequestBody = (id: number, mint: string): string =>
+  JSON.stringify({
+    jsonrpc: "2.0",
+    id,
+    method: "getAccountInfo",
+    params: [mint, { encoding: "jsonParsed", commitment: "confirmed" }],
+  });
+const LEDGER_ENTRY_FIELDS = [
+  "seq",
+  "lane",
+  "owner",
+  "purpose",
+  "requestedIdentity",
+  "jsonRpcId",
+  "dispatchedAtMs",
+  "completedAtMs",
+  "httpStatus",
+  "bodyComplete",
+  "error",
+] as const;
+const sameEntry = (a: PaperRequestLedgerEntry, b: PaperRequestLedgerEntry): boolean =>
+  LEDGER_ENTRY_FIELDS.every((f) => a[f] === b[f]);
+/** A Stage 4b refusal code as a role reason: fixed characters, bounded. */
+const sealRefusedReason = (code: string): string =>
+  `SEAL_REFUSED:${(code.replace(/[^A-Za-z0-9_:./-]/g, "_") || "UNKNOWN").slice(0, 200)}`;
+
 /**
  * One composition run (contract §3). Resolves with a frozen result; never rejects for a component
  * or provider failure. A setup refusal constructs nothing and writes nothing.
@@ -358,7 +503,7 @@ export async function runCpmmActiveWindowComposition(
   // 0. Setup: nothing is constructed or written before these pass.
   const o = ownData(options);
   if (o === null) return setup("OPTIONS_INVALID");
-  const { historyComponentVersions, testSeams, ...runFields } = o;
+  const { historyComponentVersions, testSeams, securityRetrieval, ...runFields } = o;
   const versions = ownData(historyComponentVersions);
   if (
     versions === null ||
@@ -373,11 +518,53 @@ export async function runCpmmActiveWindowComposition(
   if (testSeams !== undefined && seams === null) return setup("TEST_SEAMS_INVALID");
   const sealSeam = seams?.beforeObservationSeal;
   if (sealSeam !== undefined && typeof sealSeam !== "function") return setup("TEST_SEAMS_INVALID");
+  const dropSeam = seams?.dropSecurityCapture;
+  const holdSeam = seams?.holdSecurityRequest;
+  if (
+    (dropSeam !== undefined && typeof dropSeam !== "function") ||
+    (holdSeam !== undefined && typeof holdSeam !== "function")
+  ) {
+    return setup("TEST_SEAMS_INVALID");
+  }
+  // Stage 4c: V3 is selected only explicitly, and only with its own limits and the scoped window.
+  let securityVersions: Record<string, string> | null = null;
+  if (securityRetrieval !== undefined) {
+    const sr = ownData(securityRetrieval);
+    const sv = sr === null ? null : ownData(sr.componentVersions);
+    if (
+      sr === null ||
+      Object.keys(sr).length !== 1 ||
+      sv === null ||
+      Object.keys(sv).length !== CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_VERSION_KEYS.length ||
+      !CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_VERSION_KEYS.every(
+        (k) => typeof sv[k] === "string" && COMMIT.test(sv[k] as string),
+      )
+    ) {
+      return setup("SECURITY_COMPONENT_VERSIONS_INVALID");
+    }
+    securityVersions = sv as Record<string, string>;
+  }
   if ("composition" in runFields) return setup("OPTIONS_INVALID");
   const windowSemantics = (runFields as unknown as CpmmObservationRunOptions).windowSemantics;
   if (windowSemantics !== undefined && windowSemantics !== CPMM_WINDOW_SCOPED_FAILURES)
     return setup("OPTIONS_INVALID:WINDOW_SEMANTICS");
-  const profileCodes = checkCpmmActiveWindowProfile(runFields.limits);
+  const isV3Limits = ((): boolean => {
+    try {
+      return (
+        cpmmActiveWindowProfileSha256(runFields.limits) ===
+        cpmmActiveWindowProfileSha256(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3)
+      );
+    } catch {
+      return false;
+    }
+  })();
+  const securityEnabled = securityVersions !== null;
+  if (securityEnabled && !isV3Limits) return setup("SECURITY_REQUIRES_PROFILE_V3");
+  if (securityEnabled && windowSemantics !== CPMM_WINDOW_SCOPED_FAILURES) {
+    return setup("SECURITY_REQUIRES_WINDOW_SEMANTICS");
+  }
+  if (!securityEnabled && isV3Limits) return setup("PROFILE_V3_REQUIRES_SECURITY_RETRIEVAL");
+  const profileCodes = checkCpmmActiveWindowProfile(runFields.limits, securityEnabled);
   if (profileCodes.length > 0) return setup(profileCodes.join(","));
   const projectRoot = runFields.projectRoot;
   const runId = runFields.runId;
@@ -406,10 +593,16 @@ export async function runCpmmActiveWindowComposition(
   const limits = runFields.limits as CpmmObservationRunLimits;
   const bootstrapId = `${runId}-bootstrap`;
   const enumerationId = `${runId}-enumeration`;
+  const securityId = `${runId}-security`;
   for (const [name, dir] of [
     ["BOOTSTRAP", path.join(projectRoot, ...CPMM_HISTORY_EVIDENCE_ROOT_SEGMENTS, bootstrapId)],
     ["ENUMERATION", path.join(projectRoot, ...CPMM_HISTORY_EVIDENCE_ROOT_SEGMENTS, enumerationId)],
     ["RESULT", path.join(projectRoot, ...CPMM_ACTIVE_WINDOW_RESULT_ROOT_SEGMENTS, runId)],
+    ...(securityEnabled
+      ? ([
+          ["SECURITY", path.join(projectRoot, ...CPMM_SECURITY_EVIDENCE_ROOT_SEGMENTS, securityId)],
+        ] as const)
+      : []),
   ] as const) {
     if (existsSync(dir)) return setup(`OUTPUT_EXISTS:${name}`);
   }
@@ -445,6 +638,98 @@ export async function runCpmmActiveWindowComposition(
       () => undefined,
     );
   };
+
+  // --- Stage 4c: the private security retrieval (V3 only) -------------------------------------
+  const poolAddress = String(target.poolAddress);
+  const candidateMint = String(target.candidateMint);
+  const sec = {
+    /** The helper ran (enumeration usable): the security phase was reached. */
+    reached: false,
+    /** Closed after the settle wait: late settlements and observations are discarded. */
+    closed: false,
+    queue: new AbortController(),
+    lpKeys: null as readonly [string, string, string, string] | null,
+    lpNotRequested: null as string | null,
+    floor: null as number | null,
+    tracked: { LP_BATCH: tracked(), MINT_ACCOUNT: tracked() },
+    captures: new Map<number, CpmmSecurityRawExchange>(),
+    observerFailures: [] as string[],
+    settleWait: null as { waited: boolean; boundReached: boolean } | null,
+  };
+  const securityObserve = (e: PaperRequestExchangeEvidence): void => {
+    if (sec.closed) return;
+    const entry = e.entry;
+    if (entry.owner !== "SECURITY") return;
+    const component = SECURITY_COMPONENT_OF_PURPOSE.get(entry.purpose);
+    if (component === undefined) return;
+    if (typeof dropSeam === "function" && (dropSeam as (c: string) => boolean)(component)) {
+      sec.observerFailures.push(`CAPTURE_DROPPED:${component}`);
+      return;
+    }
+    const captured = captureCpmmSecurityExchange(component, e);
+    if (!captured.ok) {
+      sec.observerFailures.push(`${component}:${captured.code}`);
+      return;
+    }
+    if (sec.captures.has(entry.seq)) {
+      sec.observerFailures.push(`${component}:DUPLICATE_SEQ`);
+      return;
+    }
+    sec.captures.set(entry.seq, captured.exchange);
+  };
+  /** §3.2: both calls made in order, neither awaited; the queue signal is a wait signal only. */
+  const startSecurity = (session: PaperRequestSession, floor: number): void => {
+    sec.reached = true;
+    sec.floor = floor;
+    const call = (component: SecurityComponent, identity: string, body: (id: number) => string) => {
+      const t = sec.tracked[component];
+      // Caller-assigned and explicit: the session records the id it is given.
+      const id = session.nextJsonRpcId();
+      t.called = true;
+      t.jsonRpcId = id;
+      const p = session.dispatch({
+        lane: "SOLANA_RPC",
+        owner: "SECURITY",
+        purpose: CPMM_SECURITY_PURPOSES[component],
+        requestedIdentity: identity,
+        url: rpcUrl,
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: body(id),
+        jsonRpcId: id,
+        waitSignals: [sec.queue.signal],
+      });
+      const held =
+        typeof holdSeam === "function" && (holdSeam as (c: string) => boolean)(component) === true;
+      t.held = held;
+      // A held request (tests only) is treated as never settling; the dispatch itself still runs.
+      t.promise = held
+        ? new Promise<void>(() => undefined)
+        : p.then(
+            () => undefined,
+            () => undefined,
+          );
+      p.then(
+        (x) => {
+          if (sec.closed) return;
+          t.exchange = x;
+          if (!held) t.settled = true;
+        },
+        () => {
+          if (sec.closed) return;
+          t.rejected = true;
+          if (!held) t.settled = true;
+        },
+      );
+    };
+    if (sec.lpKeys !== null) {
+      const keys = sec.lpKeys;
+      call("LP_BATCH", poolAddress, (id) => cpmmLpRequestBody(id, keys, floor));
+    }
+    call("MINT_ACCOUNT", candidateMint, (id) => cpmmMintRequestBody(id, candidateMint));
+  };
+  const securitySettled = (): boolean =>
+    SECURITY_COMPONENTS.every((c) => !sec.tracked[c].called || sec.tracked[c].settled);
 
   const sessionLimits = {
     lifetimeMs: limits.session.lifetimeMs,
@@ -498,8 +783,34 @@ export async function runCpmmActiveWindowComposition(
       timers: ctx.timers,
     });
     st.collector = collector;
-    // Registered before the first history dispatch; the collector claims only its own seqs.
-    ctx.registerExchangeObserver(collector.onExchangeComplete);
+    if (securityEnabled) {
+      // §4.1: the vaults from the run's own adapter-validated acquisition, the LP mint derived.
+      const pool = ctx.acquisition.adapted;
+      try {
+        const [lpMint] = await PublicKey.findProgramAddress(
+          [Buffer.from(CPMM_LP_MINT_SEED_PINNED), new PublicKey(poolAddress).toBytes()],
+          new PublicKey(RAYDIUM_CPMM_PROGRAM_ID),
+        );
+        const base0 = pool.orientation === "TOKEN_0_BASE_WSOL_QUOTE";
+        const vault0 = base0 ? pool.baseVaultAddress : pool.quoteVaultAddress;
+        const vault1 = base0 ? pool.quoteVaultAddress : pool.baseVaultAddress;
+        if (typeof vault0 !== "string" || typeof vault1 !== "string") throw new Error("VAULTS");
+        sec.lpKeys = [poolAddress, vault0, vault1, lpMint.toBase58()];
+      } catch {
+        sec.lpNotRequested = "LP_MINT_DERIVATION_FAILED";
+      }
+      // One registered observer: the collector first, then the security capture, always both.
+      ctx.registerExchangeObserver((e) => {
+        try {
+          collector.onExchangeComplete(e);
+        } finally {
+          securityObserve(e);
+        }
+      });
+    } else {
+      // Registered before the first history dispatch; the collector claims only its own seqs.
+      ctx.registerExchangeObserver(collector.onExchangeComplete);
+    }
     const p = collector.bootstrap({ signal: ctx.signal });
     track(st.bootstrap, p);
     const r = await p;
@@ -524,6 +835,8 @@ export async function runCpmmActiveWindowComposition(
     }
     // One guarded clock read, then the snapshot synchronously: no await in between.
     const D = ctx.session.now();
+    // Stage 4c §3.4: nothing queued for security may dispatch after D.
+    sec.queue.abort();
     if (ctx.clockFailed() || !isInt(D) || D <= 0) {
       st.captureRefusal = "CLOCK_FAILURE";
       return;
@@ -665,6 +978,8 @@ export async function runCpmmActiveWindowComposition(
       const er = await p;
       const cutoff = er.evidence?.cutoff ?? null;
       if (!er.usable || cutoff === null) return end("ENUMERATION_NOT_USABLE");
+      // Stage 4c §3.2: the two tracked requests, before the first readiness poll.
+      if (securityEnabled && !signal.aborted) startSecurity(session, cutoff.slot);
       // Phase 6: readiness, bounded by the freshness deadline; never extended.
       const freshness = cutoff.retrievedAtMs + C.maxDecisionAgeMs;
       let polls = 0;
@@ -676,7 +991,8 @@ export async function runCpmmActiveWindowComposition(
         const ready =
           owner.activeOutstanding === 0 &&
           owner.queued === 0 &&
-          !ctx.ledger.records().some((r) => r.epoch === ctx.epoch && r.disposition === "PENDING");
+          !ctx.ledger.records().some((r) => r.epoch === ctx.epoch && r.disposition === "PENDING") &&
+          securitySettled();
         if (ready || t >= freshness) {
           capture(ctx, er, ready ? "READY" : "FRESHNESS_DEADLINE", polls);
           return;
@@ -688,6 +1004,7 @@ export async function runCpmmActiveWindowComposition(
     } finally {
       // Late completion can never capture: the latch closes when this hook settles.
       st.captureOpen = false;
+      sec.queue.abort();
     }
   };
 
@@ -742,6 +1059,179 @@ export async function runCpmmActiveWindowComposition(
 
   // The source-role table (§7.2).
   const rel = (dir: string): string => cpmmActiveWindowRelativeDir(projectRoot, dir);
+
+  // Stage 4c §8: the bounded settle wait, one frozen snapshot, Stage 4a at D, the seal.
+  let securityRole: CpmmActiveWindowSecurityRole | null = null;
+  let securityDir: string | null = null;
+  const securityRecord: Record<string, unknown> = {};
+  if (securityEnabled) {
+    sec.queue.abort();
+    const S = CPMM_ACTIVE_WINDOW_SECURITY_CONSTANTS;
+    const waiting = SECURITY_COMPONENTS.map((c) => sec.tracked[c]).filter(
+      (t) => t.called && !t.settled && t.promise !== null,
+    );
+    sec.settleWait = { waited: waiting.length > 0, boundReached: false };
+    if (waiting.length > 0) {
+      const controller = new AbortController();
+      const settledAll = await Promise.race([
+        Promise.all(waiting.map((t) => t.promise)).then(() => true),
+        sleep(timers, S.settleMs, controller.signal).then(() => false),
+      ]);
+      controller.abort();
+      sec.settleWait.boundReached = !settledAll;
+      // Let the settlement handlers registered at dispatch run before the record closes.
+      await Promise.resolve();
+    }
+    sec.closed = true;
+    const unresolved = SECURITY_COMPONENTS.find(
+      (c) => sec.tracked[c].called && !sec.tracked[c].settled,
+    );
+    const D0 = st.snapshot?.decisionTimeMs ?? null;
+    const evaluation: Record<string, unknown> = { attempted: false };
+    const slots: Partial<Record<SecurityComponent, Record<string, unknown>>> = {};
+    let reason: string | null = null;
+    if (!sec.reached) reason = "RUN_STOPPED_BEFORE_SECURITY";
+    else if (D0 === null || sec.floor === null) reason = "DECISION_NOT_CAPTURED";
+    else if (unresolved !== undefined) reason = `SECURITY_CALL_UNRESOLVED:${unresolved}`;
+    let ledger: PaperRequestLedgerEntry[] = [];
+    const evidence: Record<SecurityComponent, CpmmSecurityComponentSlot | null> = {
+      LP_BATCH: null,
+      MINT_ACCOUNT: null,
+    };
+    if (reason === null && st.session !== null) {
+      // §8.2: read once and frozen; nothing is re-read.
+      ledger = deepFreeze(clone(st.session.getLedgerSince(0))) as PaperRequestLedgerEntry[];
+      const claimed = new Set<number>();
+      for (const c of SECURITY_COMPONENTS) {
+        const t = sec.tracked[c];
+        const rows = ledger.filter(
+          (e) => e.owner === "SECURITY" && e.purpose === CPMM_SECURITY_PURPOSES[c],
+        );
+        if (rows.length > 1) {
+          reason ??= `OBSERVER_EVIDENCE_MISMATCH:${c}`;
+          continue;
+        }
+        const row = rows[0];
+        if (row !== undefined) {
+          claimed.add(row.seq);
+          const captured = sec.captures.get(row.seq);
+          if (captured === undefined) {
+            reason ??= `OBSERVER_EVIDENCE_MISSING:${c}`;
+          } else if (captured.component !== c || !sameEntry(captured.entry, row)) {
+            reason ??= `OBSERVER_EVIDENCE_MISMATCH:${c}`;
+          } else {
+            evidence[c] = captured;
+            slots[c] = { slot: "EXCHANGE", seq: row.seq };
+          }
+        } else if (t.called) {
+          evidence[c] = { absent: "DECLINED" };
+          slots[c] = {
+            slot: "DECLINED",
+            refusal: `SECURITY_NOT_DISPATCHED_BY_D:${t.exchange?.error ?? "UNKNOWN"}`,
+          };
+        } else {
+          evidence[c] = { absent: "NOT_REQUESTED" };
+          slots[c] = { slot: "NOT_REQUESTED", code: sec.lpNotRequested };
+        }
+      }
+      for (const [seq, captured] of sec.captures) {
+        if (!claimed.has(seq)) reason ??= `OBSERVER_EVIDENCE_MISMATCH:${captured.component}`;
+      }
+    }
+    if (reason === null && D0 !== null && sec.floor !== null) {
+      const raw = deepFreeze({
+        lp: evidence.LP_BATCH as CpmmSecurityComponentSlot,
+        mintAccount: evidence.MINT_ACCOUNT as CpmmSecurityComponentSlot,
+        rugCheck: { absent: "NOT_REQUESTED" as const },
+        bundler: { absent: "NOT_REQUESTED" as const },
+      });
+      const securityTarget = { poolAddress, candidateMint };
+      const built = buildCpmmSecurityEvaluationInput({
+        target: securityTarget,
+        decisionTimeMs: D0,
+        minimumContextSlot: sec.floor,
+        evidence: raw,
+      });
+      let runtimeResult: SealCpmmSecurityEvidenceInput["runtimeResult"] = null;
+      evaluation.attempted = true;
+      if (built.ok) {
+        evaluation.preconditions = { ...built.preconditions };
+        try {
+          runtimeResult = await evaluateCpmmPaperSecurityContext(built.params);
+          evaluation.status = runtimeResult.status;
+        } catch {
+          evaluation.outcome = "EVALUATION_THREW";
+        }
+      } else {
+        evaluation.builderRefusal = built.code;
+      }
+      const sessionLanes = cpmmActiveWindowSessionLanes(limits);
+      const sealed =
+        sessionLanes === null
+          ? ({ ok: false, code: "SESSION_LANES_INVALID" } as const)
+          : sealCpmmSecurityEvidence({
+              projectRoot,
+              bundleId: securityId,
+              target: securityTarget,
+              decisionTimeMs: D0,
+              minimumContextSlot: sec.floor,
+              sessionLanes,
+              componentVersions: {
+                ...(securityVersions as Record<string, string>),
+              } as SealCpmmSecurityEvidenceInput["componentVersions"],
+              evidence: raw,
+              ledger,
+              runtimeResult,
+              credentials: { urls: [...credentials.urls], additional: [...credentials.additional] },
+            });
+      if (sealed.ok) {
+        securityDir = sealed.outDir;
+        securityRole = {
+          role: "SECURITY",
+          status: "PRESENT",
+          relativeDir: rel(sealed.outDir),
+          manifestSha256: sealed.manifestSha256,
+          bundleId: securityId,
+          profileLabel: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL,
+          profileSha256: cpmmActiveWindowProfileSha256(limits),
+          sessionLanesSha256: cpmmActiveWindowSessionLanesSha256(sessionLanes),
+        };
+      } else {
+        reason = sealRefusedReason(sealed.code);
+      }
+    }
+    securityRole ??= {
+      role: "SECURITY",
+      status: "ABSENT",
+      reason: reason ?? "DECISION_NOT_CAPTURED",
+    };
+    Object.assign(securityRecord, {
+      role: securityRole,
+      floor: sec.floor,
+      lpRequest: sec.lpNotRequested === null ? "DERIVED" : sec.lpNotRequested,
+      requests: Object.fromEntries(
+        SECURITY_COMPONENTS.map((c) => {
+          const t = sec.tracked[c];
+          return [
+            c,
+            {
+              called: t.called,
+              jsonRpcId: t.jsonRpcId,
+              settled: t.settled,
+              dispatched: t.exchange?.dispatched ?? null,
+              seq: t.exchange?.entry?.seq ?? null,
+              refusal:
+                t.exchange !== null && !t.exchange.dispatched ? (t.exchange.error ?? null) : null,
+              slot: slots[c] ?? null,
+            },
+          ];
+        }),
+      ),
+      settleWait: { boundMs: S.settleMs, ...sec.settleWait },
+      observerFailures: [...sec.observerFailures],
+      evaluation,
+    });
+  }
   const historyRole = (
     role: CpmmActiveWindowHistoryRole,
     op: Operation,
@@ -908,8 +1398,10 @@ export async function runCpmmActiveWindowComposition(
     outcome,
     firstFailure,
     profile: {
-      label:
-        st.snapshot?.version === 2 || (limits.pendingQueue?.maxQueuedResolutions ?? 0) > 0
+      // V3 is set explicitly from the selection, never inferred (Stage 4c §6).
+      label: securityEnabled
+        ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL
+        : st.snapshot?.version === 2 || (limits.pendingQueue?.maxQueuedResolutions ?? 0) > 0
           ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2_LABEL
           : PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_LABEL,
       limits: clone(limits),
@@ -937,6 +1429,7 @@ export async function runCpmmActiveWindowComposition(
     attemptsByPurpose: attempts,
     sources: clone(sources),
     linkedHistoryRoles,
+    ...(securityEnabled ? { security: clone(securityRecord) } : {}),
   };
   const seal = sealCpmmActiveWindowResult({
     ...(windowSemantics === undefined ? {} : { windowSemantics }),
@@ -956,10 +1449,11 @@ export async function runCpmmActiveWindowComposition(
       ...(versions as Record<string, string>),
     },
     credentials,
+    ...(securityRole === null ? {} : { security: securityRole }),
   });
   let verification: CpmmActiveWindowResultVerification | null = null;
   if (seal.ok) {
-    verification = verifyCpmmActiveWindowResult(seal.outDir, {
+    const verifyOptions = {
       sources: {
         ...(dirs.ACQUISITION === undefined ? {} : { acquisition: dirs.ACQUISITION }),
         ...(dirs.BOOTSTRAP === undefined ? {} : { bootstrap: dirs.BOOTSTRAP }),
@@ -967,7 +1461,13 @@ export async function runCpmmActiveWindowComposition(
         ...(dirs.OBSERVATION === undefined ? {} : { observation: dirs.OBSERVATION }),
       },
       analysisSecrets,
-    });
+    };
+    verification = securityEnabled
+      ? await verifyCpmmActiveWindowResultWithSecurity(seal.outDir, {
+          ...verifyOptions,
+          ...(securityDir === null ? {} : { securityDir }),
+        })
+      : verifyCpmmActiveWindowResult(seal.outDir, verifyOptions);
   }
   let finalOutcome = outcome;
   if (!seal.ok) finalOutcome = "EVIDENCE_NOT_SEALED";
@@ -996,6 +1496,7 @@ export async function runCpmmActiveWindowComposition(
     paperOnlyFlowEligible: finalEligible,
     counts: finalEligible ? section.counts : null,
     nonCertifications: CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS,
+    ...(securityRole === null ? {} : { security: securityRole }),
   });
 }
 

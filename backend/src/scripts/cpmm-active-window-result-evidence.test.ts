@@ -20,7 +20,22 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  PaperRequestSession,
+  type PaperRequestLedgerEntry,
+  type PaperRequestSessionTimers,
+} from "../candidate-scanner/PaperRequestSession.js";
+import {
+  CPMM_SECURITY_PURPOSES,
+  captureCpmmSecurityExchange,
+  sealCpmmSecurityEvidence,
+  verifyCpmmSecurityEvidenceForBinding,
+  type CpmmSecurityComponent,
+  type CpmmSecurityLedgerProjection,
+  type CpmmSecurityRawExchange,
+} from "./cpmm-security-evidence.js";
+import type { CpmmObservationSessionLedger } from "./cpmm-pool-observation-evidence.js";
 import {
   CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS,
   CPMM_ACTIVE_WINDOW_RESULT_FILES,
@@ -30,6 +45,7 @@ import {
   cpmmActiveWindowDecidedOutcome,
   sealCpmmActiveWindowResult,
   verifyCpmmActiveWindowResult,
+  checkCpmmSecurityLedgerAgreement,
   type CpmmActiveWindowSourceRole,
   type CpmmActiveWindowVerifiedSection,
 } from "./cpmm-active-window-result-evidence.js";
@@ -771,5 +787,413 @@ describe("Step 7 CPMM active-window result evidence (RE01–RE08)", () => {
     expect(readdirSync(outDir).sort()).toEqual(
       Object.values(CPMM_ACTIVE_WINDOW_RESULT_FILES).sort(),
     );
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Stage 4c §10: ledger agreement (L03-L09), from a genuine pair sealed from one real session
+// ---------------------------------------------------------------------------------------------
+
+describe("Stage 4c ledger agreement (L03-L09) from one synthetic session", () => {
+  const POOL = "AS5MV3ear4NZPMWXbCsEz3AdbCaXEnq4ChdaWsvLgkcM";
+  const MINT = "4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi";
+  const KEY = ["synthetic", "ledger", "key", "0123456789"].join("-");
+  const URL_ = `https://rpc.example.test/?api-key=${KEY}`;
+  const T = 1_800_000_000_000;
+  const lane = { maxAttempts: 8, pacingMs: 2_500, maxResponseBytes: 65_536 };
+  const off = { maxAttempts: 0, pacingMs: 1, maxResponseBytes: 1 };
+  const LANES = {
+    SOLANA_RPC: { pacingMs: lane.pacingMs, maxResponseBytes: lane.maxResponseBytes },
+    RUGCHECK: { pacingMs: 1, maxResponseBytes: 1 },
+    SOLANA_TRACKER: { pacingMs: 1, maxResponseBytes: 1 },
+    DEXSCREENER: { pacingMs: 1, maxResponseBytes: 1 },
+  };
+  const VERSIONS = {
+    lpEvidence: "1111111",
+    securityContext: "2222222",
+    acceptedSecurityContext: "3333333",
+    mintParser: "4444444",
+    poolStateAdapter: "5555555",
+    requestSession: "6666666",
+    sanitizer: "7777777",
+    securityEvidence: "8888888",
+  };
+  const keys = [POOL, "VAULT0", "VAULT1", "LPMINT"].map((k, i) =>
+    i === 0 ? k : `${k}${"1".repeat(44 - k.length)}`,
+  );
+  const FLOOR = 300_000_000;
+
+  /**
+   * One real session: a FLOW request before the observation interval, a FLOW request inside it,
+   * the LP batch (complete) and the mint account, whose headers arrive (HTTP 200) while its body
+   * is still pending when the observation snapshot is read. The session stop then aborts it.
+   */
+  async function genuinePair() {
+    const clock = { now: T };
+    const queue: { at: number; fn: () => void; id: number }[] = [];
+    let ids = 0;
+    const timers: PaperRequestSessionTimers = {
+      setTimeout: (fn, ms) => {
+        const id = ++ids;
+        queue.push({ at: clock.now + ms, fn, id });
+        return id;
+      },
+      clearTimeout: (h) => {
+        const i = queue.findIndex((q) => q.id === h);
+        if (i >= 0) queue.splice(i, 1);
+      },
+    };
+    const flush = async () => {
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+    };
+    const advance = async (ms: number) => {
+      const end = clock.now + ms;
+      for (;;) {
+        await flush();
+        queue.sort((a, b) => a.at - b.at);
+        const next = queue[0];
+        if (next === undefined || next.at > end) break;
+        queue.shift();
+        clock.now = Math.max(clock.now, next.at);
+        next.fn();
+      }
+      clock.now = end;
+      await flush();
+    };
+    const captured = new Map<number, CpmmSecurityRawExchange>();
+    const component = new Map<string, CpmmSecurityComponent>([
+      [CPMM_SECURITY_PURPOSES.LP_BATCH, "LP_BATCH"],
+      [CPMM_SECURITY_PURPOSES.MINT_ACCOUNT, "MINT_ACCOUNT"],
+    ]);
+    const fetchFn = (async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { id: number; method: string };
+      if (body.method === "getAccountInfo") {
+        // [SYNTHETIC] headers now; the body never finishes before the stop.
+        return new Response(new ReadableStream({ start() {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: { context: { slot: FLOOR + 1 }, value: [] },
+      });
+    }) as unknown as typeof fetch;
+    const session = new PaperRequestSession({
+      executionContext: "PAPER_SIMULATION",
+      fetchFn,
+      clock: () => clock.now,
+      timers,
+      limits: {
+        lifetimeMs: 600_000,
+        maxHttpAttempts: 8,
+        requestTimeoutMs: 10_000,
+        lanes: { SOLANA_RPC: lane, RUGCHECK: off, SOLANA_TRACKER: off, DEXSCREENER: off },
+      },
+      onExchangeComplete: (e) => {
+        const c = component.get(e.entry.purpose);
+        if (e.entry.owner !== "SECURITY" || c === undefined) return;
+        const r = captureCpmmSecurityExchange(c, e);
+        if (r.ok) captured.set(e.entry.seq, r.exchange);
+      },
+    });
+    session.open();
+    const flow = (purpose: string) => {
+      const id = session.nextJsonRpcId();
+      return session.dispatch({
+        lane: "SOLANA_RPC",
+        owner: "FLOW",
+        purpose,
+        requestedIdentity: POOL,
+        url: URL_,
+        method: "POST",
+        body: JSON.stringify({ jsonrpc: "2.0", id, method: "getSlot", params: [] }),
+        jsonRpcId: id,
+      });
+    };
+    void flow("BEFORE_INTERVAL");
+    await advance(2_600);
+    const start = session.getLedgerLength();
+    void flow("IN_INTERVAL");
+    await advance(2_600);
+    const lpId = session.nextJsonRpcId();
+    void session.dispatch({
+      lane: "SOLANA_RPC",
+      owner: "SECURITY",
+      purpose: CPMM_SECURITY_PURPOSES.LP_BATCH,
+      requestedIdentity: POOL,
+      url: URL_,
+      method: "POST",
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: lpId,
+        method: "getMultipleAccounts",
+        params: [keys, { commitment: "confirmed", encoding: "base64", minContextSlot: FLOOR }],
+      }),
+      jsonRpcId: lpId,
+    });
+    await advance(2_600);
+    const mintId = session.nextJsonRpcId();
+    const mintCall = session.dispatch({
+      lane: "SOLANA_RPC",
+      owner: "SECURITY",
+      purpose: CPMM_SECURITY_PURPOSES.MINT_ACCOUNT,
+      requestedIdentity: MINT,
+      url: URL_,
+      method: "POST",
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: mintId,
+        method: "getAccountInfo",
+        params: [MINT, { encoding: "jsonParsed", commitment: "confirmed" }],
+      }),
+      jsonRpcId: mintId,
+    });
+    await advance(2_600);
+    const decisionTimeMs = clock.now;
+    // The observation snapshot (as the recorder reads it), before the stop.
+    const observation: CpmmObservationSessionLedger = JSON.parse(
+      JSON.stringify({
+        start,
+        endLength: session.getLedgerLength(),
+        entries: session.getLedgerSince(start),
+      }),
+    );
+    await advance(50);
+    session.stop();
+    await mintCall;
+    await flush();
+    const ledger = JSON.parse(
+      JSON.stringify(session.getLedgerSince(0)),
+    ) as PaperRequestLedgerEntry[];
+    const slot = (seq: number) => captured.get(seq)!;
+    const projectRoot = root();
+    mkdirSync(projectRoot, { recursive: true });
+    const sealed = sealCpmmSecurityEvidence({
+      projectRoot,
+      bundleId: "ledger-pair",
+      target: { poolAddress: POOL, candidateMint: MINT },
+      decisionTimeMs,
+      minimumContextSlot: FLOOR,
+      sessionLanes: LANES,
+      componentVersions: VERSIONS,
+      evidence: {
+        lp: slot(start + 2),
+        mintAccount: slot(start + 3),
+        rugCheck: { absent: "NOT_REQUESTED" },
+        bundler: { absent: "NOT_REQUESTED" },
+      },
+      ledger,
+      runtimeResult: null,
+      credentials: { urls: [URL_], additional: [KEY] },
+    });
+    if (!sealed.ok) throw new Error(`seal refused: ${sealed.code}`);
+    const bound = await verifyCpmmSecurityEvidenceForBinding(sealed.outDir);
+    return { observation, security: bound.ledger!, ledger, bound, start, mintSeq: start + 3 };
+  }
+
+  type Pair = Awaited<ReturnType<typeof genuinePair>>;
+  let pair: Pair;
+  const clone = <V>(v: V): V => JSON.parse(JSON.stringify(v)) as V;
+  const agree = (
+    o: CpmmObservationSessionLedger | null = pair.observation,
+    x: CpmmSecurityLedgerProjection | null = pair.security,
+  ) => checkCpmmSecurityLedgerAgreement(o, x);
+  const editX = (seq: number, edit: (e: Doc) => void) => {
+    const x = clone(pair.security) as unknown as { endLength: number; entries: Doc[] };
+    edit(x.entries.find((e) => e.seq === seq)!);
+    return x as unknown as CpmmSecurityLedgerProjection;
+  };
+  const editO = (seq: number, edit: (e: Doc) => void) => {
+    const o = clone(pair.observation) as unknown as { entries: Doc[] };
+    edit(o.entries.find((e) => e.seq === seq)!);
+    return o as unknown as CpmmObservationSessionLedger;
+  };
+
+  beforeAll(async () => {
+    pair = await genuinePair();
+  });
+
+  it("L07 (corrected §10.3): a response whose body is still pending at the observation snapshot carries its HTTP status; the stop completes it with that status", () => {
+    const { observation, security, bound, mintSeq } = pair;
+    expect(bound.verification.integrity.status).toBe("VERIFIED");
+    const pending = observation.entries.find((e) => e.seq === mintSeq)!;
+    expect(pending).toMatchObject({
+      owner: "SECURITY",
+      completedAtMs: null,
+      httpStatus: 200,
+      bodyComplete: false,
+      error: null,
+    });
+    const settled = security.entries.find((e) => e.seq === mintSeq) as Doc;
+    expect(settled).toMatchObject({
+      ownership: "OWNED",
+      httpStatus: 200,
+      bodyComplete: false,
+      error: "REQUEST_ABORTED",
+    });
+    expect(settled.completedAtMs).toBeGreaterThan(pending.dispatchedAtMs);
+    const genuine = agree();
+    expect(genuine).toMatchObject({ status: "AGREES", findings: [], pendingTransitions: 1 });
+    expect(genuine.compared).toBe(observation.endLength - observation.start);
+    // A status first recorded after the observation snapshot is also allowed.
+    expect(agree(editO(mintSeq, (e) => (e.httpStatus = null))).status).toBe("AGREES");
+    // An UNRELATED entry pending in both snapshots passes.
+    const inInterval = pair.start + 1;
+    const o = editO(inInterval, (e) => {
+      e.completedAtMs = null;
+      e.httpStatus = null;
+      e.bodyComplete = false;
+    });
+    const bothPending = agree(
+      o,
+      editX(inInterval, (e) => (e.completedAtMs = null)),
+    );
+    expect(bothPending, JSON.stringify(bothPending.findings)).toMatchObject({
+      status: "AGREES",
+      pendingTransitions: 1,
+    });
+  });
+
+  it("L08: a changed status, a non-pending form, a completion before the observation read, an OWNED entry still pending, or completed-then-pending each fail", () => {
+    const { mintSeq } = pair;
+    const finding = (o: CpmmObservationSessionLedger, x: CpmmSecurityLedgerProjection) =>
+      agree(o, x).findings;
+    expect(
+      finding(
+        pair.observation,
+        editX(mintSeq, (e) => (e.httpStatus = 500)),
+      ),
+    ).toContain(`LEDGER_TRANSITION_INVALID:${mintSeq}:STATUS_CHANGED`);
+    expect(
+      finding(
+        editO(mintSeq, (e) => (e.error = "NETWORK_ERROR")),
+        pair.security,
+      ),
+    ).toContain(`LEDGER_TRANSITION_INVALID:${mintSeq}:FORM`);
+    expect(
+      finding(
+        editO(mintSeq, (e) => (e.bodyComplete = true)),
+        pair.security,
+      ),
+    ).toContain(`LEDGER_TRANSITION_INVALID:${mintSeq}:FORM`);
+    expect(
+      finding(
+        editO(mintSeq, (e) => (e.httpStatus = "200")),
+        pair.security,
+      ),
+    ).toContain(`LEDGER_TRANSITION_INVALID:${mintSeq}:FORM`);
+    // T_obs is the mint dispatch (the latest time the window records): an LP batch shown pending
+    // there cannot have completed before it.
+    const lpPending = editO(mintSeq - 1, (e) => {
+      e.completedAtMs = null;
+      e.httpStatus = null;
+      e.bodyComplete = false;
+    });
+    expect(finding(lpPending, pair.security)).toContain(
+      `LEDGER_TRANSITION_INVALID:${mintSeq - 1}:BEFORE_OBSERVATION_READ`,
+    );
+    const pendingAt = pair.observation.entries.find((e) => e.seq === mintSeq)!.dispatchedAtMs;
+    expect(
+      finding(
+        pair.observation,
+        editX(mintSeq, (e) => (e.completedAtMs = pendingAt - 1)),
+      ),
+    ).toContain(`LEDGER_TRANSITION_INVALID:${mintSeq}:BEFORE_OBSERVATION_READ`);
+    expect(
+      finding(
+        pair.observation,
+        editX(mintSeq, (e) => (e.completedAtMs = null)),
+      ),
+    ).toContain(`LEDGER_TRANSITION_INVALID:${mintSeq}:OWNED_PENDING`);
+    const lpSeq = mintSeq - 1;
+    expect(
+      finding(
+        pair.observation,
+        editX(lpSeq, (e) => (e.completedAtMs = null)),
+      ),
+    ).toContain(`LEDGER_COMPLETION_MISMATCH:${lpSeq}:completedAtMs`);
+  });
+
+  it("L03/L04: coverage (one shorter, one longer) and a row missing on either side", () => {
+    const x = clone(pair.security) as unknown as { endLength: number; entries: Doc[] };
+    const shorter = { endLength: x.endLength - 1, entries: x.entries.slice(0, -1) };
+    expect(agree(pair.observation, shorter as never).findings).toContain(
+      "SECURITY_LEDGER_COVERAGE:END_LENGTH",
+    );
+    const extra = { ...x.entries.at(-1)!, seq: x.endLength + 1, ownership: "UNRELATED" };
+    const longer = { endLength: x.endLength + 1, entries: [...x.entries, extra] };
+    expect(agree(pair.observation, longer as never).findings).toContain(
+      "SECURITY_LEDGER_COVERAGE:END_LENGTH",
+    );
+    const gap = {
+      endLength: x.endLength,
+      entries: x.entries.filter((e) => e.seq !== pair.start + 1),
+    };
+    expect(agree(pair.observation, gap as never).findings).toEqual(
+      expect.arrayContaining([
+        "SECURITY_LEDGER_COVERAGE:NOT_CONTIGUOUS",
+        `LEDGER_ROW_MISSING:SECURITY:${pair.start + 1}`,
+      ]),
+    );
+    const o = clone(pair.observation) as unknown as { entries: Doc[] };
+    o.entries = o.entries.filter((e) => e.seq !== pair.start + 1);
+    expect(agree(o as never).findings).toContain(
+      `LEDGER_ROW_MISSING:OBSERVATION:${pair.start + 1}`,
+    );
+    expect(agree(null).findings).toEqual(["LEDGER_AGREEMENT_UNAVAILABLE:OBSERVATION"]);
+    expect(agree(pair.observation, null).findings).toEqual([
+      "LEDGER_AGREEMENT_UNAVAILABLE:SECURITY",
+    ]);
+  });
+
+  it("L05/L06: each dispatch field and each completion field changed alone is a contradiction", () => {
+    const lpSeq = pair.mintSeq - 1;
+    const unrelated = pair.start + 1;
+    for (const [seq, field, value] of [
+      [unrelated, "lane", "RUGCHECK"],
+      [unrelated, "owner", "SPOT"],
+      [unrelated, "purpose", "OTHER"],
+      [unrelated, "dispatchedAtMs", 1],
+      [lpSeq, "requestedIdentity", "X"],
+      [lpSeq, "jsonRpcId", 999],
+    ] as const) {
+      expect(
+        agree(
+          pair.observation,
+          editX(seq, (e) => (e[field] = value)),
+        ).findings,
+        field,
+      ).toContain(`LEDGER_DISPATCH_MISMATCH:${seq}:${field}`);
+    }
+    for (const [seq, field, value] of [
+      [unrelated, "completedAtMs", 1],
+      [lpSeq, "httpStatus", 500],
+      [lpSeq, "bodyComplete", false],
+      [lpSeq, "error", "NETWORK_ERROR"],
+    ] as const) {
+      expect(
+        agree(
+          pair.observation,
+          editX(seq, (e) => (e[field] = value)),
+        ).findings,
+        field,
+      ).toContain(`LEDGER_COMPLETION_MISMATCH:${seq}:${field}`);
+    }
+    // A6: an OWNED entry outside the interval, or not owned by SECURITY.
+    const before = pair.start;
+    expect(
+      agree(
+        pair.observation,
+        editX(before, (e) => (e.ownership = "OWNED")),
+      ).findings,
+    ).toContain(`LEDGER_OWNED_OUTSIDE_INTERVAL:${before}`);
+    expect(
+      agree(
+        pair.observation,
+        editX(lpSeq, (e) => (e.owner = "FLOW")),
+      ).findings,
+    ).toContain(`LEDGER_DISPATCH_MISMATCH:${lpSeq}:ownership`);
   });
 });

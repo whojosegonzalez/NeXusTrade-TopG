@@ -3322,18 +3322,58 @@ export interface CpmmSecurityBindingContext {
   readonly scoped: CpmmSecurityScopedResult;
 }
 
+/** One entry of the verified ledger projection (Stage 4c §10.1): exactly the stored fields. */
+export type CpmmSecurityLedgerProjectionEntry =
+  | {
+      readonly ownership: "UNRELATED";
+      readonly seq: number;
+      readonly lane: PaperRequestLane;
+      readonly owner: string;
+      readonly purpose: string;
+      readonly dispatchedAtMs: number;
+      readonly completedAtMs: number | null;
+    }
+  | (PaperRequestLedgerEntry & {
+      readonly ownership: "OWNED";
+      readonly component: CpmmSecurityComponent;
+    });
+/** The sealed whole-session ledger, from `seq` 1 (`startLength` is always 0). */
+export interface CpmmSecurityLedgerProjection {
+  readonly endLength: number;
+  readonly entries: readonly CpmmSecurityLedgerProjectionEntry[];
+}
+
 /**
  * Credential-free, digest-bound export for later slices (§11). `context` is non-null only when the
- * scoped result is ESTABLISHED; no payload, account bytes, ledger entry or claim is exported. The
- * digest is of the manifest bytes read, even on failure.
+ * scoped result is ESTABLISHED; no payload, account bytes or claim is exported. The digest is of
+ * the manifest bytes read, even on failure. Stage 4c amendment: `ledger` (the stored ledger
+ * fields) and `sessionLanes` (the plan's supplied lane limits) come from the same verified read and
+ * are non-null whenever integrity is VERIFIED, whatever the scoped status.
  */
 export async function verifyCpmmSecurityEvidenceForBinding(dir: string): Promise<{
   readonly verification: CpmmSecurityVerification;
   readonly manifestSha256: string | null;
   readonly context: CpmmSecurityBindingContext | null;
+  readonly ledger: CpmmSecurityLedgerProjection | null;
+  readonly sessionLanes: Readonly<
+    Record<PaperRequestLane, { readonly pacingMs: number; readonly maxResponseBytes: number }>
+  > | null;
 }> {
   const { verification, bundle } = await readAndVerify(dir);
-  const result = { verification, manifestSha256: verification.manifestSha256 };
+  const verified = bundle !== null && verification.integrity.status === "VERIFIED";
+  const result = {
+    verification,
+    manifestSha256: verification.manifestSha256,
+    ledger: verified
+      ? {
+          endLength: bundle.ledger.endLength,
+          entries: bundle.ledger.entries.map((e) => ({ ...e })),
+        }
+      : null,
+    sessionLanes: verified
+      ? (JSON.parse(JSON.stringify(bundle.plan.sessionLanes)) as typeof bundle.plan.sessionLanes)
+      : null,
+  };
   if (bundle === null || verification.scoped.status !== "ESTABLISHED") {
     return deepFreeze({ ...result, context: null });
   }

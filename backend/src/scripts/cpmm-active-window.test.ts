@@ -77,7 +77,10 @@ import {
 import {
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1,
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL,
 } from "./cpmm-active-window-composition.js";
+import { syntheticMintAccountResponse } from "../candidate-scanner/fixtures/SyntheticPaperSecurityEvidenceFixture.js";
 import {
   CPMM_EVIDENCE_FILES,
   verifyCpmmObservationEvidence,
@@ -96,6 +99,8 @@ import {
   CPMM_ACTIVE_WINDOW_DECISION_TIME_LINE,
   CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_SOURCES,
   CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_VERSIONS,
+  CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_SOURCES,
+  CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_VERSIONS,
   buildCpmmActiveWindowPlan,
   cpmmActiveWindowCliExitCode,
   cpmmActiveWindowLiveReport,
@@ -520,6 +525,8 @@ interface Scenario {
   /** Deliver the fixtures explicitly via events or the clock, not via the default timeline. */
   manualArrivals?: boolean;
   clock?: (h: Harness) => () => number;
+  /** Stage 4c: answers a request before the scripted methods (undefined falls through). */
+  rpc?: (req: RpcRequest) => Response | undefined;
 }
 type Harness = ReturnType<typeof harness>;
 function harness(s: Scenario) {
@@ -585,6 +592,8 @@ function harness(s: Scenario) {
     const req = JSON.parse(String(init?.body)) as RpcRequest;
     calls.push({ ...req, at: state.now });
     const reply = (text: string) => new Response(text, { status: 200 });
+    const custom = s.rpc?.(req);
+    if (custom !== undefined) return custom;
     if (req.method === "getMultipleAccounts") return accountsResponse(req);
     if (req.method === "getSignaturesForAddress") {
       const config = req.params[1] as Record<string, unknown>;
@@ -711,7 +720,11 @@ const ARGS = (runId = "aw-1") => [
   "--run-id",
   runId,
 ];
-async function live(s: Scenario = {}, over: Partial<CpmmActiveWindowCliDeps> = {}, profile?: "v2") {
+async function live(
+  s: Scenario = {},
+  over: Partial<CpmmActiveWindowCliDeps> = {},
+  profile?: "v2" | "v3",
+) {
   const h = harness(s);
   const flags = profile === undefined ? [] : ["--profile", profile];
   const r = await drive(
@@ -736,6 +749,8 @@ const verifyArgs = (h: Harness, r: CpmmActiveWindowCliResult) => {
   for (const s of reportOf(r).sources as Doc[]) {
     if (s.status === "PRESENT") args.push(`--${String(s.role).toLowerCase()}-dir`, s.relativeDir);
   }
+  const security = reportOf(r).security as Doc | undefined;
+  if (security?.status === "PRESENT") args.push("--security-dir", security.relativeDir);
   void h;
   return args;
 };
@@ -1709,8 +1724,8 @@ describe("Step 7 CPMM active-window composition CLI (CL01–CL18)", () => {
       });
     }
     expect(readdirSync(h.root)).toEqual([]);
-    await expect(runCpmmActiveWindowCli([...ARGS(), "--profile", "v3"], deps)).rejects.toThrow(
-      "--profile must be v1 or v2",
+    await expect(runCpmmActiveWindowCli([...ARGS(), "--profile", "v4"], deps)).rejects.toThrow(
+      "--profile must be v1, v2 or v3",
     );
     await expect(
       runCpmmActiveWindowCli(["--verify", "unused", "--profile", "v2"], deps),
@@ -1751,6 +1766,7 @@ describe("Step 7 CPMM active-window composition CLI (CL01–CL18)", () => {
       "./cpmm-pool-observation.js",
       "./cpmm-active-window-composition.js",
       "./cpmm-active-window-result-evidence.js",
+      "./cpmm-security-evidence.js",
     ]);
     const body = (start: string, end: string) => code.slice(code.indexOf(start), code.indexOf(end));
     const only = (pattern: RegExp, fnStart: string, fnEnd: string) => {
@@ -1819,7 +1835,7 @@ describe("Step 7 CPMM active-window composition CLI (CL01–CL18)", () => {
     const cases: [string[], string][] = [
       [[SECRET], INVALID],
       [[`--${SECRET}`], INVALID],
-      [["--profile", "extended", ...ARGS()], "[CLI_INVALID_ARG] --profile must be v1 or v2"],
+      [["--profile", "extended", ...ARGS()], "[CLI_INVALID_ARG] --profile must be v1, v2 or v3"],
       [["--help", "--live"], "[CLI_INVALID_ARG] --help cannot be combined with other options"],
       [["--help", "--help"], "[CLI_INVALID_ARG] --help may be given only once"],
       [
@@ -2264,6 +2280,10 @@ describe("Step 7 CPMM active-window composition CLI (CL01–CL18)", () => {
         CPMM_ACTIVE_WINDOW_COMPOSITION_COMPONENT_VERSIONS,
         CPMM_ACTIVE_WINDOW_COMPOSITION_COMPONENT_SOURCES,
       ],
+      [
+        CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_VERSIONS,
+        CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_SOURCES,
+      ],
     ] as const) {
       expect(Object.keys(sources).sort()).toEqual(Object.keys(versions).sort());
       for (const [key, srcPath] of Object.entries(sources)) {
@@ -2282,6 +2302,17 @@ describe("Step 7 CPMM active-window composition CLI (CL01–CL18)", () => {
         expect(resolved, `${key}:${srcPath}`).toBe(expectedCommit);
       }
     }
+    // Stage 4b's componentVersions keys, in its order (Stage 4c §12).
+    expect(Object.keys(CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_VERSIONS)).toEqual([
+      "lpEvidence",
+      "securityContext",
+      "acceptedSecurityContext",
+      "mintParser",
+      "poolStateAdapter",
+      "requestSession",
+      "sanitizer",
+      "securityEvidence",
+    ]);
     expect(Object.keys(CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_VERSIONS)).toEqual([
       "historyCollector",
       "requestSession",
@@ -2812,4 +2843,125 @@ describe("Step 7 CPMM active-window CLI offline rehearsal (RH01–RH05)", () => 
     expect(verifyReport.verifier.codes).toEqual(["ANALYSIS_CREDENTIALS_NOT_SUPPLIED"]);
     expect(verifyReport.verifiedAfterCapture).toBe("NOT_AVAILABLE");
   }, 45_000);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Stage 4c: the V3 profile in the CLI (P01, C02, V04 and a V3 offline rehearsal)
+// ---------------------------------------------------------------------------------------------
+
+/** [SYNTHETIC] the mint account answered; the LP batch answered with a JSON-RPC error. */
+const securityRpc = (req: RpcRequest): Response | undefined => {
+  const keys = req.params[0];
+  if (req.method === "getMultipleAccounts" && Array.isArray(keys) && keys.length === 4) {
+    return Response.json({ jsonrpc: "2.0", id: req.id, error: { code: -32000, message: "x" } });
+  }
+  if (req.method === "getAccountInfo") {
+    return Response.json({ ...syntheticMintAccountResponse({ slot: S_C + 20 }), id: req.id });
+  }
+  return undefined;
+};
+
+describe("Stage 4c CLI: --profile v3 and --security-dir (real CLI, synthetic transports)", () => {
+  const plan = async (profile?: "v1" | "v2" | "v3") => {
+    const h = harness({});
+    const r = await runCpmmActiveWindowCli(
+      [...ARGS(), ...(profile === undefined ? [] : ["--profile", profile])],
+      h.deps(),
+    );
+    expect(r.exitCode).toBe(X.OK);
+    expect(h.used).toEqual({ loadEnvironment: 0, fetch: 0, ws: 0 });
+    expect(readdirSync(h.root)).toEqual([]);
+    return JSON.parse(h.lines.at(-1)!) as Doc;
+  };
+
+  it("P01/C02: the v3 dry run lists the V3 limits, two security attempts, the security output and map; v1 and v2 plans gain no key", async () => {
+    const p3 = await plan("v3");
+    expect(p3.profile.label).toBe(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL);
+    expect(p3.profile.limits).toEqual(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3);
+    expect(p3.evidenceVersions).toMatchObject({ linkedObservationSchema: 5, decisionState: 2 });
+    expect(p3.sessionBudget.attempts).toMatchObject({
+      ceiling: 32,
+      security: 2,
+      transactionsMax: 22,
+    });
+    expect(p3.outputs.security).toBe("data/research/cpmm-security/aw-1-security");
+    expect(p3.componentVersions.security).toEqual(CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_VERSIONS);
+    expect(p3.componentVersions.securitySources).toEqual(
+      CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_SOURCES,
+    );
+    for (const p of [await plan(), await plan("v1"), await plan("v2")]) {
+      expect(p.componentVersions).not.toHaveProperty("security");
+      expect(p.componentVersions).not.toHaveProperty("securitySources");
+      expect(p.outputs).not.toHaveProperty("security");
+      expect(p.sessionBudget.attempts).not.toHaveProperty("security");
+      expect(JSON.stringify(p.profile.changes)).not.toContain("security");
+    }
+    // The V2 plan's keys are exactly the V3 plan's minus the security additions.
+    const p2 = await plan("v2");
+    expect(Object.keys(p2).sort()).toEqual(Object.keys(p3).sort());
+    expect(Object.keys(p3.componentVersions).sort()).toEqual(
+      [...Object.keys(p2.componentVersions), "security", "securitySources"].sort(),
+    );
+    const help = harness({});
+    expect(
+      (await runCpmmActiveWindowCli(["--help", "--profile", "v3"], help.deps())).exitCode,
+    ).toBe(X.OK);
+    await expect(
+      runCpmmActiveWindowCli(["--verify", "x", "--profile", "v3"], harness({}).deps()),
+    ).rejects.toThrow("--profile cannot be combined with --verify");
+    await expect(
+      runCpmmActiveWindowCli([...ARGS(), "--profile", "v4"], harness({}).deps()),
+    ).rejects.toThrow("--profile must be v1, v2 or v3");
+    const existing = harness({});
+    mkdirSync(path.join(existing.root, "data", "research", "cpmm-security", "aw-1-security"), {
+      recursive: true,
+    });
+    await expect(
+      runCpmmActiveWindowCli([...ARGS(), "--profile", "v3"], existing.deps()),
+    ).rejects.toThrow("[OUTPUT_EXISTS] security");
+  });
+
+  it("V3R01/V04: a v3 live run seals a security bundle; verify with --security-dir exits 0 and reports it apart; without it the role is a missing source (4)", async () => {
+    const { h, r } = await live({ ...ACTIVE, rpc: securityRpc }, {}, "v3");
+    expect(r.exitCode).toBe(X.OK);
+    const rep = reportOf(r);
+    expect(rep).toMatchObject({
+      outcome: "DECIDED_PAPER_FLOW_ELIGIBLE",
+      resultBundle: { sealed: true, verification: "VERIFIED" },
+      security: {
+        role: "SECURITY",
+        status: "PRESENT",
+        relativeDir: "data/research/cpmm-security/aw-1-security",
+        profileLabel: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL,
+      },
+    });
+    expect(h.calls.filter((c) => c.method === "getAccountInfo")).toHaveLength(1);
+    const v = verifyDeps(h);
+    const verified = await runCpmmActiveWindowCli(verifyArgs(h, r), v.deps);
+    expect(verified.exitCode).toBe(X.EVIDENCE_LIMITED);
+    const withAnalysis = verifyDeps(h);
+    const full = await runCpmmActiveWindowCli(
+      [...verifyArgs(h, r), "--analysis-credentials"],
+      withAnalysis.deps,
+    );
+    expect(full.exitCode).toBe(X.OK);
+    expect(reportOf(full)).toMatchObject({
+      verifier: { status: "VERIFIED", codes: [] },
+      security: { status: "VERIFIED", findings: [], ledgerAgreement: "AGREES" },
+    });
+    expect(withAnalysis.used).toEqual({ loadEnvironment: 1, fetch: 0, ws: 0 });
+    expect(withAnalysis.lines.some((l) => l.startsWith("[VERIFY] Security role: VERIFIED"))).toBe(
+      true,
+    );
+    const args = verifyArgs(h, r);
+    const i = args.indexOf("--security-dir");
+    const without = [...args.slice(0, i), ...args.slice(i + 2), "--analysis-credentials"];
+    const missing = await runCpmmActiveWindowCli(without, verifyDeps(h).deps);
+    expect(missing.exitCode).toBe(X.EVIDENCE_NOT_VERIFIED);
+    expect(reportOf(missing).verifier).toMatchObject({
+      status: "SOURCE_FAILED",
+      codes: expect.arrayContaining(["SOURCE_MISSING:SECURITY"]),
+    });
+    expect(reportOf(missing).security).toMatchObject({ status: "SOURCE_MISSING" });
+  });
 });

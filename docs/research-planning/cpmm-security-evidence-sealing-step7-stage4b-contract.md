@@ -1079,3 +1079,24 @@ COMPLETE body state`. Killed.
   decision 2 regressions and the mutation record. After acceptance and exact-SHA CI on Windows and
   Ubuntu, the next slice is the Stage 4c retrieval and limits contract (design only), which must
   bind session limits to the reviewed profile identifier and limits digest (N3).
+
+## 16. Amendment for Stage 4c: additive ledger projection (for review)
+
+Recorded here as the Stage 4c contract proposed (its §16 question 3), so Stage 4b stays the
+authority for what its verifier returns.
+
+- `verifyCpmmSecurityEvidenceForBinding(dir)` returns two more fields beside `verification`,
+  `manifestSha256` and `context`:
+  - `ledger`: `{ endLength, entries }` projected from the same `readAndVerify` bundle the call
+    already read; nothing is read again. Each entry has exactly the stored fields: `ownership`,
+    `seq`, `lane`, `owner`, `purpose`, `dispatchedAtMs`, `completedAtMs`, and for an `OWNED` entry
+    also `component`, `requestedIdentity`, `jsonRpcId`, `httpStatus`, `bodyComplete`, `error`.
+  - `sessionLanes`: a copy of the plan's supplied `{ pacingMs, maxResponseBytes }` per lane.
+- Both are non-null whenever integrity is `VERIFIED`, whatever the scoped status, so negative and
+  unavailable bundles can still be checked against the observation; both are `null` otherwise.
+  `context` keeps its existing rule.
+- Additive only: the bundle format, the sealer, every existing field, status, code and finding,
+  and `verifyCpmmSecurityEvidence(dir)` are unchanged. No Stage 4b test changed; the full Stage 4b
+  suite passes with the amendment.
+- The only consumer is the Stage 4c ledger agreement and profile binding
+  (`cpmm-security-retrieval-budget-step7-stage4c-contract.md` §9.3 and §10).

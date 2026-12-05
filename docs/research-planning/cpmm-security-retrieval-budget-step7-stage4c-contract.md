@@ -1,10 +1,11 @@
-# Step 7 CPMM Security Retrieval and Budget Contract (Stage 4c, Revision 3, For Review)
+# Step 7 CPMM Security Retrieval and Budget Contract (Stage 4c, Revision 3, Implemented Offline, For Review)
 
-**Status**: design only, for independent review. Nothing is implemented, wired, approved or
-authorized. No request, credential load, profile, limit, component pin, dependency, capture,
-operator packet, wallet or historical-evidence change is part of this document. Every
-qualification and admission flag stays `false`. Capture `cpmm-active-window-04` is not qualified
-retroactively.
+**Status**: implemented offline from revision 3 (`566c2634bf5b29cf0b1fe5f432a4735af102dc01`)
+for independent review; §17 records the implementation and the corrections made during it (§4.1,
+§9.1, §9.2, §10.1 and §10.3 are corrected in place). Nothing is approved or authorized for live
+use: no live run, capture, operator packet, credential load, wallet or historical-evidence change
+is part of this work. Every qualification and admission flag stays `false`. Capture
+`cpmm-active-window-04` is not qualified retroactively.
 
 **Revision 3** answers the review of revision 2 (`d668acf34d766388a972122f5190d9c26c67a685`):
 
@@ -200,8 +201,10 @@ attempts (`3` of them `getTransaction`), `7` before `D`.
 | `RUGCHECK`     | disabled     | none                                 | Not requested in V3: Stage 4b `ABSENT`, `NOT_REQUESTED`                                                                      |
 | `BUNDLER`      | disabled     | none                                 | Not requested in V3: Stage 4b `ABSENT`, `NOT_REQUESTED`                                                                      |
 
-- JSON-RPC ids come from the session's allocation; bodies are rendered exactly as Stage 4b
-  regenerates them (I4).
+- JSON-RPC ids are **explicit and caller-assigned** (corrected during implementation): the helper
+  takes each id from `session.nextJsonRpcId()` and passes the same value in the body and as the
+  dispatch's `jsonRpcId`, because the session records the id its caller supplies. Bodies are
+  rendered exactly as Stage 4b regenerates them (I4).
 - **Keys**: `pool` is the target; `vault0` and `vault1` come from the run's own adapter-validated
   acquisition snapshot; `lpMint` is derived with the installed SDK and `CPMM_LP_MINT_SEED_PINNED`.
   A derivation failure dispatches no LP batch (`ABSENT`, `NOT_REQUESTED`, run code
@@ -321,9 +324,14 @@ or write failure is recorded in the `SECURITY` role and changes nothing else.
 ### 9.1 The `SECURITY` role (manifest version `3`, V3 only)
 
 - `PRESENT`: `{ manifestSha256, bundleId, profileLabel, profileSha256, sessionLanesSha256 }`.
-- `ABSENT` with a reason: `RUN_STOPPED_BEFORE_SECURITY`, `SECURITY_CALL_UNRESOLVED:<component>`,
-  `OBSERVER_EVIDENCE_MISSING:<component>`, `OBSERVER_EVIDENCE_MISMATCH:<component>`,
-  `SEAL_REFUSED:<code>`, `WRITE_FAILED`.
+- `ABSENT` with a reason: `RUN_STOPPED_BEFORE_SECURITY`, `DECISION_NOT_CAPTURED` (added during
+  implementation: the calls were made but no `D` exists to evaluate at),
+  `SECURITY_CALL_UNRESOLVED:<component>`, `OBSERVER_EVIDENCE_MISSING:<component>`,
+  `OBSERVER_EVIDENCE_MISMATCH:<component>`, `SEAL_REFUSED:<code>`. A write failure is a Stage 4b
+  refusal with its own code, so it is recorded as `SEAL_REFUSED:<code>` (no separate
+  `WRITE_FAILED`).
+- The role is a separate manifest field `security` (the four-role table is unchanged) and is
+  copied into the lifecycle record, which must equal it.
 - Manifest versions `1` and `2` are unchanged and verify exactly as today; V1 and V2 runs never
   write version `3`.
 
@@ -339,8 +347,10 @@ or write failure is recorded in the `SECURITY` role and changes nothing else.
   and applies §9.3 and §10. It returns `VERIFIED` only when the synchronous checks reached
   `SECURITY_ROLE_REQUIRES_ASYNC_VERIFICATION` and the `SECURITY` role passes; on a version `1` or
   `2` manifest it returns exactly the synchronous result. The CLI's `--verify` always uses it and
-  takes `--security-dir`; a V3 result without that directory is limited (exit `2`), like any
-  missing source role.
+  takes `--security-dir`; a V3 result without that directory is `SOURCE_FAILED` with
+  `SOURCE_MISSING:SECURITY` (exit `4`), exactly like any other missing source role (corrected
+  during implementation: missing source roles already exit `4`; exit `2` is only the missing
+  analysis credential).
 
 ### 9.3 Checks binding the profile to the bundle
 
@@ -376,8 +386,10 @@ and validated in that call; the result verifier never reads either ledger file a
   `requestedIdentity`, `jsonRpcId`, `dispatchedAtMs`, `completedAtMs`, `httpStatus`,
   `bodyComplete`, `error`. It is non-null only when integrity is `ok`, the window status is
   `READ`, every entry has exactly those fields with valid types, and the `seq` values run without
-  a gap from `start + 1` to `endLength`. Otherwise it is `null` with the additive code
-  `SESSION_LEDGER_NOT_EXPOSABLE`, and no existing field, status or code changes.
+  a gap from `start + 1` to `endLength`. Otherwise it is `null` (implementation: no separate code;
+  the agreement then reports `LEDGER_AGREEMENT_UNAVAILABLE:OBSERVATION`), and no existing field,
+  status or code changes. The projection is opt-in (`exposeSessionLedger: true`), so verification
+  objects for every other caller are unchanged.
 - **Stage 4b** (`verifyCpmmSecurityEvidenceForBinding`): `ledger`, either `null` or
   `{ endLength, entries }`, from the same `readAndVerify` bundle. Each entry has `ownership`,
   `seq`, `lane`, `owner`, `purpose`, `dispatchedAtMs`, `completedAtMs`; an `OWNED` entry also has
@@ -408,14 +420,22 @@ The observation snapshot is read by the recorder before the session stops; the S
 is read after the stop and the settle wait. An entry in flight at the first read (possible with
 overshoot, §3.4) is pending there and settled in the second. That is legitimate only when:
 
-1. the observation entry has the exact pending form the session creates at dispatch:
-   `completedAtMs` null, `httpStatus` null, `bodyComplete` false, `error` null (reason `FORM`);
+1. the observation entry has a pending form the session can produce: `completedAtMs` null,
+   `bodyComplete` false, `error` null, and `httpStatus` either null (no response yet) or an
+   integer (corrected during implementation: the session records the status when the headers
+   arrive, before the body is read, so a response whose body is still being read is pending with
+   a status) (reason `FORM`);
 2. its dispatch fields agree (A3);
-3. in Stage 4b it is either still pending in the same form (allowed only for an `UNRELATED` entry;
-   an `OWNED` entry was captured, so it completed), or completed with `completedAtMs` at or after
-   both its `dispatchedAtMs` and `T_obs`, the greatest `dispatchedAtMs` or `completedAtMs` anywhere
-   in the observation window (reason `BEFORE_OBSERVATION_READ`). The window was read after every
-   time it records, so a request pending at that read cannot have completed before `T_obs`.
+3. a status already recorded is preserved wherever both projections carry it: for an `OWNED`
+   entry with a non-null observation `httpStatus`, the Stage 4b `httpStatus` is equal (reason
+   `STATUS_CHANGED`; the session keeps the status when it later records a timeout, abort or
+   network error). `UNRELATED` Stage 4b entries carry no status, so nothing is compared there;
+4. in Stage 4b it is either still pending (allowed only for an `UNRELATED` entry; an `OWNED` entry
+   was captured, so it completed: reason `OWNED_PENDING`), or completed with `completedAtMs` at or
+   after both its `dispatchedAtMs` and `T_obs`, the greatest `dispatchedAtMs` or `completedAtMs`
+   anywhere in the observation window (reason `BEFORE_OBSERVATION_READ`). The window was read
+   after every time it records, so a request pending at that read cannot have completed before
+   `T_obs`.
 
 The reverse, completed in the observation and pending or different in Stage 4b, is never
 legitimate (A4).
@@ -551,3 +571,73 @@ same synthetic session), which must pass before the one edit.
    with those entries uncompared?
 3. **Stage 4b amendment**: record the additive `ledger` projection as a short amendment to the
    Stage 4b contract (proposed), or as a Stage 4c-only note?
+
+## 17. Implementation record (for review)
+
+### 17.1 What exists (uncommitted to `main`; local commits only)
+
+- `cpmm-active-window-composition.ts`: `PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3` (V2 with
+  `32` attempts), its label, `CPMM_ACTIVE_WINDOW_SECURITY_CONSTANTS` (`reservedAttempts` `2`,
+  `settleMs` `2,000`), `checkCpmmActiveWindowProfile(limits, security)`, the option
+  `securityRetrieval: { componentVersions }` and the private helper (keys, observer, dispatch,
+  readiness, cancellation at `D`, settle wait, frozen snapshot, Stage 4a at `D`, seal, role).
+- `cpmm-active-window-result-evidence.ts`: manifest version `3` with the `security` field, the
+  status `SECURITY_ROLE_REQUIRES_ASYNC_VERIFICATION`, `verifyCpmmActiveWindowResultWithSecurity`,
+  the profile and lanes digests, and `checkCpmmSecurityLedgerAgreement` (§10).
+- `cpmm-pool-observation-evidence.ts`: the opt-in `sessionLedger` projection (§10.1).
+- `cpmm-security-evidence.ts`: `verifyCpmmSecurityEvidenceForBinding` also returns `ledger` and
+  `sessionLanes` (the Stage 4b amendment, Stage 4b contract §16).
+- `cpmm-active-window.ts`: `--profile v3`, `--security-dir`, verify always through the
+  asynchronous verifier, the V3-only security output, attempts and component map in the plan, and
+  `CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_VERSIONS` with its sources in CL12.
+
+### 17.2 Corrections and clarifications settled by the implementation
+
+| Item               | Settled                                                                                                                                                                         |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| §10.3 pending form | A pending observation row may carry an integer `httpStatus` (headers before body); an `OWNED` status already recorded must be preserved (`STATUS_CHANGED`)                      |
+| §4.1 ids           | Explicit, caller-assigned ids from `session.nextJsonRpcId()`, the same value in the body and the ledger                                                                         |
+| §9.2 exit code     | A V3 result verified without `--security-dir` exits `4` (`SOURCE_MISSING:SECURITY`), as every missing source role does                                                          |
+| §9.1 reasons       | `DECISION_NOT_CAPTURED` added; write failures are `SEAL_REFUSED:<code>`                                                                                                         |
+| §10.1 code         | No `SESSION_LEDGER_NOT_EXPOSABLE` code; a null projection yields `LEDGER_AGREEMENT_UNAVAILABLE:OBSERVATION`                                                                     |
+| Setup refusals     | `SECURITY_REQUIRES_PROFILE_V3`, `SECURITY_REQUIRES_WINDOW_SEMANTICS`, `PROFILE_V3_REQUIRES_SECURITY_RETRIEVAL`, `SECURITY_COMPONENT_VERSIONS_INVALID`, `OUTPUT_EXISTS:SECURITY` |
+| Canonical encoding | `profileSha256` and `sessionLanesSha256` are SHA-256 of sorted-key JSON                                                                                                         |
+| Declined calls     | Recorded as `SECURITY_NOT_DISPATCHED_BY_D:<session refusal>` in the lifecycle; the Stage 4b slot is `ABSENT`, `DECLINED`                                                        |
+| Failed agreement   | Fails the `SECURITY` role, so the result verification is `SOURCE_FAILED` and the run's outcome `EVIDENCE_NOT_VERIFIED`; the flow section itself is unchanged                    |
+| Test seams         | `dropSecurityCapture` and `holdSecurityRequest` (tests only, default absent), next to the existing `beforeObservationSeal` seam                                                 |
+| Opt-in read        | `exposeSessionLedger` is accepted by the credentials key check and read as an own data property only; a revoked proxy or accessor is not an opt-in and never throws             |
+
+### 17.3 Tests (synthetic, offline guard)
+
+Composition (`cpmm-active-window-composition.test.ts`, "Stage 4c"): P01, setup refusals,
+S01/S02/W01 and F02 (V2 `D` earlier than V3 `D`, equal counts), L01/L02 (projection equals the
+sealed window, additive, null after tampering), V01, V02/V04, S04/S05/E02, S07 (a call waiting on
+the chain at `D` refused `CALLER_CANCELLED`), S08 (timeout after `D`), S06/S09 (a poll woken `400`
+ms late: flow `STALE_DATA`, LP timed out, mint account dispatched at `F` and complete by `D`), W02,
+E03 and E04. Result evidence ("Stage 4c ledger agreement"): L03-L08 from one genuine pair sealed
+from a real `PaperRequestSession` whose mint-account response has headers (`200`) and a body still
+pending at the observation snapshot; the stop then records `REQUEST_ABORTED` with the status kept,
+and the pair agrees with one pending transition. CLI (`cpmm-active-window.test.ts`): P01/C02 plans,
+a V3 live rehearsal verified with and without `--security-dir`, and CL12 over the new map.
+
+C01 was also checked outside the suites: five scripted V1/V2 windows (active, burst, quiet, late
+page) gave byte-identical requests, decision states, flow results, verification and evidence files
+before and after the change; and the four historical captures verify with identical output.
+
+### 17.4 Not covered, and limitations
+
+- A pacing sleep interrupted at `D` (S07's second form) is not reachable on the scripted timeline:
+  the page request's own timeout keeps the LP dispatch at least `2,500 ms` before `F`. The chain
+  wait is covered instead.
+- E01 is covered by the single frozen snapshot in code, not by spies; L01's "no second read" is
+  covered by equality with the sealed window and the tamper control, not by an fs spy.
+- V03 (bundle lanes, ceilings, disabled lanes, a third entry) is implemented but exercised only
+  through genuine bundles; no resealed Stage 4b bundle with those edits is constructed.
+- In the run core the owner's `25,000 ms` drain outlasts the `10,000 ms` request timeout, so a
+  pending row at the observation snapshot arises only for a security request dispatched late
+  (overshoot); the corrected rule is exercised at the session level, not end to end.
+- Historical verification was compared without `--analysis-credentials` (no credential is read),
+  so the transaction analysis replay of captures 01-04 was not re-run.
+- In the guarded run, the `afterAll` clean-up of `cpmm-pool-observation-evidence.test.ts` (an
+  unchanged file, 8,578 temporary files) can exceed its `10,000 ms` hook limit on this machine. It
+  does so with the unchanged sources as well (same file count); all 107 tests in the file pass.
