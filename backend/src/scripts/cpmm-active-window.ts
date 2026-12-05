@@ -111,7 +111,7 @@ export const CPMM_ACTIVE_WINDOW_COMPOSITION_COMPONENT_VERSIONS: Readonly<Record<
     runCore: "d11a57a",
     composition: "ab68600",
     observationEvidence: "ab68600",
-    resultEvidence: "8cff15b",
+    resultEvidence: "624ec88",
     reconciliation: "7ab75c3",
     windowPlacement: "7ab75c3",
     paperFlowPolicy: "3570706",
@@ -140,7 +140,7 @@ export const CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_VERSIONS: Readonly<Record<str
     poolStateAdapter: "52809e6",
     requestSession: "bebe191",
     sanitizer: "573738f",
-    securityEvidence: "ab68600",
+    securityEvidence: "624ec88",
   });
 export const CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_SOURCES: Readonly<Record<string, string>> =
   Object.freeze({
