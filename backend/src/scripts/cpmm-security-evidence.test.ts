@@ -3398,6 +3398,40 @@ describe("SV verification", () => {
     expect(failed.manifestSha256).toBe(sha(readFileSync(filePath(dir, F.manifest))));
   });
 
+  it("SV17b binding export: the additive plan projection whenever integrity holds (Q §4)", async () => {
+    const { dir } = await sealed();
+    const bound = await verifyCpmmSecurityEvidenceForBinding(dir);
+    expect(Object.keys(bound).sort()).toEqual([
+      "context",
+      "ledger",
+      "manifestSha256",
+      "plan",
+      "sessionLanes",
+      "verification",
+    ]);
+    expect(bound.plan).toEqual({ target: TARGET, decisionTimeMs: D, minimumContextSlot: FLOOR });
+    expect(Object.keys(bound.plan!.target).sort()).toEqual(["candidateMint", "poolAddress"]);
+    expect(deeplyFrozen(bound.plan)).toBe(true);
+    // The plan equals the context's copy, and is present without it.
+    expect(bound.plan).toEqual({
+      target: bound.context!.target,
+      decisionTimeMs: bound.context!.decisionTimeMs,
+      minimumContextSlot: bound.context!.minimumContextSlot,
+    });
+    reseal(dir, { [F.runtimeClaims]: (d) => (d.claim.lp.code = "X") });
+    const contradicted = await verifyCpmmSecurityEvidenceForBinding(dir);
+    expect(contradicted.context).toBeNull();
+    expect(contradicted.plan).toEqual(bound.plan);
+    // Integrity failure: no plan, like the ledger and lanes.
+    const plan = readFileSync(filePath(dir, F.plan));
+    plan[5] = plan[5]! ^ 1;
+    writeFileSync(filePath(dir, F.plan), plan);
+    const failed = await verifyCpmmSecurityEvidenceForBinding(dir);
+    expect(failed.verification.integrity.status).toBe("FAILED");
+    expect(failed.plan).toBeNull();
+    expect(failed.ledger).toBeNull();
+  });
+
   it("SV18 retention says whether evidence can be re-read, never whether it is valid", async () => {
     let { dir } = await sealed({
       evidence: evidenceOf({

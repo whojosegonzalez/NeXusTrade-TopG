@@ -1100,3 +1100,20 @@ authority for what its verifier returns.
   suite passes with the amendment.
 - The only consumer is the Stage 4c ledger agreement and profile binding
   (`cpmm-security-retrieval-budget-step7-stage4c-contract.md` §9.3 and §10).
+
+## 17. Amendment for Q: additive plan projection (for review)
+
+Recorded here as the Q contract (`cpmm-combined-qualification-step7-q-contract.md` §9) proposed,
+so Stage 4b stays the authority for what its verifier returns.
+
+- `verifyCpmmSecurityEvidenceForBinding(dir)` returns one more field, `plan`:
+  `{ target: { poolAddress, candidateMint }, decisionTimeMs, minimumContextSlot }`, copied from
+  the plan the call already read and verified; nothing is read again.
+- `plan` is non-null whenever integrity is `VERIFIED`, whatever the scoped status, like `ledger`
+  and `sessionLanes`, and `null` otherwise. `context` keeps its rule; when both are present the
+  values agree.
+- Additive only: the bundle format, the sealer, every existing field, status, code and finding,
+  and `verifyCpmmSecurityEvidence(dir)` are unchanged. Test SV17b covers the field; no existing
+  Stage 4b test changed.
+- The only consumer is Q's projection (`result-evidence`), which compares the plan with the
+  result's target, `D` and cutoff slot.

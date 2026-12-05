@@ -20,6 +20,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   PaperRequestSession,
@@ -46,6 +47,11 @@ import {
   sealCpmmActiveWindowResult,
   verifyCpmmActiveWindowResult,
   checkCpmmSecurityLedgerAgreement,
+  CPMM_QUALIFICATION_CODE_CLASSES,
+  CPMM_QUALIFICATION_LP_CODE_PREFIXES,
+  classifyCpmmCombinedQualification,
+  cpmmQualificationCodeClass,
+  type CpmmQualificationProjection,
   type CpmmActiveWindowSourceRole,
   type CpmmActiveWindowVerifiedSection,
 } from "./cpmm-active-window-result-evidence.js";
@@ -1195,5 +1201,571 @@ describe("Stage 4c ledger agreement (L03-L09) from one synthetic session", () =>
         editX(lpSeq, (e) => (e.owner = "FLOW")),
       ).findings,
     ).toContain(`LEDGER_DISPATCH_MISMATCH:${lpSeq}:ownership`);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Q: the classifier over projection fixtures (every row), and the code table (Q17)
+// ---------------------------------------------------------------------------------------------
+
+describe("Q: combined qualification classifier (rows 1-16) and code table (Q17)", () => {
+  const POOL = "POOL1111111111111111111111111111111111111111";
+  const MINT = "MINT1111111111111111111111111111111111111111";
+  const D = 1_000_000;
+  const DECIDED = 990_000;
+  const CUT = 5_000;
+  type Mutable<T> = { -readonly [K in keyof T]: Mutable<T[K]> };
+  type Fixture = Mutable<CpmmQualificationProjection>;
+  const request = (seq: number, identity: string) => ({
+    seq,
+    requestedIdentity: identity,
+    jsonRpcId: seq,
+    dispatchedAtMs: DECIDED + 1_000 * seq,
+    completedAtMs: DECIDED + 1_000 * seq + 100,
+    httpStatus: 200,
+    bodyComplete: true,
+    error: null as string | null,
+  });
+  const part = (status: string, ok = true) => ({
+    status,
+    code: null as string | null,
+    ok,
+    basis: "FULL" as "FULL" | "METADATA",
+  });
+  /** A genuine-shaped projection: verified, eligible, every part ok, the context available. */
+  const base = (): Fixture => ({
+    version: 1,
+    result: {
+      manifestVersion: 3,
+      status: "VERIFIED",
+      codes: [],
+      manifestSha256: "a".repeat(64),
+      outcome: "DECIDED_PAPER_FLOW_ELIGIBLE",
+      paperOnlyFlowEligible: true,
+      paperFlowEligibleAsOfDecision: true,
+      refusals: [],
+      target: { poolAddress: POOL, candidateMint: MINT },
+      decisionTimeMs: D,
+      enumeration: { decidedAtMs: DECIDED, cutoff: { slot: CUT, retrievedAtMs: DECIDED - 500 } },
+    },
+    security: {
+      role: "PRESENT",
+      absenceReason: null,
+      check: "VERIFIED",
+      recordedManifestSha256: "b".repeat(64),
+      readManifestSha256: "b".repeat(64),
+      integrity: "VERIFIED",
+      plan: {
+        target: { poolAddress: POOL, candidateMint: MINT },
+        decisionTimeMs: D,
+        minimumContextSlot: CUT,
+      },
+      contextAvailable: true,
+      scoped: {
+        status: "ESTABLISHED",
+        reasons: [],
+        lpAndAuthoritiesSatisfied: true,
+        parts: {
+          LP: part("QUALIFIED"),
+          MINT_AUTHORITY: part("DISABLED"),
+          FREEZE_AUTHORITY: part("DISABLED"),
+          TOKEN_PROGRAM: part("SPL_TOKEN"),
+        },
+        contextSlots: { lp: CUT + 10, mint: CUT + 20 },
+      },
+      components: {
+        LP_BATCH: {
+          presence: "EXCHANGE",
+          absentReason: null,
+          response: "ORIGINAL",
+          recomputation: "REPRODUCED",
+          basis: "FULL",
+          request: request(1, POOL),
+        },
+        MINT_ACCOUNT: {
+          presence: "EXCHANGE",
+          absentReason: null,
+          response: "ORIGINAL",
+          recomputation: "REPRODUCED",
+          basis: "FULL",
+          request: request(2, MINT),
+        },
+      },
+      ownedTimingUndetermined: false,
+    },
+  });
+  const sec = (p: Fixture) => p.security!;
+  const scoped = (p: Fixture) => p.security!.scoped!;
+  const comps = (p: Fixture) => p.security!.components!;
+  const seen: string[] = [];
+  const run = (edit: (p: Fixture) => void = () => undefined) => {
+    const p = base();
+    edit(p);
+    const out = classifyCpmmCombinedQualification(p as CpmmQualificationProjection);
+    seen.push(out.status);
+    return out;
+  };
+  const brief = (edit?: (p: Fixture) => void) => {
+    const out = run(edit);
+    return { status: out.status, primaryClass: out.primaryClass, reasons: [...out.reasons] };
+  };
+  const failPart = (
+    p: Fixture,
+    name: "LP" | "MINT_AUTHORITY" | "FREEZE_AUTHORITY" | "TOKEN_PROGRAM",
+    status: string,
+    code: string | null,
+    basis: "FULL" | "METADATA" = "FULL",
+  ) => {
+    scoped(p).parts[name] = { status, code, ok: false, basis };
+    scoped(p).lpAndAuthoritiesSatisfied = false;
+  };
+
+  it("row 15: the genuine shape is REQUIREMENTS_UNDECIDED; report frozen, flags false, provenance copied", () => {
+    const out = run();
+    expect(out).toMatchObject({
+      kind: "CPMM_COMBINED_PAPER_QUALIFICATION",
+      version: 1,
+      status: "REQUIREMENTS_UNDECIDED",
+      primaryClass: "T3_OPEN",
+      reasons: ["REQUIREMENT_UNDECIDED:BUNDLER", "REQUIREMENT_UNDECIDED:RUGCHECK"],
+      provenance: {
+        eligibilityBasis: "VERIFIED_AFTER_CAPTURE",
+        answerAtDecisionTime: "NOT_AVAILABLE",
+        decisionTimeProvenanceEstablishedAfterSealing: false,
+      },
+    });
+    expect(out.flags).toEqual(CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS);
+    expect(Object.values(out.flags).every((v) => v === false)).toBe(true);
+    expect(Object.isFrozen(out) && Object.isFrozen(out.reasons) && Object.isFrozen(out.flags)).toBe(
+      true,
+    );
+    // Rows 15 and 16 alone need the context: without it the best outcome is withheld.
+    expect(brief((p) => (sec(p).contextAvailable = false))).toEqual({
+      status: "NOT_QUALIFIED",
+      primaryClass: "EVIDENCE_MISSING",
+      reasons: ["MISSING_REQUIRED_EVIDENCE:SCOPE:CONTEXT_UNAVAILABLE"],
+    });
+  });
+
+  it("rows 1-3: verification failures are NOT_EVALUABLE and never judged", () => {
+    expect(brief((p) => (p.result.manifestVersion = 2))).toEqual({
+      status: "NOT_EVALUABLE",
+      primaryClass: "VERIFICATION",
+      reasons: ["PROFILE_NOT_V3"],
+    });
+    expect(brief((p) => (p.result.status = "ANALYSIS_UNAVAILABLE"))).toMatchObject({
+      reasons: ["ANALYSIS_UNAVAILABLE"],
+    });
+    expect(
+      brief((p) => {
+        p.result.status = "SOURCE_FAILED";
+        p.result.codes = ["SECURITY_ROLE:PROFILE_LIMITS"];
+        p.result.target = null;
+        sec(p).plan!.decisionTimeMs = D + 1;
+      }),
+    ).toEqual({
+      status: "NOT_EVALUABLE",
+      primaryClass: "VERIFICATION",
+      reasons: ["RESULT_NOT_VERIFIED:SOURCE_FAILED", "SECURITY_ROLE:PROFILE_LIMITS"],
+    });
+  });
+
+  it("row 4: a PRESENT role without the fields the checks need is PROJECTION_INCOMPLETE; an ABSENT role is not", () => {
+    expect(
+      brief((p) => {
+        p.result.target = null;
+        sec(p).plan = null;
+      }),
+    ).toEqual({
+      status: "NOT_EVALUABLE",
+      primaryClass: "VERIFICATION",
+      reasons: ["PROJECTION_INCOMPLETE:plan", "PROJECTION_INCOMPLETE:target"],
+    });
+    for (const f of ["decisionTimeMs", "enumeration"] as const) {
+      expect(brief((p) => (p.result[f] = null)).reasons).toEqual([`PROJECTION_INCOMPLETE:${f}`]);
+    }
+    expect(brief((p) => (sec(p).components = null)).reasons).toEqual([
+      "PROJECTION_INCOMPLETE:components",
+    ]);
+    expect(brief((p) => (sec(p).scoped = null)).reasons).toEqual(["PROJECTION_INCOMPLETE:scoped"]);
+  });
+
+  it("row 5: cross-bundle contradictions are terminal and never token failures", () => {
+    const contra = (edit: (p: Fixture) => void) => {
+      const out = brief((p) => {
+        edit(p);
+        // A refused flow and a failing token below row 5 are not reported.
+        p.result.outcome = "DECIDED_REFUSED";
+        failPart(p, "MINT_AUTHORITY", "ACTIVE", "MINT_AUTHORITY_ACTIVE");
+      });
+      expect(out.status).toBe("CONTRADICTED");
+      expect(out.primaryClass).toBe("CROSS_BUNDLE");
+      return out.reasons;
+    };
+    expect(contra((p) => (sec(p).plan!.target.poolAddress = MINT))).toEqual([
+      "TARGET_MISMATCH:POOL",
+    ]);
+    expect(contra((p) => (sec(p).plan!.target.candidateMint = POOL))).toEqual([
+      "TARGET_MISMATCH:MINT",
+    ]);
+    expect(contra((p) => (comps(p).LP_BATCH.request!.requestedIdentity = MINT))).toEqual([
+      "TARGET_MISMATCH:LP_REQUEST",
+    ]);
+    expect(contra((p) => (comps(p).MINT_ACCOUNT.request!.requestedIdentity = POOL))).toEqual([
+      "TARGET_MISMATCH:MINT_REQUEST",
+    ]);
+    expect(contra((p) => (sec(p).plan!.decisionTimeMs = D - 1))).toEqual([
+      "DECISION_TIME_MISMATCH",
+    ]);
+    expect(contra((p) => (sec(p).plan!.minimumContextSlot = CUT - 1))).toEqual([
+      "SLOT_FLOOR_MISMATCH",
+    ]);
+    // Q08 (fixture): dispatched before the enumeration decided, or after D.
+    expect(contra((p) => (comps(p).LP_BATCH.request!.dispatchedAtMs = DECIDED - 1))).toEqual([
+      "SECURITY_DISPATCH_OUTSIDE_DECISION:LP_BATCH",
+    ]);
+    expect(contra((p) => (comps(p).MINT_ACCOUNT.request!.dispatchedAtMs = D + 1))).toEqual([
+      "SECURITY_DISPATCH_OUTSIDE_DECISION:MINT_ACCOUNT",
+    ]);
+    // The boundaries are inclusive.
+    expect(
+      brief((p) => {
+        comps(p).LP_BATCH.request!.dispatchedAtMs = DECIDED;
+        comps(p).MINT_ACCOUNT.request!.dispatchedAtMs = D;
+        comps(p).MINT_ACCOUNT.request!.completedAtMs = D;
+      }).status,
+    ).toBe("REQUIREMENTS_UNDECIDED");
+  });
+
+  it("row 6: a flow that is not eligible is FLOW_NOT_ELIGIBLE first, with every other reason beside it", () => {
+    for (const edit of [
+      (p: Fixture) => (p.result.outcome = "DECIDED_REFUSED"),
+      (p: Fixture) => (p.result.paperOnlyFlowEligible = false),
+      (p: Fixture) => (p.result.paperFlowEligibleAsOfDecision = false),
+    ]) {
+      expect(brief(edit)).toEqual({
+        status: "NOT_QUALIFIED",
+        primaryClass: "FLOW_NOT_ELIGIBLE",
+        reasons: ["FLOW_NOT_ELIGIBLE"],
+      });
+    }
+    expect(
+      brief((p) => {
+        p.result.outcome = "DECIDED_REFUSED";
+        p.result.refusals = ["STALE_DATA"];
+        comps(p).MINT_ACCOUNT = {
+          ...comps(p).MINT_ACCOUNT,
+          presence: "ABSENT",
+          absentReason: "DECLINED",
+          response: null,
+          request: null,
+        };
+      }),
+    ).toEqual({
+      status: "NOT_QUALIFIED",
+      primaryClass: "FLOW_NOT_ELIGIBLE",
+      reasons: [
+        "FLOW_NOT_ELIGIBLE",
+        "MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:DECLINED",
+        "STALE_DATA",
+      ],
+    });
+  });
+
+  it("row 7: a verified absent role is missing evidence, classified without plan, components or scoped", () => {
+    expect(
+      brief((p) => {
+        sec(p).role = "ABSENT";
+        sec(p).check = "ABSENT";
+        sec(p).absenceReason = "SECURITY_CALL_UNRESOLVED:MINT_ACCOUNT";
+        sec(p).plan = null;
+        sec(p).components = null;
+        sec(p).scoped = null;
+        sec(p).contextAvailable = false;
+      }),
+    ).toEqual({
+      status: "NOT_QUALIFIED",
+      primaryClass: "EVIDENCE_MISSING",
+      reasons: ["MISSING_REQUIRED_EVIDENCE:SECURITY_ROLE:SECURITY_CALL_UNRESOLVED:MINT_ACCOUNT"],
+    });
+  });
+
+  it("rows 8-10: absent, late, unread and withheld components are missing evidence, never row 14", () => {
+    const absent = (reason: "DECLINED" | "NOT_REQUESTED") => (p: Fixture) => {
+      comps(p).MINT_ACCOUNT = {
+        ...comps(p).MINT_ACCOUNT,
+        presence: "ABSENT",
+        absentReason: reason,
+        response: null,
+        request: null,
+      };
+      for (const n of ["MINT_AUTHORITY", "FREEZE_AUTHORITY", "TOKEN_PROGRAM"] as const) {
+        failPart(p, n, "UNAVAILABLE", "EVIDENCE_MISSING");
+      }
+    };
+    expect(brief(absent("DECLINED")).reasons).toEqual([
+      "MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:DECLINED",
+    ]);
+    expect(brief(absent("NOT_REQUESTED")).reasons).toEqual([
+      "MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:NOT_REQUESTED",
+    ]);
+    // Row 9, from the owned entry, beside a requirement code that must not be reported.
+    const late = brief((p) => {
+      const r = comps(p).MINT_ACCOUNT.request!;
+      r.completedAtMs = D + 1;
+      r.error = "REQUEST_TIMED_OUT";
+      r.bodyComplete = false;
+      failPart(p, "MINT_AUTHORITY", "ACTIVE", "MINT_AUTHORITY_ACTIVE");
+    });
+    expect(late).toEqual({
+      status: "NOT_QUALIFIED",
+      primaryClass: "EVIDENCE_MISSING",
+      reasons: [
+        "MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:BODY_NOT_READ",
+        "MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:ERROR:REQUEST_TIMED_OUT",
+        "MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:NOT_COMPLETE_BY_D",
+      ],
+    });
+    expect(brief((p) => (comps(p).LP_BATCH.request!.completedAtMs = null)).reasons).toEqual([
+      "MISSING_REQUIRED_EVIDENCE:LP_BATCH:NOT_COMPLETE_BY_D",
+    ]);
+    expect(brief((p) => failPart(p, "LP", "REFUSED", "STALE_RETRIEVAL_EVIDENCE")).reasons).toEqual([
+      "MISSING_REQUIRED_EVIDENCE:LP_BATCH:STALE_RETRIEVAL_EVIDENCE",
+    ]);
+    // Row 10.
+    for (const [response, reason] of [
+      ["WITHHELD", "BODY_WITHHELD"],
+      ["REDACTED", "BODY_WITHHELD"],
+      ["NOT_CAPTURED", "BODY_UNAVAILABLE"],
+    ] as const) {
+      expect(
+        brief((p) => {
+          comps(p).LP_BATCH.response = response;
+          comps(p).LP_BATCH.basis = "PARTIAL";
+          comps(p).LP_BATCH.recomputation = "LIMITED_BY_REDACTION";
+          scoped(p).parts.LP = null;
+          scoped(p).contextSlots.lp = null;
+          scoped(p).status = "NOT_ESTABLISHED";
+          scoped(p).reasons = ["LP_EVIDENCE_UNAVAILABLE"];
+          sec(p).contextAvailable = false;
+        }).reasons,
+      ).toEqual([`MISSING_REQUIRED_EVIDENCE:LP_BATCH:${reason}`]);
+    }
+  });
+
+  it("row 11: owned timing undetermined is missing evidence (Q16 fixture)", () => {
+    expect(
+      brief((p) => {
+        sec(p).ownedTimingUndetermined = true;
+        scoped(p).status = "NOT_ESTABLISHED";
+        scoped(p).reasons = ["TIMING_MISSING"];
+        sec(p).contextAvailable = false;
+      }).reasons,
+    ).toEqual(["MISSING_REQUIRED_EVIDENCE:TIMING_UNDETERMINED"]);
+  });
+
+  it("row 12: the cutoff slot: before the cutoff and genuinely missing; never inferred from a null slot alone", () => {
+    expect(brief((p) => (scoped(p).contextSlots.mint = CUT - 1)).reasons).toEqual([
+      "EVIDENCE_BEFORE_CUTOFF:MINT_ACCOUNT",
+    ]);
+    expect(brief((p) => (scoped(p).contextSlots.mint = CUT)).status).toBe("REQUIREMENTS_UNDECIDED");
+    expect(
+      brief((p) => {
+        scoped(p).contextSlots.lp = CUT - 1;
+        failPart(p, "LP", "REFUSED", "CONTEXT_SLOT_BELOW_MINIMUM");
+      }).reasons,
+    ).toEqual(["EVIDENCE_BEFORE_CUTOFF:LP_BATCH"]);
+    expect(
+      brief((p) => {
+        scoped(p).contextSlots.lp = null;
+        failPart(p, "LP", "REFUSED", "CONTEXT_SLOT_INVALID");
+      }).reasons,
+    ).toEqual(["MISSING_REQUIRED_EVIDENCE:LP_BATCH:CONTEXT_SLOT"]);
+    // A mint response without a slot: Stage 4a's envelope check gives CONTEXT_SLOT_INVALID.
+    expect(
+      brief((p) => {
+        scoped(p).contextSlots.mint = null;
+        for (const n of ["MINT_AUTHORITY", "FREEZE_AUTHORITY", "TOKEN_PROGRAM"] as const) {
+          failPart(p, n, "UNAVAILABLE", "CONTEXT_SLOT_INVALID");
+        }
+      }).reasons,
+    ).toEqual(["MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:CONTEXT_SLOT"]);
+    // A null slot with every part available is not by itself a missing slot.
+    expect(brief((p) => (scoped(p).contextSlots.mint = null)).status).toBe(
+      "REQUIREMENTS_UNDECIDED",
+    );
+  });
+
+  it("row 13: unusable, unclassified and unreproduced evidence", () => {
+    expect(
+      brief((p) => {
+        for (const n of ["MINT_AUTHORITY", "FREEZE_AUTHORITY", "TOKEN_PROGRAM"] as const) {
+          failPart(p, n, "UNAVAILABLE", "JSON_RPC_ERROR");
+        }
+      }).reasons,
+    ).toEqual(["EVIDENCE_UNUSABLE:MINT_ACCOUNT:JSON_RPC_ERROR"]);
+    expect(
+      brief((p) => failPart(p, "LP", "REFUSED", "LP_BINDING_MISMATCH:target")).reasons,
+    ).toEqual(["EVIDENCE_UNUSABLE:LP_BATCH:LP_BINDING_MISMATCH:target"]);
+    expect(brief((p) => failPart(p, "LP", "REFUSED", "ACCOUNT_NOT_FOUND:3")).reasons).toEqual([
+      "EVIDENCE_UNUSABLE:LP_BATCH:ACCOUNT_NOT_FOUND:3",
+    ]);
+    expect(brief((p) => failPart(p, "LP", "REFUSED", "SOMETHING_NEW")).reasons).toEqual([
+      "EVIDENCE_UNUSABLE:LP_BATCH:UNCLASSIFIED:SOMETHING_NEW",
+    ]);
+    expect(brief((p) => failPart(p, "TOKEN_PROGRAM", "ODD", null)).reasons).toEqual([
+      "EVIDENCE_UNUSABLE:TOKEN_PROGRAM:UNCLASSIFIED:ODD",
+    ]);
+    expect(brief((p) => (comps(p).LP_BATCH.recomputation = "NO_RECORDED_RESULT")).reasons).toEqual([
+      "MISSING_REQUIRED_EVIDENCE:LP_BATCH:NO_RECORDED_RESULT",
+    ]);
+    expect(
+      brief((p) => {
+        scoped(p).status = "NOT_ESTABLISHED";
+        scoped(p).reasons = ["MISSING_EVIDENCE", "TIMING_MISSING"];
+        sec(p).contextAvailable = false;
+      }).reasons,
+    ).toEqual(["MISSING_REQUIRED_EVIDENCE:SCOPE:MISSING_EVIDENCE"]);
+  });
+
+  it("row 14 and §6.4: ACTIVE is a requirement failure, OMITTED missing evidence, MALFORMED unusable", () => {
+    expect(brief((p) => failPart(p, "MINT_AUTHORITY", "ACTIVE", "MINT_AUTHORITY_ACTIVE"))).toEqual({
+      status: "NOT_QUALIFIED",
+      primaryClass: "REQUIREMENT_FAILED",
+      reasons: ["REQUIREMENT_FAILED:MINT_AUTHORITY:MINT_AUTHORITY_ACTIVE"],
+    });
+    expect(
+      brief((p) => failPart(p, "FREEZE_AUTHORITY", "OMITTED", "FREEZE_AUTHORITY_OMITTED")),
+    ).toEqual({
+      status: "NOT_QUALIFIED",
+      primaryClass: "EVIDENCE_MISSING",
+      reasons: ["MISSING_REQUIRED_EVIDENCE:FREEZE_AUTHORITY:FREEZE_AUTHORITY_OMITTED"],
+    });
+    expect(
+      brief((p) => failPart(p, "FREEZE_AUTHORITY", "MALFORMED", "FREEZE_AUTHORITY_MALFORMED")),
+    ).toEqual({
+      status: "NOT_QUALIFIED",
+      primaryClass: "EVIDENCE_MISSING",
+      reasons: ["EVIDENCE_UNUSABLE:FREEZE_AUTHORITY:FREEZE_AUTHORITY_MALFORMED"],
+    });
+    // A sibling part's missing evidence suppresses the component's negatives (rows 8-13 exclude 14).
+    expect(
+      brief((p) => {
+        failPart(p, "MINT_AUTHORITY", "ACTIVE", "MINT_AUTHORITY_ACTIVE");
+        failPart(p, "FREEZE_AUTHORITY", "OMITTED", "FREEZE_AUTHORITY_OMITTED");
+      }).reasons,
+    ).toEqual(["MISSING_REQUIRED_EVIDENCE:FREEZE_AUTHORITY:FREEZE_AUTHORITY_OMITTED"]);
+    // LP below threshold, a token program, and a negative on a metadata basis (not established).
+    expect(brief((p) => failPart(p, "LP", "BELOW_THRESHOLD", null)).reasons).toEqual([
+      "REQUIREMENT_FAILED:LP:BELOW_THRESHOLD",
+    ]);
+    expect(
+      brief((p) => failPart(p, "TOKEN_PROGRAM", "UNSUPPORTED", "UNSUPPORTED_TOKEN_PROGRAM"))
+        .reasons,
+    ).toEqual(["REQUIREMENT_FAILED:TOKEN_PROGRAM:UNSUPPORTED_TOKEN_PROGRAM"]);
+    expect(
+      brief((p) => failPart(p, "LP", "REFUSED", "LP_DECIMALS_MISMATCH", "METADATA")).reasons,
+    ).toEqual(["MISSING_REQUIRED_EVIDENCE:LP_BATCH:METADATA"]);
+    // An LP failure beside an incomplete mint component, the context null.
+    expect(
+      brief((p) => {
+        failPart(p, "LP", "REFUSED", "LP_DECIMALS_MISMATCH");
+        comps(p).MINT_ACCOUNT.request!.completedAtMs = D + 5;
+        scoped(p).status = "NOT_ESTABLISHED";
+        scoped(p).reasons = ["COMPONENT_NOT_REPRODUCED"];
+        sec(p).contextAvailable = false;
+      }),
+    ).toEqual({
+      status: "NOT_QUALIFIED",
+      primaryClass: "EVIDENCE_MISSING",
+      reasons: [
+        "MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:NOT_COMPLETE_BY_D",
+        "REQUIREMENT_FAILED:LP:LP_DECIMALS_MISMATCH",
+      ],
+    });
+  });
+
+  it("row 16: QUALIFIED is never produced", () => {
+    expect(seen.length).toBeGreaterThan(30);
+    expect(seen).not.toContain("QUALIFIED");
+  });
+
+  it("Q17: the code table equals the Stage 4a code set derived from the sources", () => {
+    const src = (rel: string) =>
+      readFileSync(
+        path.join(path.dirname(fileURLToPath(import.meta.url)), "..", ...rel.split("/")),
+        "utf8",
+      );
+    const union = (text: string, name: string): string[] => {
+      const m = new RegExp(`type ${name} =([^;]*);`).exec(text);
+      if (m === null) throw new Error(`union ${name} not found`);
+      return [...m[1]!.matchAll(/"([A-Z0-9_]+)"/g)].map((x) => x[1]!);
+    };
+    const lpText = src("candidate-scanner/RaydiumCpmmLpEvidence.ts");
+    const ctxText = src("candidate-scanner/CpmmPaperSecurityContext.ts");
+    const mintText = src("candidate-scanner/PaperCandidateSecurityContext.ts");
+    const parserText = src("providers/solana-rpc/SolanaRpcMintAccountParser.ts");
+    const all = (text: string, re: RegExp) => [...text.matchAll(re)].map((x) => x[1]!);
+
+    // LP: every literal refusal, and every templated refusal by its prefix.
+    const lpExact = new Set([
+      ...all(lpText, /(?:refuse|fail)\(\s*"([A-Z0-9_]+)"/g),
+      ...all(lpText, /withFacts\("REFUSED", "([A-Z0-9_]+)"\)/g),
+      ...all(lpText, /\? null : "([A-Z0-9_]+)"/g),
+      ...all(lpText, /refuse\(\s*[^()]*?\? "([A-Z0-9_]+)" : "[A-Z0-9_]+"/g),
+      ...all(lpText, /refuse\(\s*[^()]*?\? "[A-Z0-9_]+" : "([A-Z0-9_]+)"/g),
+      ...all(lpText, /Object\.freeze\(\["([A-Z0-9_]+)"\]\)/g),
+      ...union(lpText, "CpmmEvaluationInputCode"),
+      ...union(ctxText, "LpInputClass").filter((c) => c !== "RAW"),
+      "NOT_EVALUATED",
+    ]);
+    const lpPrefixes = new Set([
+      ...all(lpText, /(?:refuse|fail)\(\s*`([A-Z0-9_]+:)\$\{/g),
+      ...all(lpText, /return `([A-Z0-9_]+:)\$\{/g),
+      ...all(lpText, /(?:refuse|fail)\(\s*"([A-Z0-9_]+:)[A-Z0-9_]+"/g),
+      ...all(lpText, /push\(`([A-Z0-9_]+:)\$\{/g),
+    ]);
+    expect(lpExact.size).toBeGreaterThan(35);
+    expect([...lpExact].sort()).toEqual(
+      Object.keys(CPMM_QUALIFICATION_CODE_CLASSES.LP_BATCH).sort(),
+    );
+    expect([...lpPrefixes].sort()).toEqual([...CPMM_QUALIFICATION_LP_CODE_PREFIXES].sort());
+
+    // Mint parts: the unavailable reasons, then the authority and token-program codes.
+    const authority = /readonly status: ("DISABLED"[^;]*);/.exec(ctxText);
+    expect(authority).not.toBeNull();
+    const statuses = all(authority![1]!, /"([A-Z]+)"/g).filter((x) => x !== "DISABLED");
+    const mintExpected = new Set([
+      ...union(ctxText, "CpmmComponentTimingCode"),
+      ...union(ctxText, "CpmmContextFailureCode"),
+      ...union(mintText, "PaperTokenEvidenceUnavailableReason"),
+      ...union(mintText, "PaperMintAccountEnvelopeFailure"),
+      ...union(parserText, "SolanaRpcMintParseFailureCategory"),
+      ...all(mintText, /unavailable\("([A-Z0-9_]+)"\)/g),
+      ...["MINT", "FREEZE"].flatMap((k) => statuses.map((st) => `${k}_AUTHORITY_${st}`)),
+      ...all(ctxText, /splToken \? null : "([A-Z0-9_]+)"/g),
+    ]);
+    expect(mintExpected).toContain("RAW_PARSED_INFO_UNAVAILABLE");
+    expect(mintExpected).toContain("UNSUPPORTED_TOKEN_PROGRAM");
+    expect(mintExpected).toContain("CONTEXT_SLOT_INVALID");
+    expect([...mintExpected].sort()).toEqual(
+      Object.keys(CPMM_QUALIFICATION_CODE_CLASSES.MINT_ACCOUNT).sort(),
+    );
+
+    // The classes the review fixed.
+    expect(cpmmQualificationCodeClass("MINT_ACCOUNT", "MINT_AUTHORITY_ACTIVE")).toBe("REQUIREMENT");
+    expect(cpmmQualificationCodeClass("MINT_ACCOUNT", "FREEZE_AUTHORITY_OMITTED")).toBe("MISSING");
+    expect(cpmmQualificationCodeClass("MINT_ACCOUNT", "FREEZE_AUTHORITY_MALFORMED")).toBe(
+      "UNUSABLE",
+    );
+    expect(cpmmQualificationCodeClass("MINT_ACCOUNT", "CONTEXT_SLOT_INVALID")).toBe("SLOT_MISSING");
+    expect(cpmmQualificationCodeClass("LP_BATCH", "CONTEXT_SLOT_INVALID")).toBe("SLOT_MISSING");
+    expect(cpmmQualificationCodeClass("LP_BATCH", "CONTEXT_SLOT_BELOW_MINIMUM")).toBe(
+      "SLOT_BEFORE_CUTOFF",
+    );
+    expect(cpmmQualificationCodeClass("LP_BATCH", "LP_BINDING_MISMATCH:target")).toBe("UNUSABLE");
+    expect(cpmmQualificationCodeClass("MINT_ACCOUNT", "LP_BINDING_MISMATCH:target")).toBeNull();
+    expect(cpmmQualificationCodeClass("LP_BATCH", "NOT_A_CODE")).toBeNull();
+    expect(Object.isFrozen(CPMM_QUALIFICATION_CODE_CLASSES.LP_BATCH)).toBe(true);
   });
 });

@@ -606,6 +606,7 @@ export function cpmmActiveWindowVerifyReport(
   v: CpmmActiveWindowResultVerification | CpmmActiveWindowResultSecurityVerification,
 ) {
   const security = "security" in v ? v.security : null;
+  const qualification = "qualification" in v ? v.qualification : null;
   const s = v.recomputed;
   const outcome = projectOutcome(v.outcome, SEALED_OUTCOMES);
   const overallVerified =
@@ -662,6 +663,16 @@ export function cpmmActiveWindowVerifyReport(
             ledgerAgreement: security.ledgerAgreement?.status ?? NOT_AVAILABLE,
             scoped:
               (security.stage4b?.scoped as Record<string, unknown> | undefined) ?? NOT_AVAILABLE,
+          },
+        }),
+    // Q: version 3 results only; computed on verification, never sealed, never QUALIFIED.
+    ...(qualification === null
+      ? {}
+      : {
+          qualification: {
+            status: qualification.status,
+            primaryClass: qualification.primaryClass,
+            reasons: [...qualification.reasons],
           },
         }),
     eligibilityBasis: "VERIFIED_AFTER_CAPTURE",
@@ -844,6 +855,11 @@ async function runVerify(
   if (v.security !== null) {
     log(
       `[VERIFY] Security role: ${v.security.status}; findings: ${v.security.findings.length ? v.security.findings.join(", ") : "none"}; ledger agreement: ${v.security.ledgerAgreement?.status ?? NOT_AVAILABLE}`,
+    );
+  }
+  if (v.qualification !== null) {
+    log(
+      `[VERIFY] Qualification: ${v.qualification.status}; class: ${v.qualification.primaryClass ?? "none"}; reasons: ${v.qualification.reasons.length ? v.qualification.reasons.join(", ") : "none"} (computed on verification; never sealed)`,
     );
   }
   log(

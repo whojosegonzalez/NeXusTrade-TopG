@@ -30,7 +30,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PublicKey } from "@solana/web3.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { encodeBase58 } from "../providers/solana-rpc/SolanaRpcMintAccountParser.js";
+import {
+  TOKEN_2022_PROGRAM_ID as TOKEN_2022,
+  encodeBase58,
+} from "../providers/solana-rpc/SolanaRpcMintAccountParser.js";
 import {
   FIXTURE_CPMM_POOL_ADDRESS,
   FIXTURE_CPMM_TOKEN_0_VAULT,
@@ -113,6 +116,8 @@ import {
   verifyCpmmActiveWindowResult,
   verifyCpmmActiveWindowResultWithSecurity,
   type CpmmActiveWindowSourceRole,
+  classifyCpmmCombinedQualification,
+  type CpmmCombinedQualification,
 } from "./cpmm-active-window-result-evidence.js";
 
 // ---------------------------------------------------------------------------------------------
@@ -2231,7 +2236,11 @@ interface SecurityScript {
   /** Virtual-ms delay before the response (null: never answered; the session's timeout ends it). */
   lpDelayMs?: number | null;
   mintDelayMs?: number | null;
-  mintResponse?: () => Response;
+  mintResponse?: (req: RpcRequest) => Response;
+  /** The LP batch's context slot (`null`: no `context.slot`); default S_C + 10. */
+  lpSlot?: number | null;
+  /** The LP mint decimals the pool records; default 9 (the LP mint account's). */
+  lpPoolDecimals?: number;
 }
 let LP_MINT = "";
 function lpMintAccountBytes(supply: bigint): Buffer {
@@ -2244,7 +2253,11 @@ function lpMintAccountBytes(supply: bigint): Buffer {
   return bytes;
 }
 /** [SYNTHETIC] the LP batch: the pool (with the derived LP mint), both vaults and the LP mint. */
-function securityLpResponse(req: RpcRequest): Response {
+function securityLpResponse(
+  req: RpcRequest,
+  slot: number | null = S_C + 10,
+  lpPoolDecimals = 9,
+): Response {
   const pool = createAuthoritativeRaydiumCpmmBuffer({
     authBump: CANONICAL_CPMM_AUTH_BUMP,
     token0MintBase58: CANDIDATE,
@@ -2255,7 +2268,7 @@ function securityLpResponse(req: RpcRequest): Response {
     creatorFeeOn: 0,
     enableCreatorFee: false,
     lpMintBase58: LP_MINT,
-    lpMintDecimals: 9,
+    lpMintDecimals: lpPoolDecimals,
     lpSupply: 1_000_100n,
   });
   const account = (data: Buffer, owner: string) => ({
@@ -2269,7 +2282,7 @@ function securityLpResponse(req: RpcRequest): Response {
     jsonrpc: "2.0",
     id: req.id,
     result: {
-      context: { slot: S_C + 10 },
+      context: slot === null ? {} : { slot },
       value: [
         account(pool, RAYDIUM_CPMM_PROGRAM_ID),
         account(ACCOUNTS[1]!.data, SPL_TOKEN_PROGRAM_ID),
@@ -2289,14 +2302,16 @@ const securityRpc =
     };
     const keys = req.params[0];
     if (req.method === "getMultipleAccounts" && Array.isArray(keys) && keys.length === 4) {
-      return answer(o.lpDelayMs, () => securityLpResponse(req));
+      return answer(o.lpDelayMs, () =>
+        securityLpResponse(req, o.lpSlot === undefined ? S_C + 10 : o.lpSlot, o.lpPoolDecimals),
+      );
     }
     if (req.method === "getAccountInfo") {
       return answer(
         o.mintDelayMs,
-        o.mintResponse ??
-          (() =>
-            Response.json({ ...syntheticMintAccountResponse({ slot: S_C + 20 }), id: req.id })),
+        o.mintResponse === undefined
+          ? () => Response.json({ ...syntheticMintAccountResponse({ slot: S_C + 20 }), id: req.id })
+          : () => o.mintResponse!(req),
       );
     }
     return undefined;
@@ -2986,4 +3001,746 @@ describe("Stage 4c: V3 security retrieval in the composition (S, W, F, E, V)", (
     expect(r.resultBundle!.verification!.status).toBe("VERIFIED");
     void h;
   });
+});
+
+describe("Q: combined paper qualification on verification (Q01-Q16)", () => {
+  beforeAll(async () => {
+    const [pda] = await PublicKey.findProgramAddress(
+      [Buffer.from(CPMM_LP_MINT_SEED_PINNED), new PublicKey(FIXTURE_CPMM_POOL_ADDRESS).toBytes()],
+      new PublicKey(RAYDIUM_CPMM_PROGRAM_ID),
+    );
+    LP_MINT = pda.toBase58();
+  });
+  const S = CPMM_SECURITY_EVIDENCE_FILES;
+  const f = CPMM_ACTIVE_WINDOW_RESULT_FILES;
+  const q = (v: { qualification: CpmmCombinedQualification | null }) => v.qualification!;
+  const brief = (v: { qualification: CpmmCombinedQualification | null }) => ({
+    status: v.qualification?.status,
+    primaryClass: v.qualification?.primaryClass,
+    reasons: v.qualification?.reasons,
+  });
+
+  /** A copy of the genuine bundle with edited files, rehashed into its report and manifest. */
+  const resealFiles = (
+    h: Harness,
+    r: CpmmActiveWindowCompositionResult,
+    edit: (
+      dir: string,
+      read: (rel: string) => Doc,
+      write: (rel: string, d: unknown) => void,
+    ) => void,
+  ) => {
+    const src = securityDirOf(h, r)!;
+    const dir = path.join(freshRoot(), path.basename(src));
+    cpSync(src, dir, { recursive: true });
+    const write = (rel: string, doc: unknown) =>
+      writeFileSync(
+        path.join(dir, ...rel.split("/")),
+        `${JSON.stringify(doc, null, 2)}
+`,
+      );
+    edit(dir, (rel) => readJson(dir, rel), write);
+    const entry = (rel: string) => {
+      const data = readFileSync(path.join(dir, ...rel.split("/")));
+      return { path: rel, bytes: data.length, sha256: sha(data) };
+    };
+    for (const rel of [S.report, S.manifest]) {
+      const doc = readJson(dir, rel);
+      doc.files = (doc.files as { path: string }[]).map((x) => entry(x.path));
+      write(rel, doc);
+    }
+    return dir;
+  };
+  /** The result rebound to a resealed bundle (both role digests), verified through Q. */
+  const rebound = async (h: Harness, r: CpmmActiveWindowCompositionResult, securityDir: string) => {
+    const bound = await verifyCpmmSecurityEvidenceForBinding(securityDir);
+    const digest = bound.manifestSha256!;
+    const once = tamper(resultDir(r), f.manifest, (m) => (m.security.manifestSha256 = digest));
+    const twice = tamper(once, f.lifecycle, (l) => (l.security.role.manifestSha256 = digest));
+    const out = await verifyCpmmActiveWindowResultWithSecurity(twice, {
+      sources: sourcesOf(h, r),
+      analysisSecrets: ANALYSIS,
+      securityDir,
+    });
+    return { bound, out };
+  };
+  /** Reseals a plan edit, then rewrites the runtime claim to the verifier's own recomputation. */
+  const resealPlan = async (
+    h: Harness,
+    r: CpmmActiveWindowCompositionResult,
+    editPlan: (plan: Doc) => void,
+    withClaims = true,
+  ) => {
+    const first = resealFiles(h, r, (_d, read, write) => {
+      const plan = read(S.plan);
+      editPlan(plan);
+      write(S.plan, plan);
+    });
+    if (!withClaims) return first;
+    const recomputed = (await verifyCpmmSecurityEvidenceForBinding(first)).verification
+      .recomputation.recomputed;
+    return resealFiles(h, r, (_d, read, write) => {
+      const plan = read(S.plan);
+      editPlan(plan);
+      write(S.plan, plan);
+      const claims = read(S.runtimeClaims);
+      claims.claim = recomputed;
+      write(S.runtimeClaims, claims);
+    });
+  };
+
+  const mint =
+    (
+      extra: Record<string, unknown>,
+      opts: Parameters<typeof syntheticMintAccountResponse>[0] = {},
+    ) =>
+    (req: RpcRequest) =>
+      Response.json({
+        ...syntheticMintAccountResponse({ slot: S_C + 20, ...opts }),
+        ...extra,
+        id: req.id,
+      });
+  const runQ = async (s: Scenario) => {
+    const x = await compose(s);
+    return { ...x, v: await verifyV3(x.h, x.r) };
+  };
+  const UNDECIDED = ["REQUIREMENT_UNDECIDED:BUNDLER", "REQUIREMENT_UNDECIDED:RUGCHECK"];
+  const R_OF = (r: CpmmActiveWindowCompositionResult) =>
+    r.decision.state!.enumeration.cutoff as unknown as { retrievedAtMs: number; slot: number };
+  const ALL_FALSE = (x: CpmmCombinedQualification) =>
+    Object.values(x.flags).every((flag) => flag === false);
+
+  let genuine: { h: Harness; r: CpmmActiveWindowCompositionResult };
+  beforeAll(async () => {
+    genuine = await compose(v3());
+  });
+
+  it("Q01: a genuine V3 run is REQUIREMENTS_UNDECIDED (T3 open); the projection binds the same pass; nothing else changes", async () => {
+    const { h, r } = genuine;
+    const v = await verifyV3(h, r);
+    expect(v).toMatchObject({
+      status: "VERIFIED",
+      codes: [],
+      outcome: "DECIDED_PAPER_FLOW_ELIGIBLE",
+    });
+    expect(v.security).toMatchObject({ status: "VERIFIED", findings: [] });
+    const x = q(v);
+    expect(brief(v)).toEqual({
+      status: "REQUIREMENTS_UNDECIDED",
+      primaryClass: "T3_OPEN",
+      reasons: UNDECIDED,
+    });
+    expect(x.kind).toBe("CPMM_COMBINED_PAPER_QUALIFICATION");
+    expect(x.version).toBe(1);
+    expect(ALL_FALSE(x)).toBe(true);
+    expect(x.provenance).toEqual({
+      eligibilityBasis: "VERIFIED_AFTER_CAPTURE",
+      answerAtDecisionTime: "NOT_AVAILABLE",
+      decisionTimeProvenanceEstablishedAfterSealing: false,
+    });
+    // The projection is the same pass's values: the result's target, D and cutoff, and the plan.
+    const p = x.projection!;
+    const D = r.decision.decisionTimeMs!;
+    const cutoff = R_OF(r);
+    expect(p.result).toMatchObject({
+      manifestVersion: 3,
+      status: "VERIFIED",
+      manifestSha256: v.manifestSha256,
+      paperOnlyFlowEligible: true,
+      paperFlowEligibleAsOfDecision: true,
+      target: { poolAddress: FIXTURE_CPMM_POOL_ADDRESS, candidateMint: CANDIDATE },
+      decisionTimeMs: D,
+      enumeration: { cutoff: { slot: cutoff.slot, retrievedAtMs: cutoff.retrievedAtMs } },
+    });
+    const bound = await verifyCpmmSecurityEvidenceForBinding(securityDirOf(h, r)!);
+    expect(p.security).toMatchObject({
+      role: "PRESENT",
+      check: "VERIFIED",
+      recordedManifestSha256: bound.manifestSha256,
+      readManifestSha256: bound.manifestSha256,
+      integrity: "VERIFIED",
+      plan: bound.plan,
+      contextAvailable: true,
+      ownedTimingUndetermined: false,
+    });
+    expect(p.security!.plan).toEqual({
+      target: { poolAddress: FIXTURE_CPMM_POOL_ADDRESS, candidateMint: CANDIDATE },
+      decisionTimeMs: D,
+      minimumContextSlot: cutoff.slot,
+    });
+    expect(p.security!.scoped!.contextSlots).toEqual({ lp: S_C + 10, mint: S_C + 20 });
+    expect(p.security!.components!.LP_BATCH.request!.requestedIdentity).toBe(
+      FIXTURE_CPMM_POOL_ADDRESS,
+    );
+    expect(p.security!.components!.MINT_ACCOUNT.request!.requestedIdentity).toBe(CANDIDATE);
+    // The composition's own after-seal verification carries the same report; no file holds it.
+    expect((r.resultBundle!.verification as typeof v).qualification).toEqual(x);
+    expect(r.paperOnlyFlowEligible).toBe(true);
+  }, 300_000);
+
+  it("Q02: V1 and V2 results carry no qualification; the async verifier adds only `qualification: null`", async () => {
+    const versions: unknown[] = [];
+    for (const over of [{}, { limits: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2 }]) {
+      const { h, r } = await compose({ ...ACTIVE, over });
+      versions.push(readJson(resultDir(r), f.manifest).version);
+      const sync = verifyResult(h, r);
+      expect("qualification" in sync).toBe(false);
+      const full = await verifyCpmmActiveWindowResultWithSecurity(resultDir(r), {
+        sources: sourcesOf(h, r),
+        analysisSecrets: ANALYSIS,
+      });
+      expect(full).toEqual({ ...sync, security: null, qualification: null });
+    }
+    expect(versions.every((x) => x === 1 || x === 2)).toBe(true);
+  }, 300_000);
+
+  it("Q03: verified without analysis credentials is NOT_EVALUABLE ANALYSIS_UNAVAILABLE", async () => {
+    const { h, r } = genuine;
+    const v = await verifyCpmmActiveWindowResultWithSecurity(resultDir(r), {
+      sources: sourcesOf(h, r),
+      securityDir: securityDirOf(h, r)!,
+    });
+    expect(v.status).toBe("ANALYSIS_UNAVAILABLE");
+    expect(brief(v)).toEqual({
+      status: "NOT_EVALUABLE",
+      primaryClass: "VERIFICATION",
+      reasons: ["ANALYSIS_UNAVAILABLE"],
+    });
+  }, 300_000);
+
+  it("Q04: every Stage 4c role failure and a missing security directory are NOT_EVALUABLE, never a judgement", async () => {
+    const { h, r } = genuine;
+    const securityDir = securityDirOf(h, r)!;
+    const outs = [
+      await verifyCpmmActiveWindowResultWithSecurity(resultDir(r), {
+        sources: sourcesOf(h, r),
+        analysisSecrets: ANALYSIS,
+      }),
+    ];
+    for (const edit of [
+      (l: Doc) => (l.profile.limits.session.maxHttpAttempts = 33),
+      (l: Doc) => (l.profile.label = PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2_LABEL),
+    ]) {
+      outs.push(
+        await verifyCpmmActiveWindowResultWithSecurity(tamper(resultDir(r), f.lifecycle, edit), {
+          sources: sourcesOf(h, r),
+          analysisSecrets: ANALYSIS,
+          securityDir,
+        }),
+      );
+    }
+    const once = tamper(
+      resultDir(r),
+      f.manifest,
+      (m) => (m.security.manifestSha256 = "0".repeat(64)),
+    );
+    const twice = tamper(
+      once,
+      f.lifecycle,
+      (l) => (l.security.role.manifestSha256 = "0".repeat(64)),
+    );
+    outs.push(
+      await verifyCpmmActiveWindowResultWithSecurity(twice, {
+        sources: sourcesOf(h, r),
+        analysisSecrets: ANALYSIS,
+        securityDir,
+      }),
+    );
+    // A ledger with a disabled lane used (Stage 4c V03), resealed and rebound.
+    const lane = resealFiles(h, r, (_d, read, write) => {
+      const ledger = read(S.ledger);
+      const entries = ledger.entries as Doc[];
+      const at = Math.max(...entries.map((e) => Math.max(e.dispatchedAtMs, e.completedAtMs ?? 0)));
+      entries.push({
+        ownership: "UNRELATED",
+        seq: entries.length + 1,
+        lane: "RUGCHECK",
+        owner: "FLOW",
+        purpose: "FLOW_PROBE",
+        dispatchedAtMs: at + 2_500,
+        completedAtMs: at + 2_600,
+      });
+      ledger.endLength = entries.length;
+      const tally = (key: string) => {
+        const out: Record<string, number> = {};
+        for (const e of entries) out[e[key]] = (out[e[key]] ?? 0) + 1;
+        return out;
+      };
+      ledger.counts = {
+        byLane: tally("lane"),
+        byOwner: tally("owner"),
+        byPurpose: tally("purpose"),
+      };
+      write(S.ledger, ledger);
+    });
+    outs.push((await rebound(h, r, lane)).out);
+    for (const out of outs) {
+      expect(out.status).not.toBe("VERIFIED");
+      expect(q(out).status, JSON.stringify(out.codes)).toBe("NOT_EVALUABLE");
+      expect(q(out).primaryClass).toBe("VERIFICATION");
+      expect(q(out).reasons).toEqual([`RESULT_NOT_VERIFIED:${out.status}`, ...out.codes].sort());
+      expect(ALL_FALSE(q(out))).toBe(true);
+    }
+    expect(outs[0]!.codes).toEqual(["SOURCE_MISSING:SECURITY"]);
+    expect(outs.at(-1)!.codes).toContain("SECURITY_ROLE:DISABLED_LANE:RUGCHECK");
+  }, 300_000);
+
+  it("Q05: a resealed plan naming another pool or mint is CONTRADICTED; without the claims it stops upstream (row 3)", async () => {
+    const { h, r } = genuine;
+    const pool = await rebound(
+      h,
+      r,
+      await resealPlan(h, r, (p) => (p.target.poolAddress = CANDIDATE)),
+    );
+    expect(pool.bound.verification.integrity.status).toBe("VERIFIED");
+    expect(pool.bound.verification.recomputation.status).toBe("REPRODUCED");
+    expect(pool.out).toMatchObject({ status: "VERIFIED", codes: [] });
+    expect(brief(pool.out)).toEqual({
+      status: "CONTRADICTED",
+      primaryClass: "CROSS_BUNDLE",
+      reasons: ["TARGET_MISMATCH:POOL"],
+    });
+    const mintX = await rebound(
+      h,
+      r,
+      await resealPlan(h, r, (p) => (p.target.candidateMint = WSOL_MINT)),
+    );
+    expect(mintX.out).toMatchObject({ status: "VERIFIED", codes: [] });
+    expect(brief(mintX.out)).toEqual({
+      status: "CONTRADICTED",
+      primaryClass: "CROSS_BUNDLE",
+      reasons: ["TARGET_MISMATCH:MINT"],
+    });
+    const stale = await rebound(
+      h,
+      r,
+      await resealPlan(h, r, (p) => (p.target.poolAddress = CANDIDATE), false),
+    );
+    expect(stale.out.codes).toEqual(["SECURITY_ROLE:STAGE4B_RECOMPUTATION_MISMATCH"]);
+    expect(brief(stale.out)).toMatchObject({
+      status: "NOT_EVALUABLE",
+      primaryClass: "VERIFICATION",
+    });
+  }, 300_000);
+
+  it("Q06: a resealed plan D one millisecond earlier or later is CONTRADICTED DECISION_TIME_MISMATCH", async () => {
+    const { h, r } = genuine;
+    for (const delta of [-1, 1]) {
+      const { bound, out } = await rebound(
+        h,
+        r,
+        await resealPlan(h, r, (p) => (p.decisionTimeMs += delta)),
+      );
+      expect(bound.plan!.decisionTimeMs).toBe(r.decision.decisionTimeMs! + delta);
+      expect(out).toMatchObject({ status: "VERIFIED", codes: [] });
+      expect(brief(out)).toEqual({
+        status: "CONTRADICTED",
+        primaryClass: "CROSS_BUNDLE",
+        reasons: ["DECISION_TIME_MISMATCH"],
+      });
+    }
+  }, 300_000);
+
+  it("Q07: the cutoff slot: floor mismatch, slots below the cutoff, and missing slots", async () => {
+    const { h, r } = genuine;
+    // (a) The plan floor one slot lower, with the LP request body and claims resealed to match.
+    const lower = (read: (rel: string) => Doc, write: (rel: string, d: unknown) => void) => {
+      const plan = read(S.plan);
+      plan.minimumContextSlot -= 1;
+      write(S.plan, plan);
+      const x = read(S.exchanges.LP_BATCH);
+      const body = x.request.body;
+      const parsed = JSON.parse(body.stored);
+      parsed.params[1].minContextSlot = plan.minimumContextSlot;
+      const text = JSON.stringify(parsed);
+      Object.assign(body, {
+        stored: text,
+        storedBytes: Buffer.byteLength(text),
+        storedSha256: sha(text),
+        originalBytes: Buffer.byteLength(text),
+        originalSha256: sha(text),
+      });
+      write(S.exchanges.LP_BATCH, x);
+    };
+    const first = resealFiles(h, r, (_d, read, write) => lower(read, write));
+    const claim = (await verifyCpmmSecurityEvidenceForBinding(first)).verification.recomputation
+      .recomputed;
+    const floor = await rebound(
+      h,
+      r,
+      resealFiles(h, r, (_d, read, write) => {
+        lower(read, write);
+        const claims = read(S.runtimeClaims);
+        claims.claim = claim;
+        write(S.runtimeClaims, claims);
+      }),
+    );
+    expect(floor.out).toMatchObject({ status: "VERIFIED", codes: [] });
+    expect(brief(floor.out)).toEqual({
+      status: "CONTRADICTED",
+      primaryClass: "CROSS_BUNDLE",
+      reasons: ["SLOT_FLOOR_MISMATCH"],
+    });
+    // The plan floor alone: Stage 4b regenerates the LP body from the plan floor (row 3).
+    const planOnly = await rebound(
+      h,
+      r,
+      await resealPlan(h, r, (p) => (p.minimumContextSlot -= 1), false),
+    );
+    expect(q(planOnly.out).status).toBe("NOT_EVALUABLE");
+    // (b)-(e) Scripted responses through real runs.
+    const cases: [SecurityScript, string[], Doc][] = [
+      [
+        { mintResponse: mint({}, { slot: S_C - 5 }) },
+        ["EVIDENCE_BEFORE_CUTOFF:MINT_ACCOUNT"],
+        { lp: S_C + 10, mint: S_C - 5 },
+      ],
+      [{ lpSlot: S_C - 5 }, ["EVIDENCE_BEFORE_CUTOFF:LP_BATCH"], { lp: S_C - 5, mint: S_C + 20 }],
+      [
+        {
+          mintResponse: (req: RpcRequest) => {
+            const body = syntheticMintAccountResponse({ slot: S_C + 20 }) as Doc;
+            delete body.result.context.slot;
+            return Response.json({ ...body, id: req.id });
+          },
+        },
+        ["MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:CONTEXT_SLOT"],
+        { lp: S_C + 10, mint: null },
+      ],
+      [
+        { lpSlot: null },
+        ["MISSING_REQUIRED_EVIDENCE:LP_BATCH:CONTEXT_SLOT"],
+        { lp: null, mint: S_C + 20 },
+      ],
+    ];
+    for (const [script, reasons, slots] of cases) {
+      const { v } = await runQ(v3({}, script));
+      expect(v).toMatchObject({ status: "VERIFIED", codes: [] });
+      expect(brief(v), JSON.stringify(script)).toEqual({
+        status: "NOT_QUALIFIED",
+        primaryClass: "EVIDENCE_MISSING",
+        reasons,
+      });
+      expect(q(v).projection!.security!.scoped!.contextSlots).toEqual(slots);
+    }
+  }, 300_000);
+
+  it("Q07(d): a mint response without context.slot is CONTEXT_SLOT_INVALID in Stage 4a, never inferred from null provenance", async () => {
+    const { v } = await runQ(
+      v3(
+        {},
+        {
+          mintResponse: (req: RpcRequest) => {
+            const body = syntheticMintAccountResponse({ slot: S_C + 20 }) as Doc;
+            delete body.result.context.slot;
+            return Response.json({ ...body, id: req.id });
+          },
+        },
+      ),
+    );
+    const parts = q(v).projection!.security!.scoped!.parts;
+    for (const part of ["MINT_AUTHORITY", "FREEZE_AUTHORITY", "TOKEN_PROGRAM"] as const) {
+      expect(parts[part]).toMatchObject({ status: "UNAVAILABLE", code: "CONTEXT_SLOT_INVALID" });
+    }
+    // A null mint slot with available parts (no code) is not by itself a missing-slot reason.
+    expect(q(v).reasons).toEqual(["MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:CONTEXT_SLOT"]);
+  }, 300_000);
+
+  it("Q08: an owned dispatch moved before the enumeration or after D stops upstream (row 3)", async () => {
+    const { h, r } = genuine;
+    for (const delta of [-60_000, 60_000]) {
+      const dir = resealFiles(h, r, (_d, read, write) => {
+        const ledger = read(S.ledger);
+        const e = (ledger.entries as Doc[]).find(
+          (x) => x.owner === "SECURITY" && x.purpose === CPMM_SECURITY_PURPOSES.MINT_ACCOUNT,
+        )!;
+        e.dispatchedAtMs += delta;
+        write(S.ledger, ledger);
+        const x = read(S.exchanges.MINT_ACCOUNT);
+        x.entry.dispatchedAtMs += delta;
+        write(S.exchanges.MINT_ACCOUNT, x);
+      });
+      const { bound, out } = await rebound(h, r, dir);
+      expect(bound.verification.integrity.status).toBe("VERIFIED");
+      expect(out.status).toBe("SOURCE_FAILED");
+      const seq = (bound.ledger!.entries as readonly Doc[]).find(
+        (e) => e.ownership === "OWNED" && e.component === "MINT_ACCOUNT",
+      )!.seq;
+      expect(out.codes).toContain(`SECURITY_ROLE:LEDGER_DISPATCH_MISMATCH:${seq}:dispatchedAtMs`);
+      expect(out.codes).toContain("SECURITY_ROLE:STAGE4B_TRANSPORT_CONTRADICTED");
+      expect(brief(out)).toMatchObject({ status: "NOT_EVALUABLE", primaryClass: "VERIFICATION" });
+    }
+  }, 300_000);
+
+  it("Q09: a refused flow is FLOW_NOT_ELIGIBLE (quiet window; STALE_DATA with D > F and fresh security)", async () => {
+    const quiet = await runQ(v3({ arrivals: [] }));
+    expect(brief(quiet.v)).toEqual({
+      status: "NOT_QUALIFIED",
+      primaryClass: "FLOW_NOT_ELIGIBLE",
+      reasons: ["FLOW_NOT_ELIGIBLE", "PAPER_FLOW_REFUSED", "QUIET_WINDOW_POLICY_PENDING"],
+    });
+    // S06/S09: the LP batch times out at F; the mint account dispatched at F is fresh; D = F + 400.
+    let F_ABS = Number.NaN;
+    const s = v3({}, { lpDelayMs: null, mintDelayMs: 300 });
+    const h0 = harness(s);
+    const timers: PaperRequestSessionTimers = {
+      setTimeout: (fn, ms) =>
+        h0.timers.setTimeout(fn, ms <= 100 && h0.state.now + ms === F_ABS ? ms + 400 : ms),
+      clearTimeout: (handle) => h0.timers.clearTimeout(handle),
+    };
+    const pending = runCpmmActiveWindowComposition({
+      ...h0.options(),
+      timers,
+    } as CpmmActiveWindowCompositionOptions);
+    F_ABS = T0 + 72_750 + CPMM_ACTIVE_WINDOW_CONSTANTS.maxDecisionAgeMs;
+    const r = await drive(h0, s, pending);
+    runs.push({ h: h0, r });
+    expect((r.verifiedAfterCapture as Doc).reconciliation.blocking).toContain("STALE_DATA");
+    const v = await verifyV3(h0, r);
+    expect(q(v).status).toBe("NOT_QUALIFIED");
+    expect(q(v).primaryClass).toBe("FLOW_NOT_ELIGIBLE");
+    expect(q(v).reasons).toContain("FLOW_NOT_ELIGIBLE");
+    expect(q(v).reasons).toContain("MISSING_REQUIRED_EVIDENCE:LP_BATCH:ERROR:REQUEST_TIMED_OUT");
+    expect(q(v).reasons.some((x) => x.startsWith("REQUIREMENT_FAILED"))).toBe(false);
+    expect(q(v).projection!.security!.scoped!.parts.MINT_AUTHORITY).toMatchObject({ ok: true });
+  }, 300_000);
+
+  it("Q10: a verified absent role (unresolved call, missing observer evidence, seal refusal) is missing evidence", async () => {
+    const seam = (k: string) =>
+      v3({ over: { ...V3_OVER, testSeams: { [k]: (c: string) => c === "MINT_ACCOUNT" } } });
+    const root = freshRoot();
+    const sealRefused = v3({
+      root,
+      events: [
+        {
+          at: E_REL + 1_000,
+          fn: () =>
+            mkdirSync(path.join(root, "data", "research", "cpmm-security", "aw-1-security"), {
+              recursive: true,
+            }),
+        },
+      ],
+    });
+    for (const s of [seam("holdSecurityRequest"), seam("dropSecurityCapture"), sealRefused]) {
+      const { r, v } = await runQ(s);
+      expect(r.security?.status).toBe("ABSENT");
+      expect(v).toMatchObject({ status: "VERIFIED", codes: [] });
+      expect(v.security?.status).toBe("ABSENT");
+      expect(brief(v)).toEqual({
+        status: "NOT_QUALIFIED",
+        primaryClass: "EVIDENCE_MISSING",
+        reasons: [
+          `MISSING_REQUIRED_EVIDENCE:SECURITY_ROLE:${(r.security as { reason: string }).reason}`,
+        ],
+      });
+    }
+  }, 300_000);
+
+  it("Q11: declined, late, timed-out and oversized exchanges are missing evidence, never a requirement failure", async () => {
+    const declined = await runQ(v3({ pageDelayMs: 9_000 }, { lpDelayMs: null }));
+    expect(q(declined.v).reasons).toEqual([
+      "MISSING_REQUIRED_EVIDENCE:LP_BATCH:BODY_NOT_READ",
+      "MISSING_REQUIRED_EVIDENCE:LP_BATCH:COMPLETED_AFTER_DECISION",
+      "MISSING_REQUIRED_EVIDENCE:LP_BATCH:ERROR:REQUEST_TIMED_OUT",
+      "MISSING_REQUIRED_EVIDENCE:LP_BATCH:NOT_COMPLETE_BY_D",
+      "MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:DECLINED",
+    ]);
+    const late = await runQ(v3({}, { mintDelayMs: 9_000 }));
+    expect(q(late.v).reasons).toEqual([
+      "MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:COMPLETED_AFTER_DECISION",
+      "MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:NOT_COMPLETE_BY_D",
+    ]);
+    const timeout = await runQ(v3({}, { mintDelayMs: null }));
+    expect(q(timeout.v).reasons).toEqual([
+      "MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:BODY_NOT_READ",
+      "MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:COMPLETED_AFTER_DECISION",
+      "MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:ERROR:REQUEST_TIMED_OUT",
+      "MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:NOT_COMPLETE_BY_D",
+    ]);
+    const oversized = await runQ(v3({}, { mintResponse: mint({ pad: "x".repeat(3_000_000) }) }));
+    expect(q(oversized.v).reasons).toEqual([
+      "MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:BODY_NOT_READ",
+      "MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:ERROR:RESPONSE_TOO_LARGE",
+      "MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:RESPONSE_INCOMPLETE",
+    ]);
+    for (const { v } of [declined, late, timeout, oversized]) {
+      expect(v).toMatchObject({ status: "VERIFIED", codes: [] });
+      expect(brief(v)).toMatchObject({ status: "NOT_QUALIFIED", primaryClass: "EVIDENCE_MISSING" });
+    }
+  }, 300_000);
+
+  it("Q12: a body the sanitizer withholds is BODY_WITHHELD, classified without the binding context", async () => {
+    const { v } = await runQ(v3({}, { mintResponse: mint({ echo: SECRET }) }));
+    expect(v).toMatchObject({ status: "VERIFIED", codes: [] });
+    const p = q(v).projection!.security!;
+    expect(p.contextAvailable).toBe(false);
+    expect(p.scoped!.status).toBe("NOT_ESTABLISHED");
+    expect(p.components!.MINT_ACCOUNT).toMatchObject({ basis: "PARTIAL", response: "REDACTED" });
+    expect(brief(v)).toEqual({
+      status: "NOT_QUALIFIED",
+      primaryClass: "EVIDENCE_MISSING",
+      reasons: ["MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:BODY_WITHHELD"],
+    });
+    expect(JSON.stringify(v).includes(SECRET)).toBe(false);
+  }, 300_000);
+
+  it("Q13: established negatives are REQUIREMENT_FAILED; OMITTED is missing and MALFORMED unusable (§6.4)", async () => {
+    const token2022 = (req: RpcRequest) => {
+      const body = syntheticMintAccountResponse({ slot: S_C + 20, owner: TOKEN_2022 }) as Doc;
+      body.result.value.data.program = "spl-token-2022";
+      return Response.json({ ...body, id: req.id });
+    };
+    const cases: [SecurityScript, string, string][] = [
+      [
+        { mintResponse: mint({}, { info: { mintAuthority: LP_MINT } }) },
+        "REQUIREMENT_FAILED",
+        "REQUIREMENT_FAILED:MINT_AUTHORITY:MINT_AUTHORITY_ACTIVE",
+      ],
+      [
+        { mintResponse: mint({}, { info: { freezeAuthority: LP_MINT } }) },
+        "REQUIREMENT_FAILED",
+        "REQUIREMENT_FAILED:FREEZE_AUTHORITY:FREEZE_AUTHORITY_ACTIVE",
+      ],
+      [
+        { mintResponse: token2022 },
+        "REQUIREMENT_FAILED",
+        "REQUIREMENT_FAILED:TOKEN_PROGRAM:UNSUPPORTED_TOKEN_PROGRAM",
+      ],
+      [{ lpPoolDecimals: 6 }, "REQUIREMENT_FAILED", "REQUIREMENT_FAILED:LP:LP_DECIMALS_MISMATCH"],
+      [
+        { mintResponse: mint({}, { omit: ["freezeAuthority"] }) },
+        "EVIDENCE_MISSING",
+        "MISSING_REQUIRED_EVIDENCE:FREEZE_AUTHORITY:FREEZE_AUTHORITY_OMITTED",
+      ],
+      [
+        { mintResponse: mint({}, { info: { freezeAuthority: 7 } }) },
+        "EVIDENCE_MISSING",
+        "EVIDENCE_UNUSABLE:FREEZE_AUTHORITY:FREEZE_AUTHORITY_MALFORMED",
+      ],
+    ];
+    for (const [script, cls, reason] of cases) {
+      const { v } = await runQ(v3({}, script));
+      expect(v, reason).toMatchObject({ status: "VERIFIED", codes: [] });
+      expect(brief(v), reason).toEqual({
+        status: "NOT_QUALIFIED",
+        primaryClass: cls,
+        reasons: [reason],
+      });
+    }
+    // An LP failure beside an incomplete mint component is still reported.
+    const { v } = await runQ(v3({}, { lpPoolDecimals: 6, mintDelayMs: 9_000 }));
+    expect(brief(v)).toEqual({
+      status: "NOT_QUALIFIED",
+      primaryClass: "EVIDENCE_MISSING",
+      reasons: [
+        "MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:COMPLETED_AFTER_DECISION",
+        "MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:NOT_COMPLETE_BY_D",
+        "REQUIREMENT_FAILED:LP:LP_DECIMALS_MISMATCH",
+      ],
+    });
+    // The context is null when the scoped result is not established (a withheld mint body).
+    const withheld = await runQ(
+      v3({}, { lpPoolDecimals: 6, mintResponse: mint({ echo: SECRET }) }),
+    );
+    expect(q(withheld.v).projection!.security!.contextAvailable).toBe(false);
+    expect(q(withheld.v).reasons).toEqual([
+      "MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:BODY_WITHHELD",
+      "REQUIREMENT_FAILED:LP:LP_DECIMALS_MISMATCH",
+    ]);
+  }, 300_000);
+
+  it("Q14: precedence: a D mismatch on a refused flow reports only row 5; a refused flow with a declined mint reports rows 6 and 8", async () => {
+    const quiet = await compose(v3({ arrivals: [] }));
+    const { out } = await rebound(
+      quiet.h,
+      quiet.r,
+      await resealPlan(quiet.h, quiet.r, (p) => (p.decisionTimeMs += 1)),
+    );
+    expect(brief(out)).toEqual({
+      status: "CONTRADICTED",
+      primaryClass: "CROSS_BUNDLE",
+      reasons: ["DECISION_TIME_MISMATCH"],
+    });
+    const { v } = await runQ(v3({ arrivals: [], pageDelayMs: 9_000 }, { lpDelayMs: null }));
+    expect(brief(v)).toEqual({
+      status: "NOT_QUALIFIED",
+      primaryClass: "FLOW_NOT_ELIGIBLE",
+      reasons: [
+        "FLOW_NOT_ELIGIBLE",
+        "MISSING_REQUIRED_EVIDENCE:LP_BATCH:BODY_NOT_READ",
+        "MISSING_REQUIRED_EVIDENCE:LP_BATCH:COMPLETED_AFTER_DECISION",
+        "MISSING_REQUIRED_EVIDENCE:LP_BATCH:ERROR:REQUEST_TIMED_OUT",
+        "MISSING_REQUIRED_EVIDENCE:LP_BATCH:NOT_COMPLETE_BY_D",
+        "MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:DECLINED",
+        "PAPER_FLOW_REFUSED",
+        "QUIET_WINDOW_POLICY_PENDING",
+      ],
+    });
+  }, 300_000);
+
+  it("Q15: Q is read-only, deterministic, deeply frozen and additive", async () => {
+    const { h, r } = genuine;
+    const treeOf = (dir: string): Record<string, string> => {
+      const out: Record<string, string> = {};
+      const walk = (d: string) => {
+        for (const name of readdirSync(d)) {
+          const p = path.join(d, name);
+          if (statSync(p).isDirectory()) walk(p);
+          else out[path.relative(dir, p)] = sha(readFileSync(p));
+        }
+      };
+      walk(dir);
+      return out;
+    };
+    const before = treeOf(h.root);
+    const a = await verifyV3(h, r);
+    const b = await verifyV3(h, r);
+    expect(treeOf(h.root)).toEqual(before);
+    expect(a).toEqual(b);
+    const deepFrozen = (v: unknown): boolean =>
+      v === null ||
+      typeof v !== "object" ||
+      (Object.isFrozen(v) && Object.values(v as object).every(deepFrozen));
+    expect(deepFrozen(a.qualification)).toBe(true);
+    // Additive: every other field equals the composition's after-seal verification.
+    const sealed = r.resultBundle!.verification as typeof a;
+    expect(Object.keys(a).sort()).toEqual([
+      "codes",
+      "manifestSha256",
+      "outcome",
+      "qualification",
+      "recomputed",
+      "security",
+      "status",
+    ]);
+    for (const k of [
+      "status",
+      "codes",
+      "manifestSha256",
+      "outcome",
+      "recomputed",
+      "security",
+    ] as const) {
+      expect(a[k]).toEqual(sealed[k]);
+    }
+    // The classifier is pure over the projection.
+    expect(classifyCpmmCombinedQualification(q(a).projection!)).toEqual(q(a));
+  }, 300_000);
+
+  it("Q16: a pending unrelated predecessor resealed into the ledger stops upstream (row 3)", async () => {
+    const { h, r } = genuine;
+    const dir = resealFiles(h, r, (_d, read, write) => {
+      const ledger = read(S.ledger);
+      const entries = ledger.entries as Doc[];
+      const lp = entries.find(
+        (x) => x.owner === "SECURITY" && x.purpose === CPMM_SECURITY_PURPOSES.LP_BATCH,
+      )!;
+      const prior = entries.filter((x) => x.seq < lp.seq && x.lane === "SOLANA_RPC").at(-1)!;
+      prior.completedAtMs = null;
+      write(S.ledger, ledger);
+    });
+    const { out } = await rebound(h, r, dir);
+    expect(out.status).not.toBe("VERIFIED");
+    expect(brief(out)).toMatchObject({ status: "NOT_EVALUABLE", primaryClass: "VERIFICATION" });
+  }, 300_000);
 });

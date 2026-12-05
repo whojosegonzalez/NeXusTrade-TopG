@@ -3337,6 +3337,15 @@ export type CpmmSecurityLedgerProjectionEntry =
       readonly ownership: "OWNED";
       readonly component: CpmmSecurityComponent;
     });
+/**
+ * The plan's supplied target, decision time and slot floor (Q §4), exactly as sealed. They stay
+ * supplied values (`SUPPLIED_TARGET`, `SUPPLIED_DECISION_TIME`, `SUPPLIED_SLOT_FLOOR`); Q binds them.
+ */
+export interface CpmmSecurityPlanProjection {
+  readonly target: { readonly poolAddress: string; readonly candidateMint: string };
+  readonly decisionTimeMs: number;
+  readonly minimumContextSlot: number;
+}
 /** The sealed whole-session ledger, from `seq` 1 (`startLength` is always 0). */
 export interface CpmmSecurityLedgerProjection {
   readonly endLength: number;
@@ -3348,13 +3357,15 @@ export interface CpmmSecurityLedgerProjection {
  * scoped result is ESTABLISHED; no payload, account bytes or claim is exported. The digest is of
  * the manifest bytes read, even on failure. Stage 4c amendment: `ledger` (the stored ledger
  * fields) and `sessionLanes` (the plan's supplied lane limits) come from the same verified read and
- * are non-null whenever integrity is VERIFIED, whatever the scoped status.
+ * are non-null whenever integrity is VERIFIED, whatever the scoped status. Q amendment: `plan`
+ * (the supplied target, decision time and slot floor, still supplied values) likewise.
  */
 export async function verifyCpmmSecurityEvidenceForBinding(dir: string): Promise<{
   readonly verification: CpmmSecurityVerification;
   readonly manifestSha256: string | null;
   readonly context: CpmmSecurityBindingContext | null;
   readonly ledger: CpmmSecurityLedgerProjection | null;
+  readonly plan: CpmmSecurityPlanProjection | null;
   readonly sessionLanes: Readonly<
     Record<PaperRequestLane, { readonly pacingMs: number; readonly maxResponseBytes: number }>
   > | null;
@@ -3372,6 +3383,16 @@ export async function verifyCpmmSecurityEvidenceForBinding(dir: string): Promise
       : null,
     sessionLanes: verified
       ? (JSON.parse(JSON.stringify(bundle.plan.sessionLanes)) as typeof bundle.plan.sessionLanes)
+      : null,
+    plan: verified
+      ? {
+          target: {
+            poolAddress: bundle.plan.target.poolAddress,
+            candidateMint: bundle.plan.target.candidateMint,
+          },
+          decisionTimeMs: bundle.plan.decisionTimeMs,
+          minimumContextSlot: bundle.plan.minimumContextSlot,
+        }
       : null,
   };
   if (bundle === null || verification.scoped.status !== "ESTABLISHED") {

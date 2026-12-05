@@ -1926,6 +1926,10 @@ describe("Step 7 CPMM active-window composition CLI (CL01–CL18)", () => {
     expect(rep.answerAtDecisionTime).toBe("NOT_AVAILABLE");
     expect(v.lines).toContain(`[VERIFY] ${CPMM_ACTIVE_WINDOW_DECISION_TIME_LINE}`);
     expect(v.used).toEqual({ loadEnvironment: 1, fetch: 0, ws: 0 });
+    // Q: a version 1 result has no security or qualification section, and no Q line.
+    expect("security" in rep).toBe(false);
+    expect("qualification" in rep).toBe(false);
+    expect(v.lines.some((l) => l.startsWith("[VERIFY] Qualification"))).toBe(false);
   });
 
   it("CL06/CL14: a policy-refused result exits 0 like an eligible one; the report, not the code, tells them apart", async () => {
@@ -2963,5 +2967,48 @@ describe("Stage 4c CLI: --profile v3 and --security-dir (real CLI, synthetic tra
       codes: expect.arrayContaining(["SOURCE_MISSING:SECURITY"]),
     });
     expect(reportOf(missing).security).toMatchObject({ status: "SOURCE_MISSING" });
+  });
+
+  it("QCL01: the v3 verify report carries the Q section beside the flow; exit codes are unchanged", async () => {
+    const { h, r } = await live({ ...ACTIVE, rpc: securityRpc }, {}, "v3");
+    expect(r.exitCode).toBe(X.OK);
+    const withAnalysis = verifyDeps(h);
+    const full = await runCpmmActiveWindowCli(
+      [...verifyArgs(h, r), "--analysis-credentials"],
+      withAnalysis.deps,
+    );
+    expect(full.exitCode).toBe(X.OK);
+    const rep = reportOf(full);
+    // This harness answers the LP batch with a JSON-RPC error: unusable evidence, not a failure.
+    expect(rep.qualification).toEqual({
+      status: "NOT_QUALIFIED",
+      primaryClass: "EVIDENCE_MISSING",
+      reasons: ["EVIDENCE_UNUSABLE:LP_BATCH:JSON_RPC_ERROR"],
+    });
+    expect(Object.values(rep.flags as Doc).every((x) => x === false)).toBe(true);
+    expect(rep.verifiedAfterCapture.paperFlowEligibleAsOfDecision).toBe(true);
+    expect(withAnalysis.lines.filter((l) => l.startsWith("[VERIFY] Qualification"))).toEqual([
+      "[VERIFY] Qualification: NOT_QUALIFIED; class: EVIDENCE_MISSING; reasons: EVIDENCE_UNUSABLE:LP_BATCH:JSON_RPC_ERROR (computed on verification; never sealed)",
+    ]);
+    // Without analysis credentials: still limited (2); Q is not evaluable.
+    const limited = verifyDeps(h);
+    const lim = await runCpmmActiveWindowCli(verifyArgs(h, r), limited.deps);
+    expect(lim.exitCode).toBe(X.EVIDENCE_LIMITED);
+    expect(reportOf(lim).qualification).toEqual({
+      status: "NOT_EVALUABLE",
+      primaryClass: "VERIFICATION",
+      reasons: ["ANALYSIS_UNAVAILABLE"],
+    });
+    // Without the security directory: still not verified (4); Q is not evaluable.
+    const args = verifyArgs(h, r);
+    const i = args.indexOf("--security-dir");
+    const without = [...args.slice(0, i), ...args.slice(i + 2), "--analysis-credentials"];
+    const missing = await runCpmmActiveWindowCli(without, verifyDeps(h).deps);
+    expect(missing.exitCode).toBe(X.EVIDENCE_NOT_VERIFIED);
+    expect(reportOf(missing).qualification).toEqual({
+      status: "NOT_EVALUABLE",
+      primaryClass: "VERIFICATION",
+      reasons: ["RESULT_NOT_VERIFIED:SOURCE_FAILED", "SOURCE_MISSING:SECURITY"],
+    });
   });
 });

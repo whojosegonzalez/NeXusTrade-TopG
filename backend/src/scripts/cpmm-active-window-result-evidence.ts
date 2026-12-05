@@ -33,6 +33,7 @@ import {
 import {
   CPMM_SECURITY_PURPOSES,
   verifyCpmmSecurityEvidenceForBinding,
+  type CpmmSecurityComponentStatus,
   type CpmmSecurityLedgerProjection,
 } from "./cpmm-security-evidence.js";
 import {
@@ -1754,6 +1755,11 @@ interface CoreCapture {
   manifest?: unknown;
   lifecycle?: unknown;
   observationSessionLedger?: CpmmObservationSessionLedger | null;
+  /** Q §4: the decision state and the verified section of this same call. */
+  decisionState?: unknown;
+  section?: CpmmActiveWindowVerifiedSection;
+  /** Q §4: the Stage 4b binding verification awaited by the security check, when one was read. */
+  bound?: CpmmSecurityBinding;
 }
 
 function verifyResultCore(
@@ -1896,6 +1902,8 @@ function verifyResultCore(
       capture.manifest = manifest;
       capture.lifecycle = docs[CPMM_ACTIVE_WINDOW_RESULT_FILES.lifecycle];
       capture.observationSessionLedger = observationSessionLedger;
+      capture.decisionState = state;
+      capture.section = section;
     }
     for (const c of sourceCodes) codes.add(c);
     for (const c of section.roles) {
@@ -2170,6 +2178,8 @@ export interface CpmmActiveWindowSecurityCheck {
 export interface CpmmActiveWindowResultSecurityVerification extends CpmmActiveWindowResultVerification {
   /** Null for manifest versions 1 and 2 (and when the manifest could not be read). */
   readonly security: CpmmActiveWindowSecurityCheck | null;
+  /** Q: null exactly when `security` is null; computed on verification, never sealed. */
+  readonly qualification: CpmmCombinedQualification | null;
 }
 
 export interface CpmmActiveWindowResultSecurityVerifyOptions extends CpmmActiveWindowResultVerifyOptions {
@@ -2191,7 +2201,9 @@ export async function verifyCpmmActiveWindowResultWithSecurity(
   const freeze = (
     v: CpmmActiveWindowResultSecurityVerification,
   ): CpmmActiveWindowResultSecurityVerification => Object.freeze(v);
-  if (own(capture.manifest, "version") !== 3) return freeze({ ...base, security: null });
+  if (own(capture.manifest, "version") !== 3) {
+    return freeze({ ...base, security: null, qualification: null });
+  }
   const codes = new Set(base.codes);
   let check: CpmmActiveWindowSecurityCheck;
   try {
@@ -2217,13 +2229,29 @@ export async function verifyCpmmActiveWindowResultWithSecurity(
         : base.status === "SECURITY_ROLE_REQUIRES_ASYNC_VERIFICATION"
           ? "VERIFIED"
           : base.status;
+  const sortedCodes = Object.freeze([...codes].sort());
+  // Q: computed from this same pass, additive; it changes nothing above.
+  let qualification: CpmmCombinedQualification;
+  try {
+    qualification = classifyCpmmCombinedQualification(
+      buildCpmmQualificationProjection(
+        { status, codes: sortedCodes, manifestSha256: base.manifestSha256, outcome: base.outcome },
+        base.recomputed,
+        capture,
+        check,
+      ),
+    );
+  } catch {
+    qualification = qualificationThrew();
+  }
   return freeze({
     status,
-    codes: Object.freeze([...codes].sort()),
+    codes: sortedCodes,
     manifestSha256: base.manifestSha256,
     outcome: base.outcome,
     recomputed: base.recomputed,
     security: check,
+    qualification,
   });
 }
 
@@ -2266,6 +2294,7 @@ async function checkSecurityRole(
   }
   const findings = new Set<string>(profileFindings);
   const bound = await verifyCpmmSecurityEvidenceForBinding(securityDir);
+  capture.bound = bound;
   const v = bound.verification;
   const stage4b = {
     integrity: plain(v.integrity),
@@ -2330,4 +2359,680 @@ async function checkSecurityRole(
 /** The project-relative, forward-slash form of a source directory. */
 export function cpmmActiveWindowRelativeDir(projectRoot: string, dir: string): string {
   return posix(path.relative(projectRoot, dir));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Q: combined paper qualification, computed on verification (Q contract §3-§7)
+// ---------------------------------------------------------------------------------------------
+
+type CpmmSecurityBinding = Awaited<ReturnType<typeof verifyCpmmSecurityEvidenceForBinding>>;
+
+export type CpmmQualificationPart = "LP" | "MINT_AUTHORITY" | "FREEZE_AUTHORITY" | "TOKEN_PROGRAM";
+export type CpmmQualificationComponent = "LP_BATCH" | "MINT_ACCOUNT";
+
+/** Q §4: the typed inputs, from the result and Stage 4b verification of the same call. */
+export interface CpmmQualificationProjection {
+  readonly version: 1;
+  readonly result: {
+    readonly manifestVersion: 1 | 2 | 3 | null;
+    readonly status: CpmmActiveWindowResultStatus;
+    readonly codes: readonly string[];
+    readonly manifestSha256: string | null;
+    readonly outcome: string | null;
+    readonly paperOnlyFlowEligible: boolean | null;
+    readonly paperFlowEligibleAsOfDecision: boolean | null;
+    readonly refusals: readonly string[] | null;
+    readonly target: { readonly poolAddress: string; readonly candidateMint: string } | null;
+    readonly decisionTimeMs: number | null;
+    readonly enumeration: {
+      readonly decidedAtMs: number;
+      readonly cutoff: { readonly slot: number; readonly retrievedAtMs: number };
+    } | null;
+  };
+  readonly security: {
+    readonly role: "PRESENT" | "ABSENT" | "INVALID";
+    readonly absenceReason: string | null;
+    readonly check: CpmmActiveWindowSecurityCheck["status"];
+    readonly recordedManifestSha256: string | null;
+    readonly readManifestSha256: string | null;
+    readonly integrity: "VERIFIED" | "FAILED" | null;
+    readonly plan: {
+      readonly target: { readonly poolAddress: string; readonly candidateMint: string };
+      readonly decisionTimeMs: number;
+      readonly minimumContextSlot: number;
+    } | null;
+    readonly contextAvailable: boolean;
+    readonly scoped: {
+      readonly status: "ESTABLISHED" | "NOT_ESTABLISHED";
+      readonly reasons: readonly string[];
+      readonly lpAndAuthoritiesSatisfied: boolean;
+      readonly parts: Readonly<
+        Record<
+          CpmmQualificationPart,
+          {
+            readonly status: string;
+            readonly code: string | null;
+            readonly ok: boolean;
+            readonly basis: "FULL" | "METADATA";
+          } | null
+        >
+      >;
+      readonly contextSlots: { readonly lp: number | null; readonly mint: number | null };
+    } | null;
+    readonly components: Readonly<
+      Record<
+        CpmmQualificationComponent,
+        {
+          readonly presence: "EXCHANGE" | "ABSENT";
+          readonly absentReason: "DECLINED" | "NOT_REQUESTED" | null;
+          readonly response: string | null;
+          readonly recomputation: CpmmSecurityComponentStatus | null;
+          readonly basis: "FULL" | "METADATA" | "PARTIAL" | null;
+          readonly request: {
+            readonly seq: number;
+            readonly requestedIdentity: string;
+            readonly jsonRpcId: number | string | null;
+            readonly dispatchedAtMs: number;
+            readonly completedAtMs: number | null;
+            readonly httpStatus: number | null;
+            readonly bodyComplete: boolean;
+            readonly error: string | null;
+          } | null;
+        }
+      >
+    > | null;
+    readonly ownedTimingUndetermined: boolean;
+  } | null;
+}
+
+export type CpmmQualificationStatus =
+  | "NOT_EVALUABLE"
+  | "CONTRADICTED"
+  | "NOT_QUALIFIED"
+  | "REQUIREMENTS_UNDECIDED"
+  | "QUALIFIED";
+export type CpmmQualificationClass =
+  | "VERIFICATION"
+  | "CROSS_BUNDLE"
+  | "FLOW_NOT_ELIGIBLE"
+  | "EVIDENCE_MISSING"
+  | "REQUIREMENT_FAILED"
+  | "T3_OPEN";
+
+/** Q §7: the report. Every flag stays literal `false`; nothing here is sealed. */
+export interface CpmmCombinedQualification {
+  readonly kind: "CPMM_COMBINED_PAPER_QUALIFICATION";
+  readonly version: 1;
+  readonly status: CpmmQualificationStatus;
+  readonly primaryClass: CpmmQualificationClass | null;
+  readonly reasons: readonly string[];
+  readonly projection: CpmmQualificationProjection | null;
+  readonly provenance: {
+    readonly eligibilityBasis: "VERIFIED_AFTER_CAPTURE";
+    readonly answerAtDecisionTime: "NOT_AVAILABLE";
+    readonly decisionTimeProvenanceEstablishedAfterSealing: false;
+  };
+  readonly flags: typeof CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS;
+}
+
+/** Q §6.4: how a Stage 4a part code counts. */
+export type CpmmQualificationCodeClass =
+  | "MISSING"
+  | "LATE"
+  | "SLOT_MISSING"
+  | "SLOT_BEFORE_CUTOFF"
+  | "UNUSABLE"
+  | "REQUIREMENT";
+
+const LATE_TRANSPORT = [
+  "COMPLETED_AFTER_DECISION",
+  "STALE_RETRIEVAL_EVIDENCE",
+  "RETRIEVAL_TIMES_INVALID",
+  "REQUEST_NOT_OK",
+  "RESPONSE_INCOMPLETE",
+  "INVALID_TRANSPORT_METADATA",
+  "INVALID_REQUEST_METADATA",
+] as const;
+const ENVELOPE_UNUSABLE = [
+  "RESPONSE_NOT_JSON",
+  "JSON_RPC_VERSION_INVALID",
+  "JSON_RPC_ID_MISSING",
+  "JSON_RPC_ID_MISMATCH",
+  "JSON_RPC_ERROR",
+  "JSON_RPC_CONTRADICTORY_ERROR_AND_RESULT",
+  "JSON_RPC_RESULT_MISSING",
+  "FUTURE_DATED_EVIDENCE",
+] as const;
+const classes = (
+  entries: readonly (readonly [readonly string[], CpmmQualificationCodeClass])[],
+): Readonly<Record<string, CpmmQualificationCodeClass>> => {
+  const out: Record<string, CpmmQualificationCodeClass> = {};
+  for (const [codes, c] of entries) for (const code of codes) out[code] = c;
+  return Object.freeze(out);
+};
+
+/**
+ * Q §6.4: the closed table of Stage 4a part codes per component. A code outside the table (and
+ * outside the prefixes below) is `UNCLASSIFIED`: unusable, never a pass and never a requirement
+ * failure.
+ */
+export const CPMM_QUALIFICATION_CODE_CLASSES = Object.freeze({
+  LP_BATCH: classes([
+    [["EVIDENCE_MISSING", "NOT_EVALUATED", "LP_MINT_DERIVATION_FAILED"], "MISSING"],
+    [LATE_TRANSPORT, "LATE"],
+    [["CONTEXT_SLOT_INVALID"], "SLOT_MISSING"],
+    [["CONTEXT_SLOT_BELOW_MINIMUM"], "SLOT_BEFORE_CUTOFF"],
+    [
+      [
+        ...ENVELOPE_UNUSABLE,
+        "REQUESTED_ACCOUNT_MISMATCH",
+        "ACCOUNT_SET_INVALID",
+        "EXECUTION_CONTEXT_PROHIBITED",
+        "INVALID_TARGET",
+        "INVALID_DECISION_TIME",
+        "INVALID_MINIMUM_SLOT",
+        "LP_RESULT_NOT_ACCEPTED",
+        "AMM_LP_EVIDENCE_SUPPLIED",
+        "LP_RESULT_NOT_GENUINE",
+        "LP_MINT_PROGRAM_UNSUPPORTED",
+        "LP_MINT_UNINITIALIZED",
+        "LP_MINT_INITIALIZED_FLAG_INVALID",
+        "LP_MINT_PARSER_DISAGREEMENT",
+        "LP_SUPPLY_BELOW_BASELINE",
+        "LP_SUPPLY_INCONSISTENT",
+        "LP_NO_ISSUED_SUPPLY",
+      ],
+      "UNUSABLE",
+    ],
+    [
+      [
+        "LP_DECIMALS_MISMATCH",
+        "LP_DECIMALS_UNEXPECTED",
+        "LP_MINT_ADDRESS_NOT_CANONICAL",
+        "LP_MINT_AUTHORITY_UNEXPECTED",
+        "LP_MINT_FREEZE_AUTHORITY_PRESENT",
+      ],
+      "REQUIREMENT",
+    ],
+  ]),
+  MINT_ACCOUNT: classes([
+    [
+      [
+        "EVIDENCE_MISSING",
+        "NOT_EVALUATED",
+        "MINT_AUTHORITY_OMITTED",
+        "FREEZE_AUTHORITY_OMITTED",
+        "MINT_AUTHORITY_UNAVAILABLE",
+        "FREEZE_AUTHORITY_UNAVAILABLE",
+      ],
+      "MISSING",
+    ],
+    [[...LATE_TRANSPORT, "COMPLETION_TIME_MISSING"], "LATE"],
+    [["CONTEXT_SLOT_INVALID"], "SLOT_MISSING"],
+    [
+      [
+        ...ENVELOPE_UNUSABLE,
+        "MINT_ACCOUNT_NOT_FOUND",
+        "MINT_ACCOUNT_EXECUTABLE",
+        "MINT_ACCOUNT_STRUCTURE_INVALID",
+        "SOLANA_RPC_INVALID_RESPONSE",
+        "SOLANA_RPC_NOT_FOUND",
+        "SOLANA_RPC_PARSE_FAILED",
+        "SOLANA_RPC_UNSUPPORTED_OWNER",
+        "RAW_PARSED_INFO_UNAVAILABLE",
+        "INVALID_RETRIEVAL_TIME",
+        "REQUEST_IDENTITY_MISMATCH",
+        "RETRIEVAL_TIME_MISMATCH",
+        "EVIDENCE_NOT_COPYABLE",
+        "ACCEPTED_CONTEXT_THREW",
+        "ACCEPTED_CONTEXT_INCONSISTENT",
+        "ACCEPTED_CONTEXT_NOT_COPYABLE",
+        "MINT_AUTHORITY_MALFORMED",
+        "FREEZE_AUTHORITY_MALFORMED",
+      ],
+      "UNUSABLE",
+    ],
+    [
+      ["MINT_AUTHORITY_ACTIVE", "FREEZE_AUTHORITY_ACTIVE", "UNSUPPORTED_TOKEN_PROGRAM"],
+      "REQUIREMENT",
+    ],
+  ]),
+});
+
+/** Q §6.4: LP codes that carry a detail after the colon (an account position, a field, a parser category); all unusable. */
+export const CPMM_QUALIFICATION_LP_CODE_PREFIXES: readonly string[] = Object.freeze([
+  "ACCOUNT_NOT_FOUND:",
+  "ACCOUNT_STRUCTURE_INVALID:",
+  "ACCOUNT_EXECUTABLE:",
+  "ACCOUNT_DATA_ENCODING_INVALID:",
+  "ACCOUNT_DATA_NONCANONICAL:",
+  "ACCOUNT_LENGTH_INVALID:",
+  "ACCOUNT_SPACE_MISMATCH:",
+  "POOL_STATE_REFUSED:",
+  "LP_MINT_COPTION_TAG_INVALID:",
+  "LP_MINT_PARSE_FAILED:",
+  "LP_BINDING_MISMATCH:",
+]);
+
+/** The class of one part code; `null` when the code is outside the closed table. */
+export function cpmmQualificationCodeClass(
+  component: CpmmQualificationComponent,
+  code: string,
+): CpmmQualificationCodeClass | null {
+  const table: Readonly<Record<string, CpmmQualificationCodeClass>> =
+    CPMM_QUALIFICATION_CODE_CLASSES[component];
+  if (Object.prototype.hasOwnProperty.call(table, code)) return table[code]!;
+  if (
+    component === "LP_BATCH" &&
+    CPMM_QUALIFICATION_LP_CODE_PREFIXES.some((prefix) => code.startsWith(prefix))
+  ) {
+    return "UNUSABLE";
+  }
+  return null;
+}
+
+const Q_PROVENANCE = Object.freeze({
+  eligibilityBasis: "VERIFIED_AFTER_CAPTURE" as const,
+  answerAtDecisionTime: "NOT_AVAILABLE" as const,
+  decisionTimeProvenanceEstablishedAfterSealing: false as const,
+});
+
+function deepFreezeQ<T>(v: T): T {
+  if (v !== null && typeof v === "object" && !Object.isFrozen(v)) {
+    Object.freeze(v);
+    for (const k of Object.keys(v as object)) deepFreezeQ((v as Record<string, unknown>)[k]);
+  }
+  return v;
+}
+
+const strOrNull = (v: unknown): string | null => (typeof v === "string" ? v : null);
+const boolOrNull = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
+const intOrNullQ = (v: unknown): number | null => (isInt(v) ? v : null);
+
+function targetOf(v: unknown): { poolAddress: string; candidateMint: string } | null {
+  const pool = own(v, "poolAddress");
+  const mint = own(v, "candidateMint");
+  return typeof pool === "string" && typeof mint === "string"
+    ? { poolAddress: pool, candidateMint: mint }
+    : null;
+}
+
+const Q_PARTS: readonly (readonly [CpmmQualificationPart, string, "satisfied" | "passed"])[] = [
+  ["LP", "lp", "satisfied"],
+  ["MINT_AUTHORITY", "mintAuthority", "passed"],
+  ["FREEZE_AUTHORITY", "freezeAuthority", "passed"],
+  ["TOKEN_PROGRAM", "tokenProgram", "passed"],
+];
+const Q_COMPONENTS: readonly CpmmQualificationComponent[] = ["LP_BATCH", "MINT_ACCOUNT"];
+const PARTS_OF: Readonly<Record<CpmmQualificationComponent, readonly CpmmQualificationPart[]>> = {
+  LP_BATCH: ["LP"],
+  MINT_ACCOUNT: ["MINT_AUTHORITY", "FREEZE_AUTHORITY", "TOKEN_PROGRAM"],
+};
+
+/** Q §4: the projection, from this call's return values and capture only (no read). */
+function buildCpmmQualificationProjection(
+  final: {
+    readonly status: CpmmActiveWindowResultStatus;
+    readonly codes: readonly string[];
+    readonly manifestSha256: string | null;
+    readonly outcome: unknown;
+  },
+  recomputed: CpmmActiveWindowVerifiedSection | null,
+  capture: CoreCapture,
+  check: CpmmActiveWindowSecurityCheck,
+): CpmmQualificationProjection {
+  const manifest = capture.manifest;
+  const version = own(manifest, "version");
+  const section = capture.section ?? null;
+  const consistent = section?.decisionStateChecks?.status === "CONSISTENT";
+  const state = capture.decisionState;
+  const en = own(state, "enumeration");
+  const decidedAtMs = own(en, "decidedAtMs");
+  const cutoffSlot = get(en, "cutoff", "slot");
+  const cutoffAt = get(en, "cutoff", "retrievedAtMs");
+  const role = own(manifest, "security");
+  const roleValid = securityRoleValid(role);
+  const r = roleValid ? (role as CpmmActiveWindowSecurityRole) : null;
+  const bound = capture.bound ?? null;
+  const v = bound?.verification ?? null;
+  const scoped = v?.scoped ?? null;
+  const retention = v?.retention.components ?? null;
+  const recomputation = v?.recomputation.components ?? null;
+  const owned = (c: CpmmQualificationComponent) =>
+    bound?.ledger?.entries.find((e) => e.ownership === "OWNED" && e.component === c) ?? null;
+  const projection: CpmmQualificationProjection = {
+    version: 1,
+    result: {
+      manifestVersion: version === 1 || version === 2 || version === 3 ? version : null,
+      status: final.status,
+      codes: [...final.codes],
+      manifestSha256: final.manifestSha256,
+      outcome: strOrNull(final.outcome),
+      paperOnlyFlowEligible: boolOrNull(own(manifest, "paperOnlyFlowEligible")),
+      paperFlowEligibleAsOfDecision: recomputed?.paperFlowEligibleAsOfDecision ?? null,
+      refusals: recomputed === null ? null : [...recomputed.refusals],
+      target: targetOf(own(section?.reconciliation, "pool")),
+      decisionTimeMs: consistent ? intOrNullQ(own(state, "decisionTimeMs")) : null,
+      enumeration:
+        consistent && isInt(decidedAtMs) && isInt(cutoffSlot) && isInt(cutoffAt)
+          ? { decidedAtMs, cutoff: { slot: cutoffSlot, retrievedAtMs: cutoffAt } }
+          : null,
+    },
+    security: {
+      role: r === null ? "INVALID" : r.status,
+      absenceReason: r?.status === "ABSENT" ? r.reason : null,
+      check: check.status,
+      recordedManifestSha256: r?.status === "PRESENT" ? r.manifestSha256 : null,
+      readManifestSha256: bound?.manifestSha256 ?? null,
+      integrity: v?.integrity.status ?? null,
+      plan: bound?.plan ?? null,
+      contextAvailable: bound !== null && bound.context !== null,
+      scoped:
+        scoped === null
+          ? null
+          : {
+              status: scoped.status,
+              reasons: [...scoped.reasons],
+              lpAndAuthoritiesSatisfied: scoped.lpAndAuthoritiesSatisfied,
+              parts: Object.fromEntries(
+                Q_PARTS.map(([name, key, okKey]) => {
+                  const part = own(scoped, key);
+                  return [
+                    name,
+                    isRec(part)
+                      ? {
+                          status: String(part.status),
+                          code: strOrNull(part.code),
+                          ok: part[okKey] === true,
+                          basis: part.basis === "METADATA" ? "METADATA" : "FULL",
+                        }
+                      : null,
+                  ];
+                }),
+              ) as NonNullable<
+                NonNullable<CpmmQualificationProjection["security"]>["scoped"]
+              >["parts"],
+              contextSlots: { lp: scoped.slots.lpContextSlot, mint: scoped.slots.mintContextSlot },
+            },
+      components:
+        retention === null
+          ? null
+          : (Object.fromEntries(
+              Q_COMPONENTS.map((c) => {
+                const kept = own(retention, c);
+                const rc = recomputation?.[c] ?? null;
+                const entry = owned(c);
+                const reason = own(kept, "reason");
+                return [
+                  c,
+                  {
+                    presence: own(kept, "presence") === "EXCHANGE" ? "EXCHANGE" : "ABSENT",
+                    absentReason:
+                      reason === "DECLINED" || reason === "NOT_REQUESTED" ? reason : null,
+                    response: strOrNull(own(kept, "response")),
+                    recomputation: rc?.status ?? null,
+                    basis: rc?.basis ?? null,
+                    request:
+                      entry === null || entry.ownership !== "OWNED"
+                        ? null
+                        : {
+                            seq: entry.seq,
+                            requestedIdentity: entry.requestedIdentity,
+                            jsonRpcId: entry.jsonRpcId,
+                            dispatchedAtMs: entry.dispatchedAtMs,
+                            completedAtMs: entry.completedAtMs,
+                            httpStatus: entry.httpStatus,
+                            bodyComplete: entry.bodyComplete,
+                            error: entry.error,
+                          },
+                  },
+                ];
+              }),
+            ) as NonNullable<NonNullable<CpmmQualificationProjection["security"]>["components"]>),
+      ownedTimingUndetermined:
+        v?.transport.missingTiming.some((m) => m.ownedInvolved === true) ?? false,
+    },
+  };
+  return deepFreezeQ(JSON.parse(JSON.stringify(projection)) as CpmmQualificationProjection);
+}
+
+function qualificationReport(
+  status: CpmmQualificationStatus,
+  primaryClass: CpmmQualificationClass | null,
+  reasons: Iterable<string>,
+  projection: CpmmQualificationProjection | null,
+): CpmmCombinedQualification {
+  return deepFreezeQ({
+    kind: "CPMM_COMBINED_PAPER_QUALIFICATION" as const,
+    version: 1 as const,
+    status,
+    primaryClass,
+    reasons: [...new Set(reasons)].sort(),
+    projection,
+    provenance: { ...Q_PROVENANCE },
+    flags: { ...CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS },
+  });
+}
+
+function qualificationThrew(): CpmmCombinedQualification {
+  return qualificationReport("NOT_EVALUABLE", "VERIFICATION", ["Q_THREW"], null);
+}
+
+const SCOPE_REASONS_COVERED: ReadonlySet<string> = new Set([
+  "TIMING_MISSING",
+  "LP_EVIDENCE_UNAVAILABLE",
+  "MINT_EVIDENCE_UNAVAILABLE",
+  "COMPONENT_NOT_REPRODUCED",
+]);
+
+/**
+ * Q §6: the outcome and precedence table, over the projection alone. Pure; never throws on a
+ * projection built by this module. `QUALIFIED` is unreachable while T3 is open.
+ */
+export function classifyCpmmCombinedQualification(
+  p: CpmmQualificationProjection,
+): CpmmCombinedQualification {
+  const res = p.result;
+  const report = (
+    status: CpmmQualificationStatus,
+    cls: CpmmQualificationClass | null,
+    reasons: Iterable<string>,
+  ) => qualificationReport(status, cls, reasons, p);
+  // Rows 1-3: verification.
+  if (res.manifestVersion !== 3) return report("NOT_EVALUABLE", "VERIFICATION", ["PROFILE_NOT_V3"]);
+  if (res.status === "ANALYSIS_UNAVAILABLE") {
+    return report("NOT_EVALUABLE", "VERIFICATION", ["ANALYSIS_UNAVAILABLE"]);
+  }
+  if (res.status !== "VERIFIED") {
+    return report("NOT_EVALUABLE", "VERIFICATION", [
+      `RESULT_NOT_VERIFIED:${res.status}`,
+      ...res.codes,
+    ]);
+  }
+  const sec = p.security;
+  if (sec === null)
+    return report("NOT_EVALUABLE", "VERIFICATION", ["PROJECTION_INCOMPLETE:security"]);
+  if (sec.role === "INVALID" || (sec.role === "PRESENT" && sec.check !== "VERIFIED")) {
+    return report("NOT_EVALUABLE", "VERIFICATION", [`RESULT_NOT_VERIFIED:SECURITY_${sec.check}`]);
+  }
+  const D = res.decisionTimeMs;
+  // Row 4: the fields the cross-bundle checks need, for a PRESENT role.
+  if (sec.role === "PRESENT") {
+    const missing = [
+      ...(res.target === null ? ["target"] : []),
+      ...(D === null ? ["decisionTimeMs"] : []),
+      ...(res.enumeration === null ? ["enumeration"] : []),
+      ...(sec.plan === null ? ["plan"] : []),
+      ...(sec.components === null ? ["components"] : []),
+      ...(sec.scoped === null ? ["scoped"] : []),
+    ];
+    if (missing.length > 0) {
+      return report(
+        "NOT_EVALUABLE",
+        "VERIFICATION",
+        missing.map((f) => `PROJECTION_INCOMPLETE:${f}`),
+      );
+    }
+    // Row 5: cross-bundle contradictions.
+    const target = res.target!;
+    const plan = sec.plan!;
+    const en = res.enumeration!;
+    const components = sec.components!;
+    const contradictions: string[] = [];
+    if (plan.target.poolAddress !== target.poolAddress) contradictions.push("TARGET_MISMATCH:POOL");
+    if (plan.target.candidateMint !== target.candidateMint) {
+      contradictions.push("TARGET_MISMATCH:MINT");
+    }
+    const lpRequest = components.LP_BATCH.request;
+    const mintRequest = components.MINT_ACCOUNT.request;
+    if (lpRequest !== null && lpRequest.requestedIdentity !== target.poolAddress) {
+      contradictions.push("TARGET_MISMATCH:LP_REQUEST");
+    }
+    if (mintRequest !== null && mintRequest.requestedIdentity !== target.candidateMint) {
+      contradictions.push("TARGET_MISMATCH:MINT_REQUEST");
+    }
+    if (plan.decisionTimeMs !== D) contradictions.push("DECISION_TIME_MISMATCH");
+    if (plan.minimumContextSlot !== en.cutoff.slot) contradictions.push("SLOT_FLOOR_MISMATCH");
+    for (const c of Q_COMPONENTS) {
+      const req = components[c].request;
+      if (req !== null && (req.dispatchedAtMs < en.decidedAtMs || req.dispatchedAtMs > D!)) {
+        contradictions.push(`SECURITY_DISPATCH_OUTSIDE_DECISION:${c}`);
+      }
+    }
+    if (contradictions.length > 0) return report("CONTRADICTED", "CROSS_BUNDLE", contradictions);
+  }
+
+  // Rows 6-14: every reason is collected.
+  const flow: string[] = [];
+  const evidence: string[] = [];
+  const requirement: string[] = [];
+  if (
+    res.outcome !== "DECIDED_PAPER_FLOW_ELIGIBLE" ||
+    res.paperOnlyFlowEligible !== true ||
+    res.paperFlowEligibleAsOfDecision !== true
+  ) {
+    flow.push("FLOW_NOT_ELIGIBLE", ...(res.refusals ?? []));
+  }
+  if (sec.role === "ABSENT") {
+    evidence.push(`MISSING_REQUIRED_EVIDENCE:SECURITY_ROLE:${sec.absenceReason ?? "UNKNOWN"}`);
+  } else {
+    const components = sec.components!;
+    const scoped = sec.scoped!;
+    const cutoff = res.enumeration!.cutoff.slot;
+    for (const c of Q_COMPONENTS) {
+      const comp = components[c];
+      const before = evidence.length;
+      // Row 8: absent.
+      if (comp.presence === "ABSENT") {
+        evidence.push(`MISSING_REQUIRED_EVIDENCE:${c}:${comp.absentReason ?? "NOT_REQUESTED"}`);
+      } else {
+        // Row 9: late or unread, from the owned ledger entry.
+        const req = comp.request;
+        if (req === null) evidence.push(`MISSING_REQUIRED_EVIDENCE:${c}:NO_LEDGER_ENTRY`);
+        else {
+          if (req.completedAtMs === null || req.completedAtMs > D!) {
+            evidence.push(`MISSING_REQUIRED_EVIDENCE:${c}:NOT_COMPLETE_BY_D`);
+          }
+          if (req.error !== null)
+            evidence.push(`MISSING_REQUIRED_EVIDENCE:${c}:ERROR:${req.error}`);
+          if (!req.bodyComplete) evidence.push(`MISSING_REQUIRED_EVIDENCE:${c}:BODY_NOT_READ`);
+        }
+        // Row 10: a body the bundle does not hold.
+        if (comp.basis === "PARTIAL") {
+          evidence.push(
+            comp.response === "WITHHELD" || comp.response === "REDACTED"
+              ? `MISSING_REQUIRED_EVIDENCE:${c}:BODY_WITHHELD`
+              : `MISSING_REQUIRED_EVIDENCE:${c}:BODY_UNAVAILABLE`,
+          );
+        }
+      }
+      // Row 13: an unreproduced component, when nothing above explains it.
+      if (evidence.length === before && comp.recomputation !== "REPRODUCED") {
+        evidence.push(`MISSING_REQUIRED_EVIDENCE:${c}:${comp.recomputation ?? "NOT_EVALUATED"}`);
+      }
+      // Row 12: slot values (only a slot that is present; a missing one comes from its code).
+      const slot = c === "LP_BATCH" ? scoped.contextSlots.lp : scoped.contextSlots.mint;
+      if (slot !== null && slot < cutoff) evidence.push(`EVIDENCE_BEFORE_CUTOFF:${c}`);
+      // Part codes (rows 9, 12, 13), and the candidates for row 14.
+      const negatives: string[] = [];
+      for (const name of PARTS_OF[c]) {
+        const part = scoped.parts[name];
+        if (part === null) continue;
+        const perPart = c === "MINT_ACCOUNT" && part.status !== "UNAVAILABLE";
+        const key = perPart ? name : c;
+        if (part.code === null) {
+          if (part.ok) continue;
+          if (name === "LP" && part.status === "BELOW_THRESHOLD") {
+            if (part.basis === "FULL") negatives.push("REQUIREMENT_FAILED:LP:BELOW_THRESHOLD");
+            else evidence.push(`MISSING_REQUIRED_EVIDENCE:${c}:${part.basis}`);
+          } else {
+            evidence.push(`EVIDENCE_UNUSABLE:${key}:UNCLASSIFIED:${part.status}`);
+          }
+          continue;
+        }
+        const cls = cpmmQualificationCodeClass(c, part.code);
+        // Row 8 already reports an absent component's missing evidence once.
+        if (cls === "MISSING" && comp.presence === "ABSENT") continue;
+        if (cls === "MISSING" || cls === "LATE") {
+          evidence.push(`MISSING_REQUIRED_EVIDENCE:${key}:${part.code}`);
+        } else if (cls === "SLOT_MISSING") {
+          evidence.push(`MISSING_REQUIRED_EVIDENCE:${c}:CONTEXT_SLOT`);
+        } else if (cls === "SLOT_BEFORE_CUTOFF") {
+          evidence.push(`EVIDENCE_BEFORE_CUTOFF:${c}`);
+        } else if (cls === "UNUSABLE") {
+          evidence.push(`EVIDENCE_UNUSABLE:${key}:${part.code}`);
+        } else if (cls === "REQUIREMENT") {
+          if (part.basis === "FULL") negatives.push(`REQUIREMENT_FAILED:${name}:${part.code}`);
+          else evidence.push(`MISSING_REQUIRED_EVIDENCE:${c}:${part.basis}`);
+        } else {
+          evidence.push(`EVIDENCE_UNUSABLE:${key}:UNCLASSIFIED:${part.code}`);
+        }
+      }
+      // Row 14: an established negative, only for a reproduced component with no row 8-13 reason.
+      if (evidence.length === before && comp.recomputation === "REPRODUCED") {
+        requirement.push(...negatives);
+      }
+    }
+    // Row 11.
+    if (sec.ownedTimingUndetermined) evidence.push("MISSING_REQUIRED_EVIDENCE:TIMING_UNDETERMINED");
+    // Row 13: scoped reasons not explained by a component.
+    for (const reason of scoped.reasons) {
+      if (!SCOPE_REASONS_COVERED.has(reason)) {
+        evidence.push(`MISSING_REQUIRED_EVIDENCE:SCOPE:${reason}`);
+      }
+    }
+  }
+  if (flow.length + evidence.length + requirement.length > 0) {
+    const primary: CpmmQualificationClass =
+      flow.length > 0
+        ? "FLOW_NOT_ELIGIBLE"
+        : evidence.length > 0
+          ? "EVIDENCE_MISSING"
+          : "REQUIREMENT_FAILED";
+    return report("NOT_QUALIFIED", primary, [...flow, ...evidence, ...requirement]);
+  }
+  // Rows 15-16: the best outcome needs the binding context; T3 keeps it below QUALIFIED.
+  const scoped = sec.scoped!;
+  const allOk = Q_PARTS.every(([name]) => scoped.parts[name]?.ok === true);
+  if (
+    sec.role === "PRESENT" &&
+    scoped.status === "ESTABLISHED" &&
+    sec.contextAvailable &&
+    scoped.lpAndAuthoritiesSatisfied &&
+    allOk
+  ) {
+    return report("REQUIREMENTS_UNDECIDED", "T3_OPEN", [
+      "REQUIREMENT_UNDECIDED:BUNDLER",
+      "REQUIREMENT_UNDECIDED:RUGCHECK",
+    ]);
+  }
+  // No row applies: never a pass.
+  return report("NOT_QUALIFIED", "EVIDENCE_MISSING", [
+    ...(scoped.status !== "ESTABLISHED" ? ["MISSING_REQUIRED_EVIDENCE:SCOPE:NOT_ESTABLISHED"] : []),
+    ...(sec.contextAvailable ? [] : ["MISSING_REQUIRED_EVIDENCE:SCOPE:CONTEXT_UNAVAILABLE"]),
+    ...(scoped.lpAndAuthoritiesSatisfied && allOk
+      ? []
+      : ["MISSING_REQUIRED_EVIDENCE:SCOPE:NOT_SATISFIED"]),
+    ...(sec.role === "PRESENT" ? [] : ["MISSING_REQUIRED_EVIDENCE:SECURITY_ROLE:NOT_PRESENT"]),
+  ]);
 }
