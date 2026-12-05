@@ -1,12 +1,32 @@
-# Step 7 CPMM Security Evidence Sealing Contract (Stage 4b, Proposed For Review)
+# Step 7 CPMM Security Evidence Sealing Contract (Stage 4b, Revision 2, For Review)
 
 **Status**: design only, for independent review. Nothing is implemented, wired or authorized. It
 builds on Stage 4a ([`cpmm-lp-security-evidence-step7-contract.md`](cpmm-lp-security-evidence-step7-contract.md),
-implementation accepted through `6916c4857b7b5738c2fd4b718e83fda2a37372c2`). No request,
-credential load, profile, limit, component pin, dependency, capture, operator packet, wallet or
-historical-evidence change is part of this slice or of this document. Every qualification and
-admission flag stays `false`. Capture `cpmm-active-window-04` is not qualified retroactively
-(§11).
+implementation accepted through `6916c4857b7b5738c2fd4b718e83fda2a37372c2` and integrated on
+`main` at `a8ea43e4b016f48482f34849067605a234052c9d`). No request, credential load, profile,
+limit, component pin, dependency, capture, operator packet, wallet or historical-evidence change
+is part of this slice or of this document. Every qualification and admission flag stays `false`.
+Capture `cpmm-active-window-04` is not qualified retroactively (§13).
+
+**Revision 2** answers the review of `c066234eaf10afddaddb8991a64aaf312cbc3983`:
+
+1. component-aware response handling: transparent jsonParsed mint data is retained when clean
+   (including Token-2022 negative controls), opaque encoded bytes keep decoded scanning and
+   whole-response withholding, and no error envelope is exempted beyond one narrow numeric-only
+   form (§10.1-§10.2);
+2. complete transport-consistency rules (serialization and pacing across adjacent lane entries,
+   unrelated ones included; LP request identity; response limits, byte counts, overflow and
+   `NOT_READ` fields from original counts; missing timing reported apart), each classified for
+   sealing and verification (§6.3-§6.5);
+3. contradictions provable from metadata are kept when a payload is unavailable; only
+   body-dependent conclusions are limited (§9.4), and the summary table is reconciled (§9.6);
+4. the executable sequence and interfaces from capture to verification (§3);
+5. canonical JSON encoding of BigInt-valued constants and the pinned LP mint seed literal (§5.2).
+
+**Review decisions (accepted)**: standalone bundles; the proposed purpose labels; one exchange
+per component; active-window linkage deferred; the current mint request kept, with both slots
+reported and no additional slot coherence claimed; T3 open and `securityRequirementsComplete`
+literal `false`; a bounded, single-pass canonical-base64 scan for provider JSON (§10.3).
 
 **Purpose**: make one CPMM security evaluation durable and independently checkable. Stage 4a
 evaluates caller-supplied evidence in memory; nothing records which requests were sent, what came
@@ -22,8 +42,10 @@ limits stay in Stage 4c; combined qualification stays in its later slice (Q).
   canonical SPL Token, scope `LP_AND_MINT_AUTHORITIES_ONLY`, `securityRequirementsComplete`
   literal `false`, owned and deep-frozen results).
 - Acquisition evidence (`scripts/cpmm-pool-acquisition-evidence.ts`): bounded input graph, exact
-  regenerated request bodies, payload states, the decoded-base64 credential scan
-  (`responseContainsOpaqueOrSensitiveAccounts`), the binding export, exclusive writes.
+  regenerated request bodies, payload states, the decoded-base64 scan
+  (`responseContainsOpaqueOrSensitiveAccounts`, which withholds any `data` value that is not a
+  base64 tuple, and so would withhold a normal jsonParsed mint response), the binding export,
+  exclusive writes.
 - History evidence (`scripts/cpmm-history-evidence.ts`, slice 2 contract §1-§8): one bundle per
   operation, owned and unrelated ledger entries, recorded claims kept apart from verification,
   separate verification results, status precedence, `LIMITED_BY_REDACTION`.
@@ -31,55 +53,47 @@ limits stay in Stage 4c; combined qualification stays in its later slice (Q).
   roles with absence reasons, runtime observations kept apart from facts verified after capture.
 - The credential sanitizer (`scripts/evidence-credential-sanitizer.ts`), which by its own header
   does not detect credentials "transformed by other encodings (base64, hex, compression)".
-- `PaperRequestSession` ledger entries (`seq`, `lane`, `owner`, `purpose`, `requestedIdentity`,
-  `jsonRpcId`, `dispatchedAtMs`, `completedAtMs`, `httpStatus`, `bodyComplete`, `error`) and
-  exchange evidence (`requestBody`, `bodyState`, `body`, `observedBodyBytes`,
-  `maxResponseBytes`; `url` and headers are never retained).
+- `PaperRequestSession`: per-lane serialization (a lane's next dispatch waits until the previous
+  exchange on that lane has completed and recorded `completedAtMs`) and per-lane dispatch-to-
+  dispatch pacing (`SOLANA_RPC` at least `2,500 ms`); `seq` assigned at dispatch; bounded body
+  reads that retain exactly `maxResponseBytes` bytes on overflow; observer evidence with
+  `bodyState`, `body`, `observedBodyBytes` and `maxResponseBytes` (`url` and headers are never
+  retained here).
 
 ## 0. Decisions in brief
 
-| Id      | Decision                                                                                                                                                                                                     |
-| ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **B1**  | One new module, `backend/src/scripts/cpmm-security-evidence.ts`: a synchronous sealer, an asynchronous read-only verifier, a binding export and one shared input builder. Nothing else changes (§2).         |
-| **B2**  | One bundle per security evaluation, at most one exchange per component (LP batch, mint account, RugCheck, bundler), no dependencies on other bundles (§3, §9).                                               |
-| **B3**  | Stage 4a inputs are built only from sealed exchanges and their ledger entries by one exported builder, used by the run (Stage 4c) and by the verifier. Callers never supply times or evaluation inputs (§5). |
-| **B4**  | Target, `D` and slot floor are recorded as supplied inputs with provenance labels; Q binds them to the active window (§4).                                                                                   |
-| **B5**  | The run's Stage 4a result is a recorded claim, kept apart and never used to fill anything; the verifier recomputes and compares (§6).                                                                        |
-| **B6**  | Three separate verification results (integrity, retention, recomputation) plus a scoped LP and authority result derived from all three (§7).                                                                 |
-| **B7**  | Decoded base64 account data is scanned for credentials; any finding withholds the whole response, never redacts inside base64 (§8).                                                                          |
-| **B8**  | Any redaction, withholding or omission limits recomputation; any contradiction anywhere blocks the scoped result (§7.4).                                                                                     |
-| **B9**  | `securityRequirementsComplete` stays literal `false` while T3 (RugCheck and bundler requirements) is undecided (§7.5).                                                                                       |
-| **B10** | Active-window linkage, retrieval, profiles and combined qualification are out of scope (§9, §12).                                                                                                            |
+| Id      | Decision                                                                                                                                                                                                                       |
+| ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **B1**  | One new module, `backend/src/scripts/cpmm-security-evidence.ts`: capture, a shared builder, a claim projection, a synchronous sealer, an asynchronous read-only verifier and a binding export. Nothing else changes (§2, §3).  |
+| **B2**  | One standalone bundle per security evaluation, at most one exchange per component (LP batch, mint account, RugCheck, bundler), no dependencies on other bundles (§4, §11). Accepted.                                           |
+| **B3**  | Stage 4a inputs are built only from owned raw exchanges and their ledger entries by one builder, used by the run and by the verifier on bytes reconstructed from the bundle. The run never reads a bundle (§3, §7).            |
+| **B4**  | Target, `D` and slot floor are recorded as supplied inputs with provenance labels; Q binds them to the active window (§5.1).                                                                                                   |
+| **B5**  | Evaluator constants are recorded in a canonical JSON form (BigInt as `{ "$bigint": "<decimal>" }`, sorted keys) and compared in that form; the LP mint seed is a documented pinned literal (§5.2).                             |
+| **B6**  | The run's Stage 4a result is a recorded claim, kept apart and never used to fill anything; the verifier recomputes and compares (§8.3, §9.4).                                                                                  |
+| **B7**  | Transport consistency is checked from original counts and the whole ledger from `seq` 1: response limits, byte counts, overflow prefix, `NOT_READ` fields, LP request identity, per-lane serialization and pacing (§6).        |
+| **B8**  | Separate integrity, retention and recomputation results, a transport sub-result that lists contradictions and missing timing apart, and a scoped LP and authority result derived from all of them (§9).                        |
+| **B9**  | When a body is unavailable, conclusions Stage 4a draws before reading a body are still established and compared; only body-dependent conclusions are limited. Any provable contradiction blocks the scoped result (§9.4).      |
+| **B10** | Component-aware credential handling: transparent jsonParsed mint data retained when clean; opaque encoded bytes decoded and scanned, withholding the whole response on any finding; bounded base64-string scan for JSON (§10). |
+| **B11** | `securityRequirementsComplete` stays literal `false` while T3 is undecided; both LP and mint context slots are reported with `slotCoherence: "NOT_CLAIMED"` (§9.7).                                                            |
+| **B12** | Active-window linkage, retrieval, profiles and combined qualification are out of scope (§11, §14).                                                                                                                             |
 
 ## 1. What exists and what is missing
 
-| Need                         | Exists                                                                | Missing (this slice)                                                                              |
-| ---------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| LP and authority evaluation  | Stage 4a modules, pure and offline                                    | Nothing; reused unchanged                                                                         |
-| Retained requests, responses | Acquisition and history sealers, each for its own requests            | A bundle for the four security exchanges, with ledger ownership and dispatch and completion times |
-| Credential protection        | Sanitizer; acquisition's decoded-base64 scan (private to that module) | The same protections for the LP batch (base64), the jsonParsed mint account and provider JSON     |
-| Independent re-derivation    | Acquisition and history verifiers                                     | Recomputation through Stage 4a §4-§6 from retained original bytes, compared with the run's claim  |
-| Binding for later slices     | `checkCpmmLpResultBinding` (in memory only)                           | A credential-free, digest-bound export a later slice can consume                                  |
-| Retrieval inside the run     | None                                                                  | Stage 4c (not here)                                                                               |
+| Need                         | Exists                                                                                    | Missing (this slice)                                                                           |
+| ---------------------------- | ----------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| LP and authority evaluation  | Stage 4a modules, pure and offline                                                        | Nothing; reused unchanged                                                                      |
+| Retained requests, responses | Acquisition and history sealers, each for its own requests                                | A bundle for the four security exchanges, with ledger ownership, transport checks and timing   |
+| Credential protection        | Sanitizer; acquisition's decoded-base64 scan (private, base64-only, withholds jsonParsed) | Component-aware handling for the LP batch, the jsonParsed mint account and provider JSON       |
+| Independent re-derivation    | Acquisition and history verifiers                                                         | Recomputation through Stage 4a from reconstructed raw exchanges, compared with the run's claim |
+| Binding for later slices     | `checkCpmmLpResultBinding` (in memory only)                                               | A credential-free, digest-bound export a later slice can consume                               |
+| Retrieval inside the run     | None                                                                                      | Stage 4c (not here)                                                                            |
 
 ## 2. Scope
 
 **In Stage 4b** (one implementation commit series, then a separate pin-allowance commit):
 
 - `backend/src/scripts/cpmm-security-evidence.ts` (new) and `cpmm-security-evidence.test.ts`
-  (new). Exports, all pure apart from the sealer's writes and the verifier's reads:
-  - `CPMM_SECURITY_EVIDENCE_ROOT_SEGMENTS` = `["data", "research", "cpmm-security"]`,
-    `CPMM_SECURITY_EVIDENCE_FILES`, `CPMM_SECURITY_PURPOSES`, `CPMM_SECURITY_EVIDENCE_LIMITS`,
-    `CPMM_SECURITY_EVIDENCE_FALSE_FLAGS`.
-  - `buildCpmmSecurityEvaluationInput(...)`: the shared builder (§5). Synchronous and pure.
-  - `sealCpmmSecurityEvidence(input, write?)`: synchronous; validates, sanitizes, renders and
-    residue-scans every file before creating the bundle directory; never evaluates (§6).
-  - `verifyCpmmSecurityEvidence(dir)`: asynchronous, because Stage 4a's LP mint derivation is
-    asynchronous (`PublicKey.findProgramAddress` in the installed `@solana/web3.js` `3.1.1`).
-    Read-only (§7).
-  - `verifyCpmmSecurityEvidenceForBinding(dir)`: asynchronous; returns the verification, the
-    manifest digest of the bytes read and, only when the scoped result is established, a
-    credential-free context (§9).
+  (new), with the interfaces in §3.
 - Exact entries for the test in `scripts/vitest.cpmm-scripts.config.ts` (asserted in
   `scripts/verify-isolated.test.mjs`).
 - Pin allowances (separate commit): the two new paths, exactly, in
@@ -90,148 +104,333 @@ limits stay in Stage 4c; combined qualification stays in its later slice (Q).
 pool-state adapter, the sanitizer, `PaperRequestSession`, the acquisition, history, observation,
 reconciliation and active-window result modules, every profile, limit, component pin, dependency
 and operator script. Private helpers needed from accepted modules (bounded graph copy, payload
-sealer, decoded-base64 scan, directory safety, residue scan) are **ported** with a provenance note,
-not imported, as the history sealer did.
+sealer, the decoded-base64 tuple scan, directory safety, residue scan) are **ported** with a
+provenance note, not imported, as the history sealer did. The ported tuple scan is extended only
+inside the new module (§10); the acquisition module keeps its own behavior.
 
-## 3. Bundle model and files
+## 3. Executable sequence and interfaces
+
+### 3.1 Sequence
+
+```
+Stage 4c run (later slice)                        Stage 4b module (this contract)
+--------------------------                        -------------------------------
+PaperRequestSession.dispatch(...)
+  onExchangeComplete(evidence)  ----------------> captureCpmmSecurityExchange(component, evidence)
+                                                    owned raw exchange, in memory only
+at D:                           ----------------> buildCpmmSecurityEvaluationInput(...)   (sync, pure)
+  await evaluateCpmmPaperSecurityContext(params)    Stage 4a, unchanged
+  the run uses the result (paper only)
+after D:                        ----------------> sealCpmmSecurityEvidence(...)           (sync)
+                                                    raw exchanges + ledger from seq 1 + runtime result
+any time later, any process:    ----------------> await verifyCpmmSecurityEvidence(dir)
+                                                    read -> integrity -> reconstruct raw exchanges
+                                                    from retained original bytes -> same builder
+                                                    -> Stage 4a -> compare with the recorded claim
+```
+
+- The run's evaluation depends only on in-memory raw exchanges. It never reads, waits for or
+  depends on a sealed bundle; a seal failure never changes the runtime result (Stage 4c records
+  it).
+- The sealer consumes the same raw exchanges and the runtime result; it never evaluates.
+- The verifier never uses runtime state. It reconstructs the same raw representation from
+  retained original bytes; when every payload is `ORIGINAL`, the reconstructed raw exchanges are
+  deep-equal to the captured ones (tested, §12 SV16).
+
+### 3.2 Interfaces
+
+```ts
+type CpmmSecurityComponent = "LP_BATCH" | "MINT_ACCOUNT" | "RUGCHECK" | "BUNDLER";
+
+/** Owned copy of one observed exchange. No URL, method or headers. */
+interface CpmmSecurityRawExchange {
+  readonly component: CpmmSecurityComponent;
+  readonly entry: PaperRequestLedgerEntry; // copied, as completed
+  readonly requestBody: string | null; // JSON-RPC body; null for the two GET providers
+  readonly bodyState: "COMPLETE" | "PARTIAL_OVERFLOW" | "NOT_READ";
+  readonly body: Uint8Array | null; // owned copy of the bytes the session retained
+  readonly observedBodyBytes: number | null;
+  readonly maxResponseBytes: number;
+}
+type CpmmSecurityComponentSlot =
+  | CpmmSecurityRawExchange
+  | { readonly absent: "NOT_REQUESTED" | "DECLINED" };
+interface CpmmSecurityRawEvidence {
+  readonly lp: CpmmSecurityComponentSlot;
+  readonly mintAccount: CpmmSecurityComponentSlot;
+  readonly rugCheck: CpmmSecurityComponentSlot;
+  readonly bundler: CpmmSecurityComponentSlot;
+}
+
+/** Sync. Checks the method for the component (POST for RPC, GET for providers), then copies. */
+function captureCpmmSecurityExchange(
+  component: CpmmSecurityComponent,
+  observed: PaperRequestExchangeEvidence,
+): { ok: true; exchange: CpmmSecurityRawExchange } | { ok: false; code: string };
+
+/** Sync, pure, deterministic. Never mutates or freezes its input. */
+function buildCpmmSecurityEvaluationInput(input: {
+  target: { poolAddress: string; candidateMint: string };
+  decisionTimeMs: number;
+  minimumContextSlot: number;
+  evidence: CpmmSecurityRawEvidence;
+}):
+  | {
+      ok: true;
+      params: CpmmPaperSecurityParams; // exactly what Stage 4a receives
+      preconditions: {
+        lpRequestIdentity: "MATCHES" | "MISMATCH" | "NOT_APPLICABLE";
+        mintRequestIdentity: "MATCHES" | "MISMATCH" | "NOT_APPLICABLE";
+      };
+    }
+  | { ok: false; code: string };
+
+/** Pure fixed projection of a Stage 4a result (§8.3); used by the sealer and the verifier. */
+function projectCpmmSecurityRuntimeClaim(result: CpmmPaperSecurityResult): CpmmSecurityRuntimeClaim;
+
+/** Sync; validates, sanitizes, renders and residue-scans everything before any write. */
+function sealCpmmSecurityEvidence(
+  input: SealCpmmSecurityEvidenceInput, // §8.1
+  write?: (fd: number, data: Buffer) => void,
+): SealCpmmSecurityEvidenceResult;
+
+/** Async (Stage 4a's LP mint derivation is async in @solana/web3.js 3.1.1). Read-only. */
+function verifyCpmmSecurityEvidence(dir: string): Promise<CpmmSecurityVerification>; // §9
+function verifyCpmmSecurityEvidenceForBinding(dir: string): Promise<{
+  verification: CpmmSecurityVerification;
+  manifestSha256: string | null; // of the bytes read, even on failure
+  context: CpmmSecurityBindingContext | null; // §11
+}>;
+```
+
+Also exported: `CPMM_SECURITY_EVIDENCE_ROOT_SEGMENTS` (`["data", "research", "cpmm-security"]`),
+`CPMM_SECURITY_EVIDENCE_FILES`, `CPMM_SECURITY_PURPOSES`, `CPMM_SECURITY_EVIDENCE_LIMITS`,
+`CPMM_SECURITY_EVIDENCE_FALSE_FLAGS`, `CPMM_SECURITY_EVALUATOR_CONSTANTS` (the canonical form,
+§5.2). The verifier calls the builder through a module-private variant that marks components
+whose body is unavailable (§9.4); the exported builder has no such option, so the run cannot use
+it.
+
+The builder's preconditions exist because Stage 4a cannot check them: its LP input has no
+`requestedIdentity`, and its mint input does not carry the request body. Stage 4c must treat a
+`MISMATCH` as blocking; the verifier reports it as a contradiction (§6.3).
+
+## 4. Bundle model and files
 
 - **Location**: `<projectRoot>/data/research/cpmm-security/<bundleId>/`; `bundleId` matches the
   established pattern `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` (not all dots, no reserved Windows
   name). A path is used only to write or read and is never persisted.
-- **One bundle per evaluation** at one `D` for one pool and mint. A second evaluation is a second
-  bundle; nothing is appended.
+- **One standalone bundle per evaluation** at one `D` for one pool and mint. A second evaluation
+  is a second bundle; nothing is appended.
 - **Components**: `LP_BATCH`, `MINT_ACCOUNT`, `RUGCHECK`, `BUNDLER`. Each is `EXCHANGE` (exactly
-  one retained exchange) or `ABSENT` with a reason: `NOT_REQUESTED` (the run did not create the
-  request) or `DECLINED` (the session refused it; no ledger entry). Two exchanges for one
-  component refuse the seal (`SEAL_REFUSED:COMPONENT_DUPLICATED`); retries are a Stage 4c
-  question (§12 Q4).
+  one retained exchange) or `ABSENT` with `NOT_REQUESTED` (the run did not create the request) or
+  `DECLINED` (the session refused it; no ledger entry). Two exchanges for one component refuse the
+  seal (`SEAL_REFUSED:COMPONENT_DUPLICATED`).
+- **Ledger**: the session's whole ledger from `seq` 1 at sealing time, so every owned entry's
+  same-lane predecessor is retained (§6.4).
 - Every file is JSON (`JSON.stringify(value, null, 2)` plus a newline) with `kind` and `version`,
   listed in the manifest except the manifest itself:
 
-| File                         | Kind                           | Content                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| ---------------------------- | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `security-plan.json`         | `CPMM_SECURITY_PLAN`           | `bundleId`; `executionContext: "PAPER_SIMULATION"`; supplied `target { poolAddress, candidateMint }`, `decisionTimeMs`, `minimumContextSlot` with provenance labels (§4); evaluator constants (§4.2); caller-supplied `componentVersions` (commit identifiers); the purpose labels; the fixed endpoint labels; the component table (§3, presence and absence reasons); `credentialsRecorded: false`; the false flags.                                                                                                         |
-| `session-ledger.json`        | `CPMM_SECURITY_SESSION_LEDGER` | The contiguous ledger snapshot supplied with the exchanges: `startLength`, `endLength`; owned entries (the components' `seq`s) with every ledger field; unrelated entries projected to `{ seq, lane, owner, purpose, dispatchedAtMs, completedAtMs }` only (no identity, JSON-RPC id, status, error, URL or body); counts by lane, owner and purpose.                                                                                                                                                                         |
-| `exchanges/<component>.json` | `CPMM_SECURITY_EXCHANGE`       | One per `EXCHANGE` component (`lp-batch.json`, `mint-account.json`, `rugcheck.json`, `bundler.json`): `component`, the frozen ledger `entry`, the request (JSON-RPC body as a sealed payload; for the two GET providers a fixed descriptor `{ method: "GET", endpointLabel, pathTemplate }` and no URL), `bodyState`, `observedBodyBytes`, `maxResponseBytes`, the response as a sealed payload (§8).                                                                                                                         |
-| `lp-accounts.json`           | `CPMM_SECURITY_LP_ACCOUNTS`    | Per position `POOL`, `VAULT0`, `VAULT1`, `LP_MINT`, in request order: the requested address; when the LP response is retained `ORIGINAL` and its account tuple decodes canonically, `owner`, `lamports`, `executable`, the response context slot, `decodedBytes` and `decodedSha256`; otherwise `{ state: "NOT_AVAILABLE", reason }` (`RESPONSE_NOT_ORIGINAL`, `RESPONSE_NOT_READ`, `ACCOUNT_MISSING`, `ACCOUNT_NOT_DECODABLE`). An index only: no account bytes are stored twice, and it is never an input to recomputation. |
-| `runtime-claims.json`        | `CPMM_SECURITY_RUNTIME_CLAIMS` | The run's Stage 4a result as a fixed projection (§6.2), or `null` with `reason: "NOT_EVALUATED_BEFORE_SEAL"`. A claim, never evidence.                                                                                                                                                                                                                                                                                                                                                                                        |
-| `report.json`                | `CPMM_SECURITY_REPORT`         | File digests (path, bytes, SHA-256) of every file above; payload summary `{ original, redacted, withheld, notCaptured }`; `credentialsRecorded: false`; `endpointUrlsRecorded: false`; `headersRecorded: false`; the false flags; `recomputation: { status: "NOT_EVALUATED_AT_SEALING" }`.                                                                                                                                                                                                                                    |
-| `security-manifest.json`     | `CPMM_SECURITY_MANIFEST`       | Written **last**: `kind`, `version`, `bundleId`, `evidenceSchemaVersion: 1`, evaluator constants, component versions, and the sorted file list `[{ path, bytes, sha256 }]`.                                                                                                                                                                                                                                                                                                                                                   |
+| File                         | Kind                           | Content                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ---------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `security-plan.json`         | `CPMM_SECURITY_PLAN`           | `bundleId`; `executionContext: "PAPER_SIMULATION"`; supplied `target`, `decisionTimeMs`, `minimumContextSlot` with provenance labels (§5.1); `sessionLanes` (per lane `pacingMs` and `maxResponseBytes`, labelled `SUPPLIED_SESSION_LIMITS`); the canonical evaluator constants (§5.2); caller-supplied `componentVersions`; the purpose labels; the fixed endpoint labels; the component table (presence, absence reasons); `credentialsRecorded: false`; the false flags.          |
+| `session-ledger.json`        | `CPMM_SECURITY_SESSION_LEDGER` | `startLength: 0`, `endLength`; owned entries (the components' `seq`s) with every ledger field; unrelated entries projected to `{ seq, lane, owner, purpose, dispatchedAtMs, completedAtMs }` only (no identity, JSON-RPC id, status, error, URL or body); counts by lane, owner and purpose.                                                                                                                                                                                         |
+| `exchanges/<component>.json` | `CPMM_SECURITY_EXCHANGE`       | One per `EXCHANGE` component (`lp-batch.json`, `mint-account.json`, `rugcheck.json`, `bundler.json`): `component`, the ledger `entry`, the request (JSON-RPC body as a sealed payload; for the two GET providers a fixed descriptor `{ method: "GET", endpointLabel, pathTemplate }` and no URL), `bodyState`, `observedBodyBytes`, `maxResponseBytes`, `overflowExcessBytes` (overflow only), the response as a sealed payload with its `responseClass` and handling outcome (§10). |
+| `lp-accounts.json`           | `CPMM_SECURITY_LP_ACCOUNTS`    | Per position `POOL`, `VAULT0`, `VAULT1`, `LP_MINT`, in request order: the requested address; when the LP response is retained `ORIGINAL` and its tuple decodes canonically, `owner`, `lamports`, `executable`, the context slot, `decodedBytes` and `decodedSha256`; otherwise `{ state: "NOT_AVAILABLE", reason }`. An index only: no account bytes are stored twice, and it is never an input to recomputation.                                                                    |
+| `runtime-claims.json`        | `CPMM_SECURITY_RUNTIME_CLAIMS` | `projectCpmmSecurityRuntimeClaim(runtimeResult)` (§8.3), or `null` with `reason: "NOT_EVALUATED_BEFORE_SEAL"`. A claim, never evidence.                                                                                                                                                                                                                                                                                                                                              |
+| `report.json`                | `CPMM_SECURITY_REPORT`         | File digests (path, bytes, SHA-256); payload summary `{ original, redacted, withheld, notCaptured }`; `credentialsRecorded: false`; `endpointUrlsRecorded: false`; `headersRecorded: false`; the false flags; `recomputation: { status: "NOT_EVALUATED_AT_SEALING" }`.                                                                                                                                                                                                               |
+| `security-manifest.json`     | `CPMM_SECURITY_MANIFEST`       | Written **last**: `kind`, `version`, `bundleId`, `evidenceSchemaVersion: 1`, the canonical evaluator constants, component versions, and the sorted file list `[{ path, bytes, sha256 }]`.                                                                                                                                                                                                                                                                                            |
+
+**Sealed payload** (the observation sealer's shape): `state` (`ORIGINAL`, `REDACTED`, `WITHHELD`,
+`NOT_CAPTURED`), `originalBytes` and `originalSha256` (always, except `NOT_CAPTURED`), and for
+stored states `storedBytes`, `storedSha256`, `encoding`, `stored`. Transport checks use
+`originalBytes`, never `storedBytes` (§6.2).
 
 **Never persisted**: endpoint URLs (including any key in a URL), request or response headers
 (including `x-api-key`), filesystem paths, environment values, raw exception text, caller-supplied
 credentials or anything derived from them except sanitizer markers.
 
 **Interrupted evaluations** are sealed like any other: components the run never requested are
-`ABSENT`, a request without a completion keeps `completedAtMs: null`, a body that was not read is
-`NOT_CAPTURED`. A process that dies before sealing leaves no bundle. Stage 4b adds no write-ahead
-record.
+`ABSENT`, an unread body is `NOT_CAPTURED`, an in-flight unrelated entry keeps
+`completedAtMs: null`. A process that dies before sealing leaves no bundle. Stage 4b adds no
+write-ahead record.
 
-## 4. Binding
+## 5. Binding
 
-### 4.1 Supplied inputs (recorded, not established)
+### 5.1 Supplied inputs (recorded, not established)
 
 | Field                | Provenance label recorded | Established by                                                                               |
 | -------------------- | ------------------------- | -------------------------------------------------------------------------------------------- |
 | `target`             | `SUPPLIED_TARGET`         | Q, against the acquisition and active-window result                                          |
 | `decisionTimeMs`     | `SUPPLIED_DECISION_TIME`  | Q, against the active-window result's captured `D` (whose own provenance limits stay stated) |
 | `minimumContextSlot` | `SUPPLIED_SLOT_FLOOR`     | Stage 4c chooses the source (acquisition slot or cutoff slot, F2); Q checks it               |
+| `sessionLanes`       | `SUPPLIED_SESSION_LIMITS` | Stage 4c's reviewed profile; Q may compare                                                   |
 
-The sealer validates the three with the Stage 4a input rules (`checkCpmmEvaluationInputs`) and
-records them exactly. An invalid value refuses the seal (`SEAL_REFUSED:EVALUATION_INPUT_INVALID:
-<code>`); Stage 4a would evaluate nothing, so there is nothing to seal. Stage 4b never derives
-them from another bundle (§12 Q1).
+The sealer validates target, `D` and floor with `checkCpmmEvaluationInputs` and records them
+exactly; an invalid value refuses (`SEAL_REFUSED:EVALUATION_INPUT_INVALID:<code>`). `sessionLanes`
+must give every lane positive safe-integer `pacingMs` and `maxResponseBytes`, with `SOLANA_RPC`
+pacing at least `2,500 ms` (the session's own rule); otherwise `SEAL_REFUSED:SESSION_LIMITS_INVALID`.
+Nothing is derived from another bundle (standalone, accepted).
 
-### 4.2 Evaluator constants (bound, checked by the verifier)
+### 5.2 Evaluator constants: canonical form
 
-`method: "CPMM_HOLDER_BURN_ONLY_V1"`, `lpPolicy: "CPMM_LP_EVIDENCE_POLICY_V1"`, `lpPolicyValues`
-(threshold `90/100`, baseline `100`, age `15,000 ms`, skew `0`, decimals `9`, verbatim from
-`CPMM_LP_EVIDENCE_POLICY`), `securityPolicy` (verbatim `PAPER_SECURITY_CONTEXT_POLICY`), `scope:
-"LP_AND_MINT_AUTHORITIES_ONLY"`, `upstreamCommit: "b3187ae53a1b95a201f855a59024a12ca8f5b51a"`,
-`lpMintSeed: "pool_lp_mint"`. All are copied from the Stage 4a exports at sealing, never typed in.
-The verifier requires them to equal its own imports; any difference stops recomputation at
-`NOT_EVALUATED` with `EVALUATOR_VERSION_UNSUPPORTED`. A bundle is never silently reinterpreted
-under a later method or policy.
+**Canonical JSON encoding** (`canonicalConstant`, module-private, applied identically at sealing
+and verification):
 
-### 4.3 Component versions
+- `bigint` becomes `{ "$bigint": "<decimal>" }`, decimal matching `^-?(0|[1-9][0-9]{0,38})$`;
+- a `number` must be finite and not `-0`; it is kept as a JSON number;
+- strings, booleans and `null` are kept;
+- plain objects are rewritten with keys in ascending code-unit order; arrays keep their order;
+- anything else (`undefined`, functions, symbols, class instances) is an error. At module load an
+  error makes the module refuse every seal and verification (`EVALUATOR_CONSTANTS_INVALID`),
+  which a test pins.
+
+The recorded constants are compared with the verifier's own canonical form after both are
+serialized by `JSON.stringify` of the canonical value: byte equality, so key order in the stored
+file is irrelevant but every value, type and tag must match. Any difference stops recomputation
+at `NOT_EVALUATED` with `EVALUATOR_VERSION_UNSUPPORTED`.
+
+**Imported from Stage 4a** (never retyped): `CPMM_LP_METHOD`, `CPMM_LP_POLICY_ID`,
+`CPMM_LP_UPSTREAM_COMMIT`, `CPMM_LP_EVIDENCE_POLICY`, `PAPER_SECURITY_CONTEXT_POLICY`,
+`CPMM_PAPER_SECURITY_SCOPE`. `CPMM_LP_EVIDENCE_POLICY` holds BigInts; its canonical form is:
+
+```json
+{
+  "clockSkewToleranceMs": 0,
+  "executionContext": "PAPER_SIMULATION",
+  "expectedLpMintDecimals": 9,
+  "id": "CPMM_LP_EVIDENCE_POLICY_V1",
+  "initialUnmintedLp": { "$bigint": "100" },
+  "maxEvidenceAgeMs": 15000,
+  "thresholdDenominator": { "$bigint": "100" },
+  "thresholdNumerator": { "$bigint": "90" }
+}
+```
+
+**Pinned literal** (not imported): `lpMintSeed: "pool_lp_mint"`. Stage 4a keeps `POOL_LP_MINT_SEED`
+private and it is not exported; Stage 4b does not change that. The new module declares its own
+`CPMM_LP_MINT_SEED_PINNED = "pool_lp_mint"` with a provenance comment (`states/pool.rs:8` at
+`b3187ae53a1b95a201f855a59024a12ca8f5b51a`) and records it as
+`{ "lpMintSeed": "pool_lp_mint", "lpMintSeedSource": "PINNED_LITERAL" }`. Drift is caught by a
+test, not by import: an LP mint derived with the pinned literal is accepted by Stage 4a, and one
+derived with any other seed is refused (§12 SV20).
+
+### 5.3 Component versions
 
 `componentVersions` is a caller-supplied record of commit identifiers (`^[0-9a-f]{7,40}$`) for
 `lpEvidence`, `securityContext`, `acceptedSecurityContext`, `mintParser`, `poolStateAdapter`,
 `requestSession`, `sanitizer` and `securityEvidence`, as in the history bundle. Plan and manifest
 must agree (integrity). The verifier checks format and agreement only; it cannot prove which code
-ran (§11).
+ran (§13).
 
-### 4.4 LP mint and account positions
+### 5.4 LP mint, positions and slots
 
-The expected LP mint is never recorded as an input: it is the `pool_lp_mint` PDA of the pool,
-which Stage 4a derives and checks itself. The LP batch request must be the canonical body (§5.2)
-for keys `[poolAddress, vault0, vault1, lpMint]`; key 0 must equal the supplied pool. The vaults
-and LP mint are whatever the run requested; Stage 4a's adapter and guard 7 decide whether they
-match the pool state. `lp-accounts.json` records the positions so a reader can see them without
-decoding, and the verifier recomputes it.
+The expected LP mint is never an input: Stage 4a derives the PDA and checks request position 3
+against it. Key 0 of the LP request must equal the supplied pool (Stage 4a's adapter) and the LP
+entry's `requestedIdentity` (§6.3). `lp-accounts.json` records the four positions; the verifier
+recomputes it.
 
-## 5. Ledger ownership, requests and the shared builder
+The mint request keeps the accepted loader's form, without a slot floor (accepted). The LP
+context slot and the mint account's context slot are each reported where established;
+`slotCoherence` is literal `"NOT_CLAIMED"`, and nothing in Stage 4b compares the two slots or the
+mint slot with the floor.
 
-### 5.1 Ledger ownership
+## 6. Ledger ownership, requests and transport consistency
 
-- Every `EXCHANGE` component's `entry.seq` appears **exactly once** in the supplied snapshot with
-  identical ledger fields; `endLength === startLength + entries.length`; seqs are contiguous and
-  increasing. Otherwise `SEAL_REFUSED:LEDGER_SNAPSHOT_INVALID:<code>`.
-- Owned entries carry `owner: "SECURITY"` and, by component, the accepted loader's labels
-  where one exists (`PaperCandidateSecurityEvidenceLoader.ts`): `MINT_ACCOUNT` lane `SOLANA_RPC`,
-  purpose `CANDIDATE_MINT_ACCOUNT`; `RUGCHECK` lane `RUGCHECK`, purpose `RUGCHECK_REPORT`;
-  `BUNDLER` lane `SOLANA_TRACKER`, purpose `SOLANA_TRACKER_BUNDLERS`. The LP batch has no accepted
-  label (the loader's `LP_ACQUISITION` is AMM v4), so it gets a new one: lane `SOLANA_RPC`, purpose
-  `CPMM_LP_SECURITY_BATCH`. Any other combination refuses
-  (`SEAL_REFUSED:OWNERSHIP_INVALID:<component>`). Ledger purposes are free strings, separate from
-  the budget manager's `RequestPurpose`; Stage 4c decides budget accounting (§12 Q2).
-- `requestedIdentity`: the pool address for `LP_BATCH`, the candidate mint for the other three.
-  A different identity is sealed and reported by recomputation (Stage 4a refuses it), not
-  repaired.
-- No `SECURITY` entry with one of these four purposes may appear in the snapshot outside the
-  components (`SEAL_REFUSED:UNCLAIMED_SECURITY_DISPATCH`): every security dispatch in the window
-  is accounted for.
+### 6.1 Ownership and requests
 
-### 5.2 Requests
+- **Labels** (accepted): owner `SECURITY`; `LP_BATCH` lane `SOLANA_RPC`, purpose
+  `CPMM_LP_SECURITY_BATCH`; `MINT_ACCOUNT` lane `SOLANA_RPC`, purpose `CANDIDATE_MINT_ACCOUNT`;
+  `RUGCHECK` lane `RUGCHECK`, purpose `RUGCHECK_REPORT`; `BUNDLER` lane `SOLANA_TRACKER`, purpose
+  `SOLANA_TRACKER_BUNDLERS` (the last three are the accepted loader's).
+- **Requests**:
+  - `LP_BATCH`: `POST`, body exactly
+    `{"jsonrpc":"2.0","id":<jsonRpcId>,"method":"getMultipleAccounts","params":[[<4 keys>],{"commitment":"confirmed","encoding":"base64","minContextSlot":<floor>}]}`.
+  - `MINT_ACCOUNT`: `POST`, the accepted loader's body exactly,
+    `{"jsonrpc":"2.0","id":<jsonRpcId>,"method":"getAccountInfo","params":[<mint>,{"encoding":"jsonParsed","commitment":"confirmed"}]}`.
+  - `RUGCHECK`, `BUNDLER`: `GET`, no body; descriptor with the fixed path template
+    (`/v1/tokens/{mint}/report`; `/tokens/{mint}/bundlers`) and endpoint label. The URL is never
+    an input, so its host, query and any embedded key cannot be persisted.
 
-- `LP_BATCH`: `POST`, body exactly
-  `{"jsonrpc":"2.0","id":<jsonRpcId>,"method":"getMultipleAccounts","params":[[4 keys],{"commitment":"confirmed","encoding":"base64","minContextSlot":<floor>}]}`
-  regenerated from `entry.jsonRpcId`, the four keys and the plan's floor; any difference refuses
-  (`SEAL_REFUSED:REQUEST_STRUCTURE_INVALID:LP_BATCH`).
-- `MINT_ACCOUNT`: `POST`, the accepted loader's body exactly,
-  `{"jsonrpc":"2.0","id":<jsonRpcId>,"method":"getAccountInfo","params":[<mint>,{"encoding":"jsonParsed","commitment":"confirmed"}]}`,
-  regenerated the same way. It carries no slot floor, and Stage 4a does not hold the mint
-  account's context slot to one (§12 Q3).
-- `RUGCHECK`, `BUNDLER`: `GET`, no body. The retained descriptor is the fixed path template
-  (`/v1/tokens/{mint}/report`; `/tokens/{mint}/bundlers`) and endpoint label; the URL is never an
-  input to the sealer, so its host, query and any embedded key cannot be persisted. That the URL
-  matched the template is a Stage 4c property, not something a bundle can show (§11).
+### 6.2 Exchange transport invariants
 
-### 5.3 Shared builder
+From the session's own behavior. All byte counts are original counts (`originalBytes` of the
+sealed payload, the session's `observedBodyBytes`), never stored counts, so redaction markers
+cannot move a check.
 
-`buildCpmmSecurityEvaluationInput({ plan, components })` turns sealed exchanges into the exact
-`CpmmPaperSecurityParams` Stage 4a receives. Stage 4c calls it at run time; the verifier calls it
-on reconstructed exchanges. It never reads a caller-supplied time, status or parsed body:
+| Id  | Rule                                                                                                                                                                                                                                                                                                       |
+| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| T1  | `maxResponseBytes` is a positive safe integer and at most the recorded `sessionLanes[lane].maxResponseBytes`                                                                                                                                                                                               |
+| T2  | `bodyState` is `COMPLETE`, `PARTIAL_OVERFLOW` or `NOT_READ`                                                                                                                                                                                                                                                |
+| T3  | `COMPLETE`: body present; `observedBodyBytes` a safe integer equal to the body's original length and at most `maxResponseBytes`; `entry.bodyComplete === true`; `entry.httpStatus` non-null; `entry.error === null`                                                                                        |
+| T4  | `PARTIAL_OVERFLOW`: body present with original length exactly `maxResponseBytes`; `observedBodyBytes > maxResponseBytes`; `overflowExcessBytes === observedBodyBytes - maxResponseBytes` (at least 1); `entry.bodyComplete === false`; `entry.error === "RESPONSE_TOO_LARGE"`; `entry.httpStatus` non-null |
+| T5  | `NOT_READ`: `body === null` and `observedBodyBytes === null`; `entry.bodyComplete === false`; `entry.error` non-null                                                                                                                                                                                       |
+| T6  | `entry.completedAtMs` non-null and at or after `entry.dispatchedAtMs` for every owned exchange (the session sets it before the observer runs)                                                                                                                                                              |
+| T7  | `entry.httpStatus`, when non-null, is a safe integer from 100 to 599                                                                                                                                                                                                                                       |
 
-| Stage 4a field                             | Source                                                                            |
-| ------------------------------------------ | --------------------------------------------------------------------------------- |
-| LP `requestedAddresses`                    | The four keys of the regenerated request body                                     |
-| LP and mint `expectedRequestId`            | `entry.jsonRpcId`                                                                 |
-| LP `dispatchedAtMs`, `completedAtMs`       | `entry.dispatchedAtMs`, `entry.completedAtMs`                                     |
-| Token-level `timing`                       | `entry.dispatchedAtMs`, `entry.completedAtMs`                                     |
-| Token-level `retrievedAtMs`                | `entry.dispatchedAtMs` (so Stage 4a's equality rule holds by construction)        |
-| `requestedMint`                            | `entry.requestedIdentity`                                                         |
-| `httpStatus`                               | `entry.httpStatus`                                                                |
-| `bodyComplete`                             | `entry.bodyComplete && bodyState === "COMPLETE"`; a disagreement refuses the seal |
-| LP and mint `response`, provider `payload` | The parsed body when complete and JSON without duplicate keys; otherwise `null`   |
-| Absent component                           | Absent, so Stage 4a reports `EVIDENCE_MISSING`                                    |
+### 6.3 Request identity
 
-A `null` completion time is passed through, so Stage 4a reports its own timing code. The builder
-copies; it never freezes or mutates its input.
+| Id  | Rule                                                                                                                                                       |
+| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| I1  | `LP_BATCH`: `entry.requestedIdentity` equals key 0 of the LP request body. Stage 4a's LP input has no `requestedIdentity`, so only Stage 4b can check this |
+| I2  | `MINT_ACCOUNT`: `entry.requestedIdentity` equals `params[0]` of the mint request body (Stage 4a then checks it against the candidate)                      |
+| I3  | `RUGCHECK`, `BUNDLER`: `entry.requestedIdentity` is the identity Stage 4a checks (`REQUEST_IDENTITY_MISMATCH`)                                             |
+| I4  | Each JSON-RPC request body equals the body regenerated from `entry.jsonRpcId`, its keys (or mint) and the plan's floor                                     |
 
-## 6. Sealing
+### 6.4 Ledger chronology (every retained entry, owned and unrelated)
 
-### 6.1 Input
+For each lane, adjacent entries in `seq` order (the session serializes and paces each lane):
+
+| Id  | Rule                                                                                                                                          |
+| --- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| L1  | Pacing: `dispatchedAtMs[n+1] - dispatchedAtMs[n] >= sessionLanes[lane].pacingMs` (and `>= 2,500` on `SOLANA_RPC` whatever was recorded)       |
+| L2  | Serialization: `dispatchedAtMs[n+1] >= completedAtMs[n]`                                                                                      |
+| L3  | Missing timing: `completedAtMs[n] === null` with a later entry on the same lane; L2 is undetermined for that pair, L1 is still checked        |
+| L4  | Every entry: `completedAtMs` null or at or after its own dispatch                                                                             |
+| L5  | Across lanes: `seq` contiguous from 1; `dispatchedAtMs` non-decreasing in `seq` order (seq is assigned at dispatch)                           |
+| L6  | Owned entries match the snapshot field for field; labels as in §6.1; no `SECURITY` entry with one of the four purposes outside the components |
+
+### 6.5 Classification
+
+| Rule                                              | At sealing                                                   | At verification                                                              |
+| ------------------------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------------------- |
+| Types and bounds (non-integer times, sizes, seqs) | Refuse: `SEAL_REFUSED:INPUT_INVALID`                         | Integrity failure (schema)                                                   |
+| T1-T7 transport invariants                        | Refuse: `SEAL_REFUSED:TRANSPORT_INVALID:<component>:<Tn>`    | Re-checked: `MISMATCH:TRANSPORT_<Tn>:<component>`                            |
+| I4 request structure                              | Refuse: `SEAL_REFUSED:REQUEST_STRUCTURE_INVALID:<component>` | Re-checked: `MISMATCH:REQUEST_STRUCTURE:<component>`                         |
+| I1, I2 request identity                           | Sealed as received                                           | `MISMATCH:REQUEST_IDENTITY:<component>`                                      |
+| I3 provider identity                              | Sealed as received                                           | Stage 4a's `REQUEST_IDENTITY_MISMATCH`, reproduced (an established negative) |
+| L1, L2, L4, L5 chronology                         | Sealed as received (a clock anomaly is evidence)             | `MISMATCH:LEDGER_<rule>:<seq>`                                               |
+| L3 missing timing                                 | Sealed as received                                           | Listed under `transport.missingTiming`; never hides an L1 or other finding   |
+| L6 ownership, snapshot, labels                    | Refuse: `SEAL_REFUSED:LEDGER_SNAPSHOT_INVALID:<code>`        | Re-checked: `MISMATCH:LEDGER_OWNERSHIP:<code>`                               |
+
+Seal refusals are reserved for values a genuine session cannot produce or a bundle cannot
+represent. Every seal rule is re-checked by the verifier, which never assumes the sealer ran: a
+self-consistent, re-hashed bundle that breaks one is a `MISMATCH`.
+
+## 7. Shared builder
+
+`buildCpmmSecurityEvaluationInput` turns raw exchanges into the exact `CpmmPaperSecurityParams`
+Stage 4a receives. It never reads a caller-supplied time, status or parsed body:
+
+| Stage 4a field                             | Source                                                                                |
+| ------------------------------------------ | ------------------------------------------------------------------------------------- |
+| LP `requestedAddresses`                    | The four keys of the LP request body                                                  |
+| LP and mint `expectedRequestId`            | `entry.jsonRpcId`                                                                     |
+| LP `dispatchedAtMs`, `completedAtMs`       | `entry.dispatchedAtMs`, `entry.completedAtMs`                                         |
+| Token-level `timing`                       | `entry.dispatchedAtMs`, `entry.completedAtMs`                                         |
+| Token-level `retrievedAtMs`                | `entry.dispatchedAtMs` (Stage 4a's equality rule holds by construction)               |
+| `requestedMint`                            | `entry.requestedIdentity`                                                             |
+| `httpStatus`                               | `entry.httpStatus`                                                                    |
+| `bodyComplete`                             | `entry.bodyComplete && bodyState === "COMPLETE"`                                      |
+| LP and mint `response`, provider `payload` | The body parsed as UTF-8 JSON when complete, with no duplicate keys; otherwise `null` |
+| Absent component                           | Absent, so Stage 4a reports `EVIDENCE_MISSING`                                        |
+
+It also returns the I1 and I2 preconditions (§3.2). A structurally impossible raw exchange (for
+example a JSON-RPC component without a request body) is `{ ok: false }`; the sealer would refuse
+the same exchange.
+
+## 8. Sealing
+
+### 8.1 Input
 
 ```ts
 interface SealCpmmSecurityEvidenceInput {
@@ -240,132 +439,192 @@ interface SealCpmmSecurityEvidenceInput {
   target: { poolAddress: string; candidateMint: string };
   decisionTimeMs: number;
   minimumContextSlot: number;
-  componentVersions: Record<string, string>;
-  components: {
-    lp: SecurityExchangeInput | { absent: "NOT_REQUESTED" | "DECLINED" };
-    mintAccount: SecurityExchangeInput | { absent: "NOT_REQUESTED" | "DECLINED" };
-    rugCheck: SecurityExchangeInput | { absent: "NOT_REQUESTED" | "DECLINED" };
-    bundler: SecurityExchangeInput | { absent: "NOT_REQUESTED" | "DECLINED" };
-  };
-  ledger: { startLength: number; entries: readonly PaperRequestLedgerEntry[] };
+  sessionLanes: Readonly<Record<PaperRequestLane, { pacingMs: number; maxResponseBytes: number }>>;
+  componentVersions: Readonly<Record<string, string>>;
+  evidence: CpmmSecurityRawEvidence; // from captureCpmmSecurityExchange
+  ledger: readonly PaperRequestLedgerEntry[]; // the whole session ledger from seq 1
   runtimeResult: CpmmPaperSecurityResult | null;
   credentials: { urls: readonly string[]; additional: readonly string[] };
 }
-// SecurityExchangeInput = Pick<PaperRequestExchangeEvidence,
-//   "entry" | "requestBody" | "bodyState" | "body" | "observedBodyBytes" | "maxResponseBytes">
 ```
 
-`url` and headers are not part of the input type, so they cannot reach a file. Credentials are
-supplied explicitly (RPC URLs in `urls`; the Solana Tracker key and any RugCheck key in
-`additional`); nothing reads the environment or a credential file.
+Credentials are supplied explicitly (RPC URLs in `urls`; the Solana Tracker key and any RugCheck
+key in `additional`); nothing reads the environment or a credential file.
 
-### 6.2 Rules
+### 8.2 Rules
 
 - **Order**: bound the input graph (no getters, proxies, `toJSON`, foreign prototypes or shared
-  buffers), copy it, validate it, sanitize every payload, render every file and residue-scan every
-  rendered file, all **before** the bundle directory exists. Any refusal creates nothing.
-- **No evaluation**: the sealer never calls Stage 4a and is synchronous. It seals contradictions
-  (a stale component, a wrong LP mint, a refused authority) exactly as received; they are
-  recomputation results, not seal refusals.
-- **Seal refusals** are reserved for bundles that cannot be represented or would be unsafe:
-  invalid input or bounds, invalid evaluation inputs (§4.1), ledger and ownership failures (§5.1),
-  non-canonical request structure (§5.2), `bodyComplete` disagreement, a duplicated component,
-  residual credentials (`SEAL_REFUSED:RESIDUAL_CREDENTIAL:<file>`), file and bundle byte limits.
-- **Runtime claim projection**: `status`, `target`, `decisionTimeMs`, `minimumContextSlot`; `lp`
-  `{ status, code, satisfied, bindingCodes, facts, provenance }` (facts and provenance as the
-  genuine LP result reports them, bigint-free strings already); `mintAuthority`, `freezeAuthority`
-  `{ status, code, passed, provenance timing }`; `tokenProgram { status, code, passed, program }`;
-  `rugCheck`, `bundler` `{ status, code, available }`; `aggregate` verbatim. The projection is
-  validated against a strict schema; a value that does not fit refuses
-  (`SEAL_REFUSED:RUNTIME_CLAIM_INVALID`). Its genuineness cannot be proven across a process
-  boundary and is not claimed (§11).
-- **Writes** (as the acquisition and history sealers): safe ancestors (no symbolic link, no
-  non-directory), parent directories created if needed, the bundle directory created exclusively
-  (`OUTPUT_DIRECTORY_EXISTS`), every file with flag `wx` and mode `0o600`, size checked after
-  writing, the manifest last; the first failure stops everything with no retry and reports the
-  files already written. An injected writer receives only an already exclusively opened fd.
-- **Bounds** (fixed before reading anything): four exchanges; ledger at most 4,096 entries;
-  each retained body at most the sanitizer's `maxPayloadBytes`; each file at most that size; the
-  bundle at most 64 MiB; the history sealer's node, depth and string budgets.
+  buffers), copy it, validate it (§5.1, §6.5), classify and sanitize every payload (§10), render
+  every file and residue-scan every rendered file, all **before** the bundle directory exists. Any
+  refusal creates nothing.
+- **No evaluation**: the sealer never calls Stage 4a. It seals semantic contradictions (a stale
+  component, a wrong LP mint, an identity mismatch, a clock anomaly) as received.
+- **Writes** (as the acquisition and history sealers): safe ancestors, parent directories created
+  if needed, the bundle directory created exclusively (`OUTPUT_DIRECTORY_EXISTS`), every file with
+  flag `wx` and mode `0o600`, size checked after writing, the manifest last; the first failure
+  stops everything with no retry and reports the files already written.
+- **Bounds** (fixed before reading anything): four exchanges; ledger at most 4,096 entries; each
+  retained body at most the sanitizer's `maxPayloadBytes`; each file at most that size; the bundle
+  at most 64 MiB; the history sealer's node, depth and string budgets.
 
-## 7. Verification
+### 8.3 Runtime claim projection
+
+`projectCpmmSecurityRuntimeClaim` keeps, in canonical JSON (§5.2):
+
+- `status`, `target`, `decisionTimeMs`, `minimumContextSlot`;
+- `lp`: `status`, `code`, `satisfied`, `bindingCodes`, `facts`, and `provenance` (`contextSlot`,
+  `requestId`, `dispatchedAtMs`, `completedAtMs`, `retrievalAgeMs`, `httpStatus`) or `null`;
+- `mintAuthority`, `freezeAuthority`: `status`, `code`, `passed`, and timing provenance
+  (`dispatchedAtMs`, `completedAtMs`, `retrievalAgeMs`) plus the accepted provenance's `slot` and
+  `tokenProgram`, or `null`;
+- `tokenProgram`: `status`, `code`, `passed`, `program`;
+- `rugCheck`, `bundler`: `status`, `code`, `available`, and timing provenance or `null`;
+- `aggregate` verbatim.
+
+The projection is validated against a strict schema; a value that does not fit refuses
+(`SEAL_REFUSED:RUNTIME_CLAIM_INVALID`). Its genuineness cannot be shown across processes and is
+not claimed (§13).
+
+## 9. Verification
 
 `verifyCpmmSecurityEvidence(dir)` reads only `dir`. It never writes, requests, reads the
 environment or a clock, and never trusts a recorded claim to decide another result. It returns
 deep-frozen values.
 
-### 7.1 `integrity` `{ status: "VERIFIED" | "FAILED", problems }`
+### 9.1 `integrity` `{ status: "VERIFIED" | "FAILED", problems }`
 
 Directory safety (no symbolic link, no unlisted entry, entry and depth bounds); manifest bounds,
 exact key set, kind, version and `evidenceSchemaVersion`; every listed file present with matching
-size and SHA-256; kinds, versions and exact key sets of every file; plan and manifest agree on
-constants and component versions; payload self-consistency (stored digest and size, canonical
+size and SHA-256; kinds, versions, exact key sets and types of every file; plan and manifest agree
+on constants and component versions; payload self-consistency (stored digest and size, canonical
 base64 of stored bytes, state-specific fields). Failure stops every later result at
 `NOT_EVALUATED`.
 
-### 7.2 `retention` `{ status: "COMPLETE" | "LIMITED" | "NOT_EVALUATED", components, ledger }`
+### 9.2 `retention` `{ status: "COMPLETE" | "LIMITED" | "NOT_EVALUATED", components, ledger }`
 
 What the bundle retains, read from the bundle only: per component `ABSENT` with its reason, or
-the request and response payload states (`ORIGINAL`, `REDACTED`, `WITHHELD`, `NOT_CAPTURED`);
-owned and unrelated ledger counts. `COMPLETE` when every retained request and every read response
-is `ORIGINAL`; otherwise `LIMITED`. Retention never says whether evidence is valid, only whether
-it can be re-read.
+the request and response states (`ORIGINAL`, `REDACTED`, `WITHHELD`, `NOT_CAPTURED`) with the
+response class and handling outcome (§10); owned and unrelated ledger counts. `COMPLETE` when
+every retained request and every read response is `ORIGINAL`; otherwise `LIMITED`. Retention says
+only whether evidence can be re-read, never whether it is valid.
 
-### 7.3 `recomputation` `{ status, findings, components, recomputed }`
+### 9.3 `transport` `{ contradictions, missingTiming }`
 
-1. **Ledger and chronology** (from `session-ledger.json` and the exchange entries only): owned
-   entries match the snapshot field for field; seqs contiguous; `dispatchedAtMs` non-decreasing in
-   seq order; `completedAtMs` absent or at or after its dispatch; `SOLANA_RPC` dispatches in the
-   snapshot at least `2,500 ms` apart (the session's pacing rule, checked as consistency);
-   ownership, purpose and lane per component; no unclaimed security dispatch. Any failure is a
-   `MISMATCH:LEDGER_<code>` finding.
-2. **Requests**: each `ORIGINAL` JSON-RPC request equals the regenerated canonical body; a
-   non-original request is compared through its recorded original digest against the regenerated
-   body (consistency only; the status stays `LIMITED_BY_REDACTION` at best).
-3. **Account positions**: `lp-accounts.json` equals what the verifier derives from the retained
-   LP request and (when original) response.
-4. **Stage 4a**: the shared builder (§5.3) on reconstructed exchanges, then
-   `evaluateCpmmPaperSecurityContext` at the plan's target, `D` and slot floor. A component whose
-   response is not `ORIGINAL` but was read completely is passed as absent; that component's
-   result is `LIMITED_BY_REDACTION` and is not compared. A `NOT_CAPTURED` or partial body needs no
-   content: the builder passes `bodyComplete: false` and Stage 4a refuses before reading it, so it
-   reproduces.
-5. **Claim comparison**: the recomputed projection (§6.2) is compared with
-   `runtime-claims.json` field for field, per component. A difference is `MISMATCH:CLAIM_<path>`.
-   A `null` claim gives `NO_RECORDED_RESULT` (the recomputed values are still returned).
+The §6.2-§6.4 rules evaluated on the bundle. `contradictions` lists every `MISMATCH:TRANSPORT_*`,
+`MISMATCH:REQUEST_*` and `MISMATCH:LEDGER_*` finding; `missingTiming` lists every L3 pair
+(`SERIALIZATION_UNDETERMINED:<seq>`) and marks whether an owned entry is involved (its own
+completion, or the completion of its same-lane predecessor). Both lists are always complete: a
+missing time never suppresses a contradiction, and a contradiction never suppresses a missing
+time.
 
-Per component and overall status, with precedence: `MISMATCH` > `MISSING_EVIDENCE` (an owned
-entry or exchange the claim or plan relies on is not retained) > `LIMITED_BY_REDACTION` >
-`NO_RECORDED_RESULT` > `REPRODUCED`. Every finding is listed whatever the status.
+### 9.4 `recomputation` `{ status, findings, components, recomputed }`
 
-### 7.4 How redaction, withholding, missing evidence and contradictions combine
+1. **Reconstruction**: each exchange becomes a `CpmmSecurityRawExchange` from the stored entry,
+   the request's original bytes and the response's original bytes (verified against
+   `originalSha256`). A response that is not `ORIGINAL` marks the component's body
+   **unavailable**. A request that is not `ORIGINAL` makes the whole component unavailable: it
+   gets no METADATA basis, and only its ledger timing is compared (PARTIAL basis). JSON-RPC
+   request bodies hold only addresses, ids and the floor, so this is not expected.
+2. **Account positions**: `lp-accounts.json` equals what the verifier derives (`MISMATCH:LP_ACCOUNTS`
+   otherwise).
+3. **Stage 4a**: the builder (module-private variant: an unavailable body is passed as `null`,
+   exactly as the builder passes a non-JSON body), then `evaluateCpmmPaperSecurityContext` at the
+   plan's target, `D` and floor.
+4. **Per-component basis**:
+   - **FULL**: the body is available, `NOT_CAPTURED`, or the component is `ABSENT`. Every claim
+     field is compared.
+   - **METADATA**: the request is `ORIGINAL`, the body is unavailable, and the recomputed code is in the component's
+     metadata-decided set (below). Stage 4a reaches these codes before reading any body, so the
+     whole component result holds for every possible body; every claim field is compared.
+   - **PARTIAL**: the body is unavailable and no metadata-decided rule applies. Only provable
+     fields are compared: the timing provenance (`dispatchedAtMs`, `completedAtMs` and
+     `retrievalAgeMs`, from the ledger and `D`), the binding fields, and the claim's code, which
+     must not be a metadata-decided code (metadata shows none applies). Every body-dependent field
+     (status beyond that, `available`, `satisfied`, `passed`, metrics, facts, slots, LP context
+     provenance) is `LIMITED_BY_REDACTION`.
+5. **Metadata-decided sets** (Stage 4a contract §4.2 steps 1-3 up to `RESPONSE_INCOMPLETE`, §6.2,
+   and the accepted context's retrieval and transport checks):
+   - `LP_BATCH`: `EVIDENCE_MISSING`, `RETRIEVAL_TIMES_INVALID`, `FUTURE_DATED_EVIDENCE`,
+     `COMPLETED_AFTER_DECISION`, `STALE_RETRIEVAL_EVIDENCE`, `INVALID_TRANSPORT_METADATA`,
+     `INVALID_REQUEST_METADATA`, `REQUEST_NOT_OK`, `RESPONSE_INCOMPLETE`;
+   - `MINT_ACCOUNT` (mint authority, freeze authority and token program): the wrapper's
+     `COMPLETION_TIME_MISSING`, `RETRIEVAL_TIMES_INVALID`, `RETRIEVAL_TIME_MISMATCH`,
+     `FUTURE_DATED_EVIDENCE`, `COMPLETED_AFTER_DECISION`, `STALE_RETRIEVAL_EVIDENCE`; the accepted
+     `REQUEST_IDENTITY_MISMATCH`, `INVALID_RETRIEVAL_TIME`, `INVALID_TRANSPORT_METADATA`,
+     `INVALID_REQUEST_METADATA`, `REQUEST_NOT_OK`, `RESPONSE_INCOMPLETE`;
+   - `RUGCHECK`, `BUNDLER`: the same wrapper codes, and the accepted `REQUEST_IDENTITY_MISMATCH`,
+     `INVALID_RETRIEVAL_TIME`, `REQUEST_NOT_OK`, `RESPONSE_INCOMPLETE`. `RESPONSE_NOT_JSON` and
+     everything after it depend on the body and are never in a set.
 
-| Condition                                                   | Retention     | Recomputation (that component)                          | Scoped result                                                   |
-| ----------------------------------------------------------- | ------------- | ------------------------------------------------------- | --------------------------------------------------------------- |
-| All read payloads `ORIGINAL`, claim equal                   | COMPLETE      | `REPRODUCED`                                            | Established (its value may be negative)                         |
-| LP or mint response `REDACTED` or `WITHHELD`                | LIMITED       | `LIMITED_BY_REDACTION`                                  | Not established                                                 |
-| RugCheck or bundler response `REDACTED` or `WITHHELD`       | LIMITED       | `LIMITED_BY_REDACTION` for that provider only           | Unaffected (scope excludes providers)                           |
-| Body `NOT_CAPTURED` (not read)                              | COMPLETE      | Reproduces Stage 4a's transport refusal                 | Established, not satisfied, when it is the LP or mint component |
-| Body partial (`PARTIAL_OVERFLOW`, withheld whole)           | LIMITED       | Reproduces Stage 4a's transport refusal without content | Not established when it is the LP or mint component             |
-| Component `ABSENT`                                          | COMPLETE      | Reproduces `EVIDENCE_MISSING`                           | Established, not satisfied, if LP or mint is absent             |
-| Owned entry missing, claim names a missing component        | —             | `MISSING_EVIDENCE`                                      | Not established                                                 |
-| Any `MISMATCH` anywhere (ledger, request, positions, claim) | any           | `MISMATCH`                                              | Not established                                                 |
-| Integrity `FAILED`                                          | NOT_EVALUATED | `NOT_EVALUATED`                                         | Not established                                                 |
+   The sets are a contract with Stage 4a's rule order, and a test pins them: every code in a set
+   gives an identical component result with the original body, with `null` and with two other
+   bodies (§12 SV19).
 
-Redaction never yields a positive result: a withheld LP or mint response cannot be recomputed,
-so the scoped result is not established even if the claim says it was satisfied.
+6. **Claim comparison**: the recomputed projection is compared with `runtime-claims.json` field by
+   field within the basis above. A difference is `MISMATCH:CLAIM_<component>.<field>`. A `null`
+   claim gives `NO_RECORDED_RESULT` (the recomputed values are still returned).
+7. **Preconditions**: an I1 or I2 `MISMATCH` (§6.3) is a contradiction even when Stage 4a
+   qualified the evidence.
 
-### 7.5 `scoped` result
+**Example (review item 3)**: valid LP and mint evidence; the RugCheck exchange completed after `D`
+and its body was withheld. The recomputed RugCheck code is `COMPLETED_AFTER_DECISION`, which is
+metadata-decided, so the basis is METADATA and the whole RugCheck result (`available: false`) is
+established. A claim with `available: true` is `MISMATCH:CLAIM_RUGCHECK.available`, and the scoped
+result is `NOT_ESTABLISHED` (§9.7). With an equal claim, RugCheck is `REPRODUCED` and the scope is
+unaffected.
+
+**Status** per component and overall, with precedence: `MISMATCH` (any recomputation finding or
+any `transport.contradictions` entry) > `MISSING_EVIDENCE` (an owned entry or exchange the claim
+relies on is not retained, or `transport.missingTiming` involves an owned entry) >
+`LIMITED_BY_REDACTION` (a PARTIAL basis) > `NO_RECORDED_RESULT` > `REPRODUCED`. Every finding is
+listed whatever the status. Each component also reports its `basis`.
+
+### 9.5 Established negative results versus unavailable evidence
+
+- **Established negative**: the component's result is fully determined by retained evidence and
+  is a refusal or a failed check (absent component, unread body, a metadata-decided refusal,
+  Token-2022, an active authority, below threshold, an identity mismatch, stale evidence). It is
+  `REPRODUCED` (FULL or METADATA basis), and the scoped result can be `ESTABLISHED` with
+  `lpAndAuthoritiesSatisfied: false`.
+- **Unavailable**: the result depends on a body the bundle does not hold (PARTIAL basis). It is
+  `LIMITED_BY_REDACTION` and never becomes negative or positive by default. For LP or mint it
+  makes the scoped result `NOT_ESTABLISHED` with reason `LP_EVIDENCE_UNAVAILABLE` or
+  `MINT_EVIDENCE_UNAVAILABLE`.
+
+### 9.6 How conditions combine (reconciled)
+
+| Condition                                                                                | Retention     | Component recomputation                        | Scoped result                                             |
+| ---------------------------------------------------------------------------------------- | ------------- | ---------------------------------------------- | --------------------------------------------------------- |
+| All read payloads `ORIGINAL`, claim equal                                                | COMPLETE      | `REPRODUCED` (FULL)                            | `ESTABLISHED` (satisfied or not, as recomputed)           |
+| LP or mint body unavailable, a metadata-decided refusal applies, claim equal             | LIMITED       | `REPRODUCED` (METADATA)                        | `ESTABLISHED`, not satisfied                              |
+| LP or mint body unavailable, no metadata-decided refusal                                 | LIMITED       | `LIMITED_BY_REDACTION` (PARTIAL)               | `NOT_ESTABLISHED` (evidence unavailable)                  |
+| RugCheck or bundler body unavailable, a metadata-decided refusal applies, claim equal    | LIMITED       | `REPRODUCED` (METADATA) for that provider      | Unaffected                                                |
+| RugCheck or bundler body unavailable, no metadata-decided refusal, provable fields equal | LIMITED       | `LIMITED_BY_REDACTION` for that provider       | Unaffected: it stays `ESTABLISHED` when LP and mint allow |
+| Any provable field differs, for any component including an optional provider             | any           | `MISMATCH`                                     | `NOT_ESTABLISHED`                                         |
+| Body `NOT_CAPTURED`                                                                      | COMPLETE      | `REPRODUCED` (FULL), Stage 4a's refusal        | `ESTABLISHED`, not satisfied, when LP or mint             |
+| Body partial (`PARTIAL_OVERFLOW`, withheld whole)                                        | LIMITED       | `REPRODUCED` (METADATA: `RESPONSE_INCOMPLETE`) | `ESTABLISHED`, not satisfied, when LP or mint             |
+| Component `ABSENT`                                                                       | COMPLETE      | `REPRODUCED` (FULL), `EVIDENCE_MISSING`        | `ESTABLISHED`, not satisfied, when LP or mint             |
+| Transport, request, identity or ledger contradiction                                     | any           | `MISMATCH`                                     | `NOT_ESTABLISHED`                                         |
+| Missing timing involving an owned entry, no contradiction                                | any           | `MISSING_EVIDENCE`                             | `NOT_ESTABLISHED` (reason `TIMING_MISSING`)               |
+| Missing timing among unrelated entries only                                              | any           | Unaffected (listed under `missingTiming`)      | Unaffected                                                |
+| Owned entry missing, or the claim names a component the bundle lacks                     | —             | `MISSING_EVIDENCE`                             | `NOT_ESTABLISHED`                                         |
+| Integrity `FAILED` or `EVALUATOR_VERSION_UNSUPPORTED`                                    | NOT_EVALUATED | `NOT_EVALUATED`                                | `NOT_ESTABLISHED`                                         |
+
+An optional provider may therefore be limited while the LP and authority scope stays established,
+but only when nothing provable about that provider contradicts the claim.
+
+### 9.7 `scoped` result
 
 ```ts
 {
   status: "ESTABLISHED" | "NOT_ESTABLISHED";
   reasons: readonly string[];
   scope: "LP_AND_MINT_AUTHORITIES_ONLY";
-  lp: { status; code; satisfied } | null;
-  mintAuthority: { status; code; passed } | null;
-  freezeAuthority: { status; code; passed } | null;
-  tokenProgram: { status; code; passed } | null;
+  lp: { status; code; satisfied; basis: "FULL" | "METADATA" } | null;
+  mintAuthority: { status; code; passed; basis } | null;
+  freezeAuthority: { status; code; passed; basis } | null;
+  tokenProgram: { status; code; passed; basis } | null;
+  slots: { lpContextSlot: number | null; mintContextSlot: number | null; slotCoherence: "NOT_CLAIMED" };
   lpAndAuthoritiesSatisfied: boolean;
   rugCheckRequirement: "UNDECIDED";
   bundlerRequirement: "UNDECIDED";
@@ -374,141 +633,201 @@ so the scoped result is not established even if the claim says it was satisfied.
 }
 ```
 
-`ESTABLISHED` requires integrity `VERIFIED`; `LP_BATCH` and `MINT_ACCOUNT` each `ABSENT`,
-`NOT_CAPTURED`, or retained with an `ORIGINAL` request and response, and each `REPRODUCED`; a
-non-null claim; and no `MISMATCH` or `MISSING_EVIDENCE` finding anywhere in the bundle. Absent or
-unread LP or mint evidence gives an established negative result; redacted, withheld or partial LP
-or mint evidence gives none. The values come from recomputation, never from the claim. `lpAndAuthoritiesSatisfied`
-is `true` only when established and the recomputed aggregate says so. RugCheck and bundler
-results are reported under `recomputation.components` for information and never change the
-scoped result. `securityRequirementsComplete` is literal `false` in every outcome until T3 is
-decided by review; deciding it is not part of Stage 4b.
+`ESTABLISHED` requires integrity `VERIFIED`, supported evaluator constants, `LP_BATCH` and
+`MINT_ACCOUNT` each `REPRODUCED` (FULL or METADATA basis), a non-null claim, an empty
+`transport.contradictions`, no `missingTiming` involving an owned entry, and no `MISMATCH` or
+`MISSING_EVIDENCE` finding anywhere in the bundle, optional providers included. Values come from
+recomputation, never from the claim. `lpAndAuthoritiesSatisfied` is `true` only when established
+and the recomputed aggregate says so; by construction a METADATA basis is always a refusal, so a
+positive result always has a FULL basis. RugCheck and bundler results are reported under
+`recomputation.components` and affect the scoped result only through a provable contradiction.
+`securityRequirementsComplete` is literal `false` in every outcome while T3 is open.
 
-Also returned: `sealedClaims` (plan inputs, provenance labels and the runtime claim, quoted
-apart), `manifestSha256` of the bytes read, and the false flags (`qualificationEligible`,
-`admissionEligible`, `strategyAdmissionEligible`, `replayableCaptureEstablished`,
-`decisionTimeProvenanceEstablished`, `targetProvenanceEstablished`,
+Also returned: `sealedClaims` (plan inputs, provenance labels, session limits and the runtime
+claim, quoted apart), `manifestSha256` of the bytes read, and the false flags
+(`qualificationEligible`, `admissionEligible`, `strategyAdmissionEligible`,
+`replayableCaptureEstablished`, `decisionTimeProvenanceEstablished`, `targetProvenanceEstablished`,
 `isCryptographicCompletenessEstablished`, `isProductionCompletenessEstablished`), all literal
 `false`.
 
-| Result          | Computed from                                             | Can be positive while another is not |
-| --------------- | --------------------------------------------------------- | ------------------------------------ |
-| `integrity`     | bundle bytes only                                         | yes                                  |
-| `retention`     | payload states and ledger counts                          | yes                                  |
-| `recomputation` | reconstructed original bytes, ledger, Stage 4a, the claim | yes                                  |
-| `scoped`        | the three above                                           | no: requires all                     |
+| Result          | Computed from                                                  | Can be positive while another is not |
+| --------------- | -------------------------------------------------------------- | ------------------------------------ |
+| `integrity`     | bundle bytes only                                              | yes                                  |
+| `retention`     | payload states and ledger counts                               | yes                                  |
+| `transport`     | entries, original counts, request bodies, recorded lane limits | yes                                  |
+| `recomputation` | reconstructed raw exchanges, Stage 4a, the claim               | yes                                  |
+| `scoped`        | all of the above                                               | no: requires all                     |
 
-## 8. Credential protection
+## 10. Credential protection
 
-- **Inputs**: credentials only from `credentials` (§6.1), passed to the accepted
-  `deriveEvidenceSecrets`; an invalid credential input refuses (`CREDENTIAL_INPUT_INVALID`).
-  No URL or header is an input.
-- **Requests**: JSON-RPC bodies are sanitized as JSON (`{ partial: false, parseJson: true }`);
-  they contain only addresses, ids and the slot floor, so a redaction is itself a finding worth
-  reading (`LIMITED_BY_REDACTION`). GET requests retain only the fixed descriptor.
-- **Responses** (complete, JSON): sanitized as JSON. Duplicate JSON keys withhold the response
-  (ambiguous content).
-- **Decoded base64 account data**: in both RPC responses, every `[string, "base64"]` tuple and
-  every `data` value, wherever it appears (also inside an error, an invalid envelope or an
-  unexpected account), is decoded; a non-canonical encoding, a non-tuple `data`, or any sanitizer
-  finding in the decoded bytes (`{ partial: false, parseJson: false }`, literal, case-folded and
-  escaped forms) **withholds the whole response**. The same scan runs again on a redacted JSON
-  result before it is stored. Bytes inside base64 are never redacted: a changed byte would change
-  the account the evaluator reads. This is the acquisition sealer's rule, ported.
-- **Partial bodies** (`PARTIAL_OVERFLOW`) are withheld whole; their content is never needed
-  (§7.3 item 4). `NOT_READ` bodies are `NOT_CAPTURED`.
-- **Residue**: every rendered file, including `lp-accounts.json`, the report and the manifest, is
-  rescanned; any residue refuses the seal with nothing written.
-- **Limits stated, not solved**: a credential shorter than the sanitizer's minimums, split across
-  payloads, or encoded as base58, hex or compressed bytes inside account data is not detected;
-  provider JSON strings that happen to be base64 are not decoded (§12 Q5).
+Credentials come only from `credentials` (§8.1) through the accepted `deriveEvidenceSecrets`; an
+invalid credential input refuses (`CREDENTIAL_INPUT_INVALID`). No URL or header is an input.
+Request bodies are sanitized as JSON. Every rendered file, including `lp-accounts.json`, the
+report and the manifest, is rescanned; any residue refuses the seal with nothing written.
 
-## 9. Linkage boundaries
+### 10.1 Response classes
+
+Each component's response is handled by its class. All classes first require a complete body
+(partial bodies are withheld whole; unread bodies are `NOT_CAPTURED`) that parses as UTF-8 JSON
+without duplicate keys (otherwise withheld: ambiguous content). Then:
+
+| Class                     | Component             | Opaque positions (§10.2)                                                                                                                                                   | Transparent positions                                                                                                                                                                              |
+| ------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `RPC_BASE64_ACCOUNTS`     | `LP_BATCH`            | Every `data` value anywhere; every `[string, <encoding>]` tuple anywhere                                                                                                   | `error.data` only when numeric-only (below)                                                                                                                                                        |
+| `RPC_JSON_PARSED_ACCOUNT` | `MINT_ACCOUNT`        | Every `data` value except at `result.value.data`; every `[string, <encoding>]` tuple anywhere, including inside `parsed` and `error`; a non-jsonParsed `result.value.data` | `result.value.data` when it is exactly `{ program: string, parsed: <JSON>, space: safe integer }`, any program label (`spl-token`, `spl-token-2022` or other); `error.data` only when numeric-only |
+| `PROVIDER_JSON`           | `RUGCHECK`, `BUNDLER` | Every `[string, <encoding>]` tuple anywhere                                                                                                                                | Everything else                                                                                                                                                                                    |
+
+- **Numeric-only `error.data`**: a plain object whose values are all finite numbers, booleans or
+  `null` (for example `{ "contextSlot": 123 }`). It contains no string, so there is nothing to
+  scan or decode. Any other `error.data` shape is opaque and withheld, as in the acquisition
+  sealer. No other part of an error envelope is exempt.
+- **Transparent** means retained when clean under the JSON sanitizer (every key and string value,
+  with its escaped, percent-encoded and folded forms) and the bounded base64-string scan (§10.3).
+  A credential found there is redacted by the sanitizer (`REDACTED`, which limits recomputation)
+  or, when only detected, withholds the whole response.
+- A clean jsonParsed SPL Token mint and a clean jsonParsed Token-2022 mint with extensions are
+  both retained `ORIGINAL`; Stage 4a then reproduces the accepted result or the
+  `UNSUPPORTED_TOKEN_PROGRAM` negative control from retained bytes.
+- The same scans run again on a redacted result before it is stored.
+
+### 10.2 Opaque encoded bytes
+
+- A `[string, "base64"]` tuple is decoded strictly (canonical: re-encoding must equal the input)
+  and the decoded bytes are scanned with `{ partial: false, parseJson: false }`. A non-canonical
+  encoding, or any result other than `ORIGINAL` (a redaction or a detection), **withholds the
+  whole response**. Bytes inside base64 are never redacted: a changed byte would change the
+  account the evaluator reads.
+- A tuple with any other encoding label (`base58`, `base64+zstd`, `binary` or unknown) cannot be
+  decoded here and withholds the whole response.
+- An opaque position holding anything other than a tuple (a bare string, an object, a number)
+  withholds the whole response.
+- For `LP_BATCH` this is the acquisition sealer's rule, ported unchanged. For `MINT_ACCOUNT`, an
+  RPC fallback to a base64 tuple at `result.value.data` is decoded and scanned like the LP batch;
+  when clean it is retained, and Stage 4a refuses it as a negative result.
+
+### 10.3 Bounded canonical-base64 string scan (all JSON responses; review decision)
+
+- **Single pass** over every object key and string value in the parsed document (outside opaque
+  tuples, which §10.2 already decodes), in document order. Decoded output is scanned once and is
+  never decoded again.
+- **Candidate**: length at least 8 (the shortest canonical encoding that can carry a 6-character
+  secret), a multiple of 4, standard alphabet with `=` padding only at the end, and re-encoding
+  equal to the input.
+- **Scan**: decode and scan the bytes with `{ partial: false, parseJson: false }`. The result must
+  be `ORIGINAL`.
+- **Withhold the whole response** on a decoded credential finding (redaction or detection) or an
+  inconclusive scan: the sanitizer's own inconclusive outcome, more than 4,096 candidates in one
+  response, or more than 4 MiB of decoded bytes in one response. A string is never withheld merely
+  because it looks like base64; a clean candidate (for example a base58 address that happens to be
+  valid base64) is retained.
+- **Not detected (stated limitations)**: base64url or unpadded base64, base64 embedded inside a
+  longer string, base58, hex, percent-encoded or other binary text forms, compressed or
+  double-encoded content, numbers or byte arrays, credentials split across strings or payloads,
+  and secrets shorter than the sanitizer's minimums.
+
+## 11. Linkage boundaries
 
 - A security bundle has **no dependencies** and is referenced by nothing in Stage 4b. It records
-  no acquisition, history, observation or active-window digest.
+  no acquisition, history, observation or active-window digest (standalone, accepted).
 - `verifyCpmmSecurityEvidenceForBinding(dir)` returns `{ verification, manifestSha256, context }`.
   `context` is non-null only when the scoped result is `ESTABLISHED`, and holds the supplied
-  target, `D` and slot floor (still labelled supplied), the evaluator constants and the scoped
-  result. It exports no payload, account bytes, ledger entry or claim.
-- **Later, not here**: the active-window result gains a `SECURITY` source role bound by manifest
-  digest (contract §10 of Stage 4a named it); that changes an accepted module and belongs with
-  Stage 4c, which also produces the bundle inside a run, or with Q (§12 Q6). Q binds target, `D`
-  and slot floor to the active window and decides combined eligibility.
+  target, `D` and floor (still labelled supplied), the canonical evaluator constants, the scoped
+  result and both slots with `slotCoherence: "NOT_CLAIMED"`. It exports no payload, account
+  bytes, ledger entry or claim.
+- **Later, not here** (deferral accepted): the active-window result's `SECURITY` source role bound
+  by manifest digest, the retrieval that produces raw exchanges inside a run (Stage 4c), and Q's
+  binding of target, `D` and floor to the active window with combined eligibility.
 - Stage 4a's in-memory `checkCpmmLpResultBinding` remains the run-time check; the bundle's binding
   is the recorded plan plus recomputation.
 
-## 10. Tests (synthetic only; offline guard; no `data/`, network, environment or credential file)
+## 12. Tests (synthetic only; offline guard; no `data/`, network, environment or credential file)
 
-Fixtures reuse Stage 4a's synthetic builders (pool, vaults, PDA LP mint, jsonParsed mint, provider
-payloads) and a synthetic ledger. Bundles are written only to a per-test temporary directory.
+Fixtures reuse Stage 4a's synthetic builders (pool, vaults, PDA LP mint, jsonParsed SPL Token and
+Token-2022 mints, provider payloads), synthetic observer evidence and a synthetic ledger from
+`seq` 1. Bundles are written only to a per-test temporary directory. "Re-sealed" means a test
+helper rewrites a file and its manifest entry so integrity still passes.
 
-| Id   | Requirement                                                                                                                                                                                                                         |
-| ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| SE01 | A genuine four-component bundle seals; every file kind, version and key set; manifest written last and listing every other file with size and SHA-256                                                                               |
-| SE02 | Refusals before any directory exists: invalid shapes, getters, proxies, `toJSON`, foreign prototypes, shared buffers, oversize inputs, bad `bundleId`, invalid target, `D` or slot floor                                            |
-| SE03 | Ledger ownership: owned entry missing, duplicated or different; non-contiguous snapshot; wrong owner, lane or purpose; unclaimed security dispatch; unrelated entries projected to the minimal fields only                          |
-| SE04 | Request structure: non-canonical LP or mint body (key order, encoding, commitment, floor, id) refused; GET descriptors fixed; no URL can be supplied                                                                                |
-| SE05 | Credentials in request or response JSON (literal, escaped, case variants) redacted; residue in any rendered file refuses with nothing written                                                                                       |
-| SE06 | Credential bytes inside decoded base64 data at each of the four positions, inside an error envelope and inside an unexpected account withhold the whole response; non-canonical base64 withholds; nothing inside base64 is redacted |
-| SE07 | `PARTIAL_OVERFLOW` withheld; `NOT_READ` is `NOT_CAPTURED`; `bodyComplete` disagreement refused                                                                                                                                      |
-| SE08 | No URL, header, `x-api-key` value, project path, environment value or exception text appears in any sealed byte                                                                                                                     |
-| SE09 | Writes: existing directory, symbolic-link ancestor, injected failure at each file (no manifest, files reported, no retry), short write                                                                                              |
-| SE10 | Caller input is not mutated or frozen, getters are not invoked, and mutating it after sealing changes nothing sealed                                                                                                                |
-| SE11 | Absent components with each reason; a duplicated component refused; a `null` runtime claim sealed with its reason; an invalid claim projection refused                                                                              |
-| SE12 | The sealer never calls Stage 4a (spy) and seals stale, misbound and refused evidence unchanged                                                                                                                                      |
-| SB01 | Builder: every Stage 4a field from the table in §5.3; times only from ledger entries; `retrievedAtMs` equals dispatch; duplicate-key or incomplete body gives `null`; input not mutated                                             |
-| SV01 | Genuine bundle: integrity `VERIFIED`, retention `COMPLETE`, recomputation `REPRODUCED`, scoped `ESTABLISHED` with `lpAndAuthoritiesSatisfied`, `securityRequirementsComplete` `false`, every flag `false`                           |
-| SV02 | Integrity: a byte flip, size change, missing file, extra entry or symbolic link in each file; manifest key set, kind and version; plan and manifest disagreement; every later result `NOT_EVALUATED`                                |
-| SV03 | Claim contradicted field by field (LP status, code, facts, binding codes; each authority; token program; aggregate) gives `MISMATCH` and scoped `NOT_ESTABLISHED`                                                                   |
-| SV04 | Evaluator constants changed (re-sealed) give `EVALUATOR_VERSION_UNSUPPORTED`; component versions malformed or disagreeing fail integrity                                                                                            |
-| SV05 | Genuine negative results reproduce and stay negative: below threshold, wrong LP mint, Token-2022, active authority, stale at `D`, completed after `D`, slot below floor                                                             |
-| SV06 | Ledger chronology: dispatch out of order, completion before dispatch, `SOLANA_RPC` pacing below `2,500 ms`, exchange entry differing from the snapshot, each a `MISMATCH:LEDGER_*` finding                                          |
-| SV07 | `lp-accounts.json` disagreeing with the retained LP request or response is `MISMATCH`                                                                                                                                               |
-| SV08 | LP or mint response withheld or redacted: `LIMITED_BY_REDACTION`, scoped not established even with a satisfied claim. Provider response withheld: that provider limited, LP and authority scope still established                   |
-| SV09 | Independence: the recomputed LP, authority and token-program results are identical with provider components present, absent and withheld                                                                                            |
-| SV10 | Missing evidence: a claim naming a component the bundle lacks gives `MISSING_EVIDENCE`; absent components reproduce `EVIDENCE_MISSING`                                                                                              |
-| SV11 | Status precedence `MISMATCH` > `MISSING_EVIDENCE` > `LIMITED_BY_REDACTION` > `NO_RECORDED_RESULT` > `REPRODUCED`, with every finding listed                                                                                         |
-| SV12 | `NOT_CAPTURED` and partial bodies reproduce Stage 4a's refusals without content                                                                                                                                                     |
-| SV13 | Read-only: directory listing, sizes and modification times unchanged; nothing outside `dir` read; no environment, clock or network access                                                                                           |
-| SV14 | Returned verification deep-frozen; mutation attempts fail and a second verification is unchanged                                                                                                                                    |
-| SV15 | Binding export: context only when scoped `ESTABLISHED`; no payload, ledger entry or claim exported; digest of the bytes read even on failure                                                                                        |
-| SV16 | Runtime and verifier agree: a run-shaped flow (builder, Stage 4a, seal) followed by verification reproduces exactly                                                                                                                 |
+| Id   | Requirement                                                                                                                                                                                                                                                                                                                                 |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| SC01 | Capture copies entry and body, drops URL, method and headers, refuses a method that does not fit the component, and leaves the observer's object unchanged and unfrozen                                                                                                                                                                     |
+| SB01 | Builder: every Stage 4a field from §7; times only from entries; `retrievedAtMs` equals dispatch; duplicate-key, non-JSON or incomplete body gives `null`; input not mutated                                                                                                                                                                 |
+| SB02 | Builder preconditions: LP `requestedIdentity` different from key 0 and mint `requestedIdentity` different from `params[0]` give `MISMATCH`; Stage 4a alone still qualifies the LP case                                                                                                                                                      |
+| SE01 | A genuine four-component bundle seals; every file kind, version and key set; manifest last; ledger from `seq` 1                                                                                                                                                                                                                             |
+| SE02 | Refusals before any directory exists: invalid shapes, getters, proxies, `toJSON`, foreign prototypes, shared buffers, oversize inputs, bad `bundleId`, invalid target, `D`, floor or `sessionLanes`; a ledger not starting at `seq` 1                                                                                                       |
+| SE03 | Ownership: owned entry missing, duplicated or different; wrong owner, lane or purpose; unclaimed security dispatch; unrelated entries projected to the minimal fields                                                                                                                                                                       |
+| SE04 | Request structure: non-canonical LP or mint body (key order, encoding, commitment, floor, id) refused; GET descriptors fixed; no URL can be supplied                                                                                                                                                                                        |
+| SE05 | Transport refusals T1-T7, each alone: zero, negative, fractional and unsafe response limits; a limit above the lane's; `COMPLETE` with mismatched observed count; overflow prefix one byte short or long; zero excess; `NOT_READ` with a body or a count; missing error; `bodyComplete` disagreement; completion before dispatch            |
+| SE06 | Original counts: a redacted `COMPLETE` body whose stored bytes are longer than the original passes T3; a check that used stored counts would fail                                                                                                                                                                                           |
+| SE07 | Identity and chronology contradictions (I1, I2, L1, L2, L4, L5) and missing timing (L3) are sealed, not refused                                                                                                                                                                                                                             |
+| SE08 | Credentials in request or response JSON (literal, escaped, case variants) redacted; residue in any rendered file refuses with nothing written; no URL, header, `x-api-key` value, path, environment value or exception text in any sealed byte                                                                                              |
+| SE09 | LP opaque bytes: credential bytes inside decoded base64 at each of the four positions, inside an error envelope and inside an unexpected account withhold the whole response; non-canonical base64 withholds; nothing inside base64 is redacted                                                                                             |
+| SE10 | Mint transparent: a clean jsonParsed SPL Token mint and a clean jsonParsed Token-2022 mint with extensions are retained `ORIGINAL`; a credential in a parsed string is redacted (or withheld when only detected)                                                                                                                            |
+| SE11 | Mint opaque: a clean base64 fallback at `result.value.data` is retained; the same with credential bytes is withheld; a base64 tuple inside `parsed` with credential bytes is withheld; `base58` and `base64+zstd` tuples withhold; a bare-string `data` withholds; a `data` key elsewhere withholds                                         |
+| SE12 | Error envelopes: numeric-only `error.data` retained for both RPC components; `error.data` with a string, nested object or tuple withholds; no other part of an error envelope is exempt                                                                                                                                                     |
+| SE13 | Base64-string scan: a credential inside a canonical-base64 provider string withholds; clean random base64 strings and base64-valid base58 addresses are retained; 4,097 candidates or more than 4 MiB decoded withholds (inconclusive); decoded output is not decoded again                                                                 |
+| SE14 | Stated limitations pinned: a credential in base64url, unpadded base64, hex or base58 inside provider JSON is not detected and the response is retained (documented, not a pass)                                                                                                                                                             |
+| SE15 | Writes: existing directory, symbolic-link ancestor, injected failure at each file (no manifest, files reported, no retry), short write                                                                                                                                                                                                      |
+| SE16 | Caller input is not mutated or frozen, getters are not invoked, mutating it after sealing changes nothing; the sealer never calls Stage 4a (spy); stale, misbound and refused evidence is sealed unchanged                                                                                                                                  |
+| SE17 | Absent components with each reason; a duplicated component refused; a `null` runtime claim sealed with its reason; an invalid claim projection refused                                                                                                                                                                                      |
+| SV01 | Genuine bundle: integrity `VERIFIED`, retention `COMPLETE`, empty transport lists, recomputation `REPRODUCED` (FULL), scoped `ESTABLISHED` with `lpAndAuthoritiesSatisfied`, `securityRequirementsComplete` `false`, every flag `false`                                                                                                     |
+| SV02 | Integrity: a byte flip, size change, missing file, extra entry or symbolic link in each file; manifest key set, kind and version; plan and manifest disagreement; every later result `NOT_EVALUATED`                                                                                                                                        |
+| SV03 | Claim contradicted field by field (LP status, code, facts, binding codes, provenance; each authority; token program; providers; aggregate) gives `MISMATCH` and scoped `NOT_ESTABLISHED`                                                                                                                                                    |
+| SV04 | Genuine negative results reproduce and stay established negatives: below threshold, wrong LP mint, Token-2022, active authority, stale at `D`, completed after `D`, slot below floor, absent LP, unread mint body                                                                                                                           |
+| SV05 | Each re-sealed T1-T7 and I4 violation is `MISMATCH:TRANSPORT_*` or `MISMATCH:REQUEST_STRUCTURE`, checked with original counts                                                                                                                                                                                                               |
+| SV06 | Chronology across adjacent lane entries including unrelated ones: an unrelated `SOLANA_RPC` entry between the LP batch and the mint request violating pacing or serialization; violations on `RUGCHECK` and `SOLANA_TRACKER` lanes with their recorded pacing; completion before dispatch; seq gaps and dispatch order                      |
+| SV07 | Missing timing: an unrelated predecessor with `completedAtMs: null` followed by an owned same-lane entry gives `missingTiming` (owned) and `MISSING_EVIDENCE`; with a pacing contradiction in the same bundle both are listed and the status is `MISMATCH`; missing timing among unrelated entries only is listed and changes nothing       |
+| SV08 | LP identity: `requestedIdentity` different from key 0 is `MISMATCH:REQUEST_IDENTITY:LP_BATCH` and scoped `NOT_ESTABLISHED` although Stage 4a qualified; the mint equivalent likewise                                                                                                                                                        |
+| SV09 | Review example: RugCheck completed after `D`, body withheld, LP and mint valid; a claim with `available: true` is `MISMATCH` and blocks the scope; an equal claim gives RugCheck `REPRODUCED` (METADATA) and scope `ESTABLISHED`                                                                                                            |
+| SV10 | Provider PARTIAL basis: RugCheck body withheld with fresh, causal metadata; an equal claim leaves RugCheck `LIMITED_BY_REDACTION` and the scope `ESTABLISHED`; a claim with a different dispatch time, age or a metadata-decided code is `MISMATCH`                                                                                         |
+| SV11 | LP or mint body withheld: with a metadata-decided refusal (stale, completed after `D`, non-2xx) the result is an established negative; with fresh metadata the result is unavailable (`LIMITED_BY_REDACTION`, scope `NOT_ESTABLISHED`) even with a satisfied claim                                                                          |
+| SV12 | Partial and unread bodies: `PARTIAL_OVERFLOW` (withheld) reproduces `RESPONSE_INCOMPLETE` on METADATA basis; `NOT_CAPTURED` reproduces on FULL basis; both are established negatives for LP or mint                                                                                                                                         |
+| SV13 | Missing evidence: a claim naming a component the bundle lacks gives `MISSING_EVIDENCE`; absent components reproduce `EVIDENCE_MISSING` as established negatives                                                                                                                                                                             |
+| SV14 | Status precedence `MISMATCH` > `MISSING_EVIDENCE` > `LIMITED_BY_REDACTION` > `NO_RECORDED_RESULT` > `REPRODUCED`, with every finding and both transport lists complete                                                                                                                                                                      |
+| SV15 | Read-only: directory listing, sizes and modification times unchanged; nothing outside `dir` read; no environment, clock or network access; returned values deep-frozen and a second verification unchanged                                                                                                                                  |
+| SV16 | Sequence: capture, builder, Stage 4a, seal, verify reproduces exactly; reconstructed raw exchanges deep-equal the captured ones; the runtime path performs no file-system read (spy) and its result is unchanged by a seal failure                                                                                                          |
+| SV17 | Binding export: context only when scoped `ESTABLISHED`; no payload, ledger entry or claim exported; digest of the bytes read even on failure                                                                                                                                                                                                |
+| SV18 | Retention versus validity: a withheld provider body makes retention `LIMITED` while the scope is `ESTABLISHED`; an established negative LP has retention `COMPLETE`                                                                                                                                                                         |
+| SV19 | Metadata-decided sets: for each code in each set, Stage 4a gives an identical component result with the original body, `null` and two other bodies; one body-dependent code (`RESPONSE_NOT_JSON`) is shown not to be body-independent                                                                                                       |
+| SV20 | Constants: the stored policy uses `{ "$bigint": ... }` tags and sorted keys; re-sealed key reordering still verifies; a tag replaced by a number, a changed value or a changed pinned seed is `EVALUATOR_VERSION_UNSUPPORTED`; an LP mint derived with the pinned literal is accepted by Stage 4a and one derived with another seed refused |
+| SV21 | Slots: different LP and mint context slots are both reported with `slotCoherence: "NOT_CLAIMED"` and change no status                                                                                                                                                                                                                       |
 
-## 11. Limitations (explicit)
+## 13. Limitations (explicit)
 
-- Target, `D` and slot floor are supplied and labelled so; a bundle cannot show they were the
-  active window's. Q establishes that, within `D`'s own stated provenance limits.
-- Ledger times are the session's local clock readings; nothing observes the wire. Consistency with
-  pacing and order is checked, not authenticity.
+- Target, `D`, slot floor and session lane limits are supplied and labelled so; a bundle cannot
+  show they were the active window's or the reviewed profile's. Q and Stage 4c establish that.
+- Ledger times are the session's local clock readings; nothing observes the wire. A
+  non-monotonic clock in a genuine run shows up as a chronology `MISMATCH` (§14 N2).
+- The metadata-decided sets depend on Stage 4a's rule order; SV19 pins it, and a change to Stage
+  4a would need this contract revised.
 - Component versions are recorded, not proven. Deployed CPMM bytecode correspondence to `b3187ae`
   remains unverified (Stage 4a L4). LP locks stay uncounted (L2); Token-2022 extensions stay
   unaudited (T1).
 - A GET request's URL is not retained, so the bundle cannot show the provider endpoint or path
-  that was used, only the fixed template Stage 4c must use.
+  used, only the fixed template Stage 4c must use.
 - The runtime claim's genuineness cannot be shown across processes; only its agreement with
   recomputation is.
+- Credential encodings listed in §10.3 are not detected. Non-numeric `error.data` is withheld,
+  which makes some genuine RPC error responses unavailable rather than established negatives.
+- No slot coherence between the LP batch and the mint account is claimed.
 - Capture `cpmm-active-window-04` cannot be sealed or qualified under this contract: it retained
   no LP mint account, no mint-account evidence and no provider evidence, and its pool snapshot is
   73 s older than its `D`.
 
-## 12. Open questions for review
+## 14. Review decisions and remaining questions
 
-1. **Q1 Acquisition binding.** Should Stage 4b require the acquisition bundle (digest-bound) to
-   establish the target, or leave target, `D` and slot floor supplied until Q (proposed)?
-2. **Q2 Labels.** Owner `SECURITY`, the accepted loader's three purposes and the new
-   `CPMM_LP_SECURITY_BATCH` (proposed). Budget accounting, lane allocations and caps are Stage 4c.
-3. **Q3 Mint slot floor.** The accepted mint request carries no `minContextSlot` and Stage 4a does
-   not compare the mint account's slot with the floor, so the LP batch and the mint account can
-   come from different provider slots. Proposed: record both slots (the recomputed provenance
-   already holds them) and leave any floor for the mint request, with its Stage 4a check, to a
-   separately reviewed change. Should Stage 4b or Q instead require the mint slot to be at or
-   above the floor?
-4. **Q4 Retries.** One exchange per component (proposed). A retry policy would need a rule for
-   which exchange Stage 4a evaluates; deferred to Stage 4c.
-5. **Q5 Provider base64.** Should canonical-base64 strings in RugCheck and bundler JSON also be
-   decoded and scanned (withholding on any finding), at the cost of false withholds?
-6. **Q6 Active-window role.** Add the `SECURITY` source role with Stage 4c (proposed) or with Q?
-7. **T3** remains open: whether RugCheck and the bundler proxy are required for CPMM. Until it is
+**Decided by review** (revision 1 questions): Q1 standalone bundles, no acquisition dependency;
+Q2 the purpose labels in §6.1; Q3 the current mint request, both slots reported, no added slot
+coherence; Q4 one exchange per component; Q5 the bounded, single-pass provider base64 scan (§10.3);
+Q6 active-window linkage deferred.
+
+**Remaining for review**:
+
+1. **N1 Numeric-only `error.data`.** Is the narrow exemption in §10.1 acceptable, or should every
+   `error.data` stay opaque (as in the acquisition sealer)?
+2. **N2 Clock anomalies.** Chronology violations are `MISMATCH` (proposed). Should a recorded
+   clock regression instead be a separate `CLOCK_UNTRUSTED` outcome?
+3. **N3 Lane limits.** `sessionLanes` is supplied here. Should Stage 4c bind it to the reviewed
+   profile by identifier, so Q can compare it?
+4. **T3** remains open: whether RugCheck and the bundler proxy are required for CPMM. Until it is
    decided, `securityRequirementsComplete` stays literal `false` and the scoped result is the only
    positive result this bundle can give.
