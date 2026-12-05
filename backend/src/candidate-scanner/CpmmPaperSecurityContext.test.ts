@@ -935,3 +935,159 @@ describe("context inputs and owned snapshots", () => {
     expect(inconsistent.aggregate.lpAndAuthoritiesSatisfied).toBe(false);
   });
 });
+
+describe("ownership and immutability of returned metadata (review blocker on 4a3698f)", () => {
+  const LP_RECENT = Object.freeze({ dispatchedAtMs: D - 1_000, completedAtMs: D - 600 });
+  const OLDER = Object.freeze({ dispatchedAtMs: D - 2_000, completedAtMs: D - 1_500 });
+  const FINAL = D + 14_000;
+
+  /** Every object or array reachable from `value`, with its path. */
+  function reachable(value: unknown, path = "$", seen = new Set<object>()): [string, object][] {
+    if (value === null || typeof value !== "object" || seen.has(value)) return [];
+    seen.add(value);
+    return [
+      [path, value],
+      ...Object.entries(value).flatMap(([key, inner]) => reachable(inner, `${path}.${key}`, seen)),
+    ];
+  }
+
+  /** Attempts to overwrite every reachable number with `D` and every reachable string. */
+  function attemptMutations(result: unknown): number {
+    let succeeded = 0;
+    for (const [, object] of reachable(result)) {
+      for (const [key, inner] of Object.entries(object)) {
+        if (typeof inner === "number" && Reflect.set(object, key, D)) succeeded += 1;
+        if (typeof inner === "string" && Reflect.set(object, key, "MUTATED")) succeeded += 1;
+        if (typeof inner === "boolean" && Reflect.set(object, key, !inner)) succeeded += 1;
+      }
+    }
+    return succeeded;
+  }
+
+  const report = (result: CpmmPaperSecurityResult) =>
+    JSON.stringify(result, (_k, v: unknown) => (typeof v === "bigint" ? v.toString() : v));
+
+  it("mint isolated: shared mint/freeze/program provenance cannot reset the private freshness state", async () => {
+    const result = await evaluate({
+      lp: lpBatch({ timing: LP_RECENT }),
+      mintAccount: mintEvidence(OLDER),
+    });
+    expect(result.aggregate.lpAndAuthoritiesSatisfied).toBe(true);
+    expect(findCpmmPaperSecurityEvidenceExpiredAt(result, FINAL)).toEqual(["MINT_ACCOUNT"]);
+    for (const provenance of [
+      result.mintAuthority.provenance,
+      result.freezeAuthority.provenance,
+      result.tokenProgram.provenance,
+    ]) {
+      expect(provenance?.accepted.retrievedAtMs).toBe(D - 2_000);
+      expect(Reflect.set(provenance?.accepted ?? {}, "retrievedAtMs", D)).toBe(false);
+      expect(Reflect.set(provenance ?? {}, "dispatchedAtMs", D)).toBe(false);
+      expect(provenance?.accepted.retrievedAtMs).toBe(D - 2_000);
+      expect(provenance?.dispatchedAtMs).toBe(D - 2_000);
+    }
+    expect(findCpmmPaperSecurityEvidenceExpiredAt(result, FINAL)).toEqual(["MINT_ACCOUNT"]);
+    expect(findCpmmPaperSecurityEvidenceExpiredAt(result, D + 13_000)).toEqual([]);
+  });
+
+  it("RugCheck: returned provenance and metrics cannot reset the private freshness state", async () => {
+    const result = await evaluate({
+      lp: lpBatch({ timing: LP_RECENT }),
+      rugCheck: providerEvidence(OLDER, syntheticRugCheckReport({ mint: CANDIDATE })),
+    });
+    expect(result.rugCheck.available).toBe(true);
+    expect(findCpmmPaperSecurityEvidenceExpiredAt(result, FINAL)).toEqual(["RUGCHECK"]);
+    const accepted = result.rugCheck.provenance?.accepted ?? {};
+    expect(Reflect.set(accepted, "retrievedAtMs", D)).toBe(false);
+    expect(Reflect.set(result.rugCheck.metrics ?? {}, "rugScore", 0)).toBe(false);
+    expect(result.rugCheck.provenance?.accepted.retrievedAtMs).toBe(D - 2_000);
+    expect(findCpmmPaperSecurityEvidenceExpiredAt(result, FINAL)).toEqual(["RUGCHECK"]);
+  });
+
+  it("bundler control: provenance stays immutable and expiry unchanged", async () => {
+    const result = await evaluate({
+      lp: lpBatch({ timing: LP_RECENT }),
+      bundler: providerEvidence(OLDER, syntheticSolanaTrackerBundlersPayload()),
+    });
+    expect(result.bundler.available).toBe(true);
+    expect(findCpmmPaperSecurityEvidenceExpiredAt(result, FINAL)).toEqual(["BUNDLER"]);
+    expect(Reflect.set(result.bundler.provenance?.accepted ?? {}, "localRetrievedAtMs", D)).toBe(
+      false,
+    );
+    expect(result.bundler.provenance?.accepted.localRetrievedAtMs).toBe(D - 2_000);
+    expect(findCpmmPaperSecurityEvidenceExpiredAt(result, FINAL)).toEqual(["BUNDLER"]);
+  });
+
+  it("authority evaluations are immutable, including an active authority", async () => {
+    const result = await evaluate(
+      validEvidence({
+        mintAccount: mintEvidence(T_MINT, {
+          response: syntheticMintAccountResponse({
+            info: { mintAuthority: SYNTHETIC_ACTIVE_AUTHORITY },
+          }),
+        }),
+      }),
+    );
+    const evaluation = result.mintAuthority.evaluation;
+    expect(evaluation?.status).toBe("ACTIVE");
+    expect(Reflect.set(evaluation ?? {}, "status", "DISABLED")).toBe(false);
+    expect(Reflect.set(evaluation ?? {}, "address", null)).toBe(false);
+    expect(result.mintAuthority.evaluation?.status).toBe("ACTIVE");
+    expect(result.mintAuthority.passed).toBe(false);
+  });
+
+  it("every object reachable from a genuine result is frozen", async () => {
+    for (const result of [
+      await evaluate(),
+      await evaluate(validEvidence({ lp: undefined, rugCheck: undefined })),
+      await evaluate(validEvidence(), { decisionTimeMs: 0 }),
+    ]) {
+      const unfrozen = reachable(result)
+        .filter(([, object]) => !Object.isFrozen(object))
+        .map(([path]) => path);
+      expect(unfrozen).toEqual([]);
+    }
+  });
+
+  it("fresh and stale genuine results: mutation attempts fail and leave report and expiry unchanged", async () => {
+    for (const evidence of [
+      validEvidence(),
+      validEvidence({
+        mintAccount: mintEvidence({ dispatchedAtMs: D - 15_001, completedAtMs: D - 15_000 }),
+      }),
+      { lp: lpBatch({ timing: LP_RECENT }), mintAccount: mintEvidence(OLDER) },
+    ]) {
+      const result = await evaluate(evidence);
+      const before = report(result);
+      const finals = [D, D + 12_001, D + 13_001, FINAL, D + 14_001, D + 20_000, D - 1];
+      const expiryBefore = finals.map((t) => findCpmmPaperSecurityEvidenceExpiredAt(result, t));
+      expect(attemptMutations(result)).toBe(0);
+      expect(report(result)).toBe(before);
+      expect(finals.map((t) => findCpmmPaperSecurityEvidenceExpiredAt(result, t))).toEqual(
+        expiryBefore,
+      );
+    }
+  });
+
+  it("an accepted result that cannot be copied withholds every token-level part", async () => {
+    const real = (
+      await vi.importActual<typeof AcceptedContextModule>("./PaperCandidateSecurityContext.js")
+    ).evaluatePaperCandidateSecurityContext;
+    acceptedSpy.mockImplementationOnce(async (p) => ({ ...(await real(p)), extra: () => 1 }));
+    const result = await evaluate();
+    expect(result.mintAuthority.code).toBe("ACCEPTED_CONTEXT_NOT_COPYABLE");
+    expect(result.rugCheck.code).toBe("ACCEPTED_CONTEXT_NOT_COPYABLE");
+    expect(result.bundler.code).toBe("ACCEPTED_CONTEXT_NOT_COPYABLE");
+    expect(result.aggregate.lpAndAuthoritiesSatisfied).toBe(false);
+    expect(findCpmmPaperSecurityEvidenceExpiredAt(result, D + 20_000)).toEqual(["LP"]);
+  });
+
+  it("caller-owned inputs stay unfrozen and unchanged after evaluation and mutation attempts", async () => {
+    const input = params(validEvidence());
+    const before = structuredClone(input);
+    const result = await evaluateCpmmPaperSecurityContext(input);
+    attemptMutations(result);
+    expect(input).toEqual(before);
+    const callerObjects = reachable(input).filter(([, object]) => Object.isFrozen(object));
+    expect(callerObjects.map(([path]) => path)).toEqual([]);
+  });
+});

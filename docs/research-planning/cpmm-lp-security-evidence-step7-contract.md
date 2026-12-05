@@ -62,14 +62,22 @@ Implementation clarifications accepted with the go-ahead, and the resulting cont
    missing or not boolean, `owner` not a string, `lamports` not a non-negative safe integer;
    `ACCOUNT_EXECUTABLE` is reserved for `executable: true`); `POOL_STATE_REFUSED:ADAPTER_THREW`;
    `LP_MINT_DERIVATION_FAILED`. In the context: `EVIDENCE_MISSING` for an absent component,
-   `EVIDENCE_NOT_COPYABLE`, and `ACCEPTED_CONTEXT_THREW` or `ACCEPTED_CONTEXT_INCONSISTENT` when
-   the accepted context fails or returns a different target, `D` or any LP availability.
+   `EVIDENCE_NOT_COPYABLE`, and `ACCEPTED_CONTEXT_THREW`, `ACCEPTED_CONTEXT_NOT_COPYABLE` or
+   `ACCEPTED_CONTEXT_INCONSISTENT` when the accepted context fails, returns a value that cannot be
+   copied, or returns a different target, `D` or any LP availability.
 8. **Shared input rules.** `checkCpmmEvaluationInputs` applies §4.2 step 1 for both modules, so the
    context and the evaluator cannot disagree about a valid target, `D` or slot floor.
 9. **Recheck.** `findCpmmLpEvidenceExpiredAt` returns `["LP"]` or `[]`; refused results
    contribute nothing and a non-genuine value is always expired.
    `findCpmmPaperSecurityEvidenceExpiredAt` combines it with the accepted
    `findPaperSecurityEvidenceExpiredAt` on the accepted context the result was built from.
+10. **Owned, immutable results (review fix for `4a3698f`).** The accepted context freezes only
+    its top-level result; its nested provenance, evaluations and metrics stay mutable. The
+    context now copies the accepted result (`structuredClone`) and deep-freezes the copy before
+    any use, and deep-freezes every result it returns. The later recheck reads only that owned,
+    frozen copy, so no returned value can change it. Every object reachable from a returned
+    result is frozen. Original timestamps are kept and no component is removed from the recheck.
+    Caller input is never frozen, and the accepted module is unchanged.
 
 **Purpose**: the smallest next implementation slice for the remaining CPMM LP and security work
 (roadmap Stage 4, assessment §8.38.17 item 5 table). It produces **pure, offline, unwired**

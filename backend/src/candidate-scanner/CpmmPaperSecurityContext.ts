@@ -15,6 +15,10 @@
  * - Aggregate scope is LP and mint authorities only. `securityRequirementsComplete` is literal
  *   `false`: whether RugCheck and the bundler proxy are required for CPMM is undecided (T3).
  *
+ * Ownership: the accepted context returns nested objects it does not freeze. Its result is copied
+ * (`structuredClone`) and deep-frozen before use, so every value this module returns, and the
+ * private state its later recheck reads, is owned and immutable. Original timestamps are kept.
+ *
  * Boundaries: no requests, sockets, timers, file access or environment reads. Caller values are
  * read once and copied before the first `await`; caller objects are never frozen or mutated. No AMM
  * marker (`paperQuietStreamQualified`, `paperActiveWindowQualified`, `isPaperQualified`) is set or
@@ -155,7 +159,8 @@ export interface CpmmBundlerComponentResult {
 export type CpmmContextFailureCode =
   | "NOT_EVALUATED"
   | "ACCEPTED_CONTEXT_THREW"
-  | "ACCEPTED_CONTEXT_INCONSISTENT";
+  | "ACCEPTED_CONTEXT_INCONSISTENT"
+  | "ACCEPTED_CONTEXT_NOT_COPYABLE";
 
 export interface CpmmPaperSecurityAggregate {
   readonly scope: typeof CPMM_PAPER_SECURITY_SCOPE;
@@ -197,6 +202,17 @@ const genuineContexts = new WeakMap<
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
+
+/**
+ * Freezes `value` and every object or array reachable from it. Only ever applied to values this
+ * module owns (copies and newly built results), never to caller input.
+ */
+function deepFreeze<T>(value: T, seen: WeakSet<object> = new WeakSet()): T {
+  if (value === null || typeof value !== "object" || seen.has(value)) return value;
+  seen.add(value);
+  for (const inner of Object.values(value)) deepFreeze(inner, seen);
+  return Object.freeze(value);
+}
 
 const isPositiveSafeInteger = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value > 0;
@@ -475,7 +491,7 @@ export async function evaluateCpmmPaperSecurityContext(
   };
 
   if (!inputs.ok) {
-    const result: CpmmPaperSecurityResult = Object.freeze({
+    const result: CpmmPaperSecurityResult = deepFreeze({
       status: inputs.code,
       ...base,
       lp: lpComponent(null, "NOT_EVALUATED", null),
@@ -537,12 +553,24 @@ export async function evaluateCpmmPaperSecurityContext(
     evidence: acceptedEvidence,
   }).catch(() => null);
   const [lpResult, acceptedResult] = await Promise.all([lpPromise, acceptedPromise]);
+  // Owned, deep-frozen copy: the accepted result's nested provenance and evaluations are mutable,
+  // and the later recheck must never read state that a returned value could change.
+  let ownedAccepted: PaperCandidateSecurityContextResult | null = null;
+  if (acceptedResult !== null) {
+    try {
+      ownedAccepted = deepFreeze(structuredClone(acceptedResult));
+    } catch {
+      ownedAccepted = null;
+    }
+  }
   if (acceptedResult === null) {
     contextFailure = "ACCEPTED_CONTEXT_THREW";
-  } else if (!acceptedContextConsistent(acceptedResult, target, decisionTimeMs)) {
+  } else if (ownedAccepted === null) {
+    contextFailure = "ACCEPTED_CONTEXT_NOT_COPYABLE";
+  } else if (!acceptedContextConsistent(ownedAccepted, target, decisionTimeMs)) {
     contextFailure = "ACCEPTED_CONTEXT_INCONSISTENT";
   } else {
-    accepted = acceptedResult;
+    accepted = ownedAccepted;
   }
 
   const lp = lpComponent(lpResult, lpClass === "RAW" ? null : lpClass, {
@@ -561,7 +589,7 @@ export async function evaluateCpmmPaperSecurityContext(
     mintResult.mintAuthority.passed &&
     mintResult.freezeAuthority.passed;
 
-  const result: CpmmPaperSecurityResult = Object.freeze({
+  const result: CpmmPaperSecurityResult = deepFreeze({
     status: "EVALUATED",
     ...base,
     lp,
