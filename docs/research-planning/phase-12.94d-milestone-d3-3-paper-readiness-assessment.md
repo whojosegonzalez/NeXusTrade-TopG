@@ -12917,6 +12917,8 @@ Queried strictly via non-credentialed public market endpoints (`api-v3.raydium.i
 
 **Checks**: new suite `49` tests (exit `0`); full guarded CPMM selection `16` files / `689` tests passed but exit `1` because the unchanged `cpmm-pool-observation-evidence.test.ts` cleanup hook (`rmSync`) exceeded `10 s` (standalone: `107` passed, exit `1` at the default hook timeout, exit `0` with `--hookTimeout 120000`); `verify-isolated` `6` tests, handoff `16` tests, backend typecheck, ESLint, Prettier, `git diff --check` and the secret check, each exit `0`. Targeted mutations: `76`; B02, T06, V23 and E03 survived first and are killed by new regressions; E01 (redacted-document rescan) and E02 (base64 alphabet loop) are equivalent to enclosing checks (contract §15.3). Wallet, the AW04 marker and `data/research` unchanged.
 
+**Commits** (local, not pushed): implementation `a3bad12d50abba88b04ce5b33eee26256e38dc23`; separate pin allowances `94c902a71f0b6221443f07ded600a1b88cf3e593` (`PIN_OK`, exit `0`); this record in a later documentation-only commit.
+
 **Limitations**: synthetic evidence only; nothing retrieves raw exchanges inside a run (Stage 4c), so no real bundle exists. Target, `D`, floor and session limits are supplied and labelled so. The §10.3 encodings are not detected. Component versions are recorded, not proven. Capture 04 is not qualified retroactively.
 
 **Next review step**: independent review of the implementation and pin-allowance commits, then exact-SHA CI on Windows and Ubuntu before integration. The Stage 4c retrieval and limits contract follows (design only).

@@ -989,6 +989,17 @@ Invariants: `.tmp/virtual-wallet.json` unchanged (`7f2c2353...`), `.tmp/aw04-pac
 preserved, nothing under `data/research/` or `.tmp/review-*` created or modified, no
 `data/research/cpmm-security/` directory exists.
 
+**Commits** (local, on `codex/step7-cpmm-stage4b-security-sealing-contract`, not pushed):
+
+- Implementation: `a3bad12d50abba88b04ce5b33eee26256e38dc23` (module, tests, the two guarded
+  selection entries, contract revision 3, assessment §8.38.55, runbook §37). The committed module
+  hash equals the mutation-tested hash above.
+- Pin allowances (separate): `94c902a71f0b6221443f07ded600a1b88cf3e593` (the two exact paths in
+  `ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER` and the near-miss refusals). Pin check
+  `--pin-only --pinned-commit 94c902a71f0b6221443f07ded600a1b88cf3e593`:
+  `{"decision":"PIN_OK","refusals":[]}`, exit `0`.
+- This record is a later documentation-only commit; the pin check is repeated on it.
+
 **Targeted mutations** (76, each applied alone to the module, the new suite run, the original
 restored and its hash verified after every batch; final hash as above):
 
