@@ -31,6 +31,7 @@ import {
   type CpmmObservationSessionLedger,
 } from "./cpmm-pool-observation-evidence.js";
 import {
+  CPMM_SECURITY_PURPOSES,
   verifyCpmmSecurityEvidenceForBinding,
   type CpmmSecurityLedgerProjection,
 } from "./cpmm-security-evidence.js";
@@ -2226,6 +2227,12 @@ export async function verifyCpmmActiveWindowResultWithSecurity(
   });
 }
 
+/** The only security purposes a V3 run dispatches (Stage 4c §4). */
+const V3_SECURITY_PURPOSES: ReadonlySet<string> = new Set([
+  CPMM_SECURITY_PURPOSES.LP_BATCH,
+  CPMM_SECURITY_PURPOSES.MINT_ACCOUNT,
+]);
+
 async function checkSecurityRole(
   capture: CoreCapture,
   securityDir: unknown,
@@ -2235,20 +2242,29 @@ async function checkSecurityRole(
     return { status: "FAILED", findings: ["ROLE_INVALID"], stage4b: null, ledgerAgreement: null };
   }
   const r = role as CpmmActiveWindowSecurityRole;
+  // The enforced profile, for every version 3 result whatever the role's status: the explicit
+  // label and the complete frozen V3 limits (Stage 4c §6).
+  const profile = own(capture.lifecycle, "profile");
+  const limits = own(profile, "limits");
+  const label = PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL;
+  const profileFindings: string[] = [];
+  if (own(profile, "label") !== label) profileFindings.push("PROFILE_LABEL");
+  if (canonicalJson(limits) !== canonicalJson(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3)) {
+    profileFindings.push("PROFILE_LIMITS");
+  }
   if (r.status === "ABSENT") {
-    return securityDir === undefined
+    const failed = [
+      ...profileFindings,
+      ...(securityDir === undefined ? [] : ["SOURCE_ROLE_UNEXPECTED"]),
+    ].sort();
+    return failed.length === 0
       ? { status: "ABSENT", findings: [r.reason], stage4b: null, ledgerAgreement: null }
-      : {
-          status: "FAILED",
-          findings: ["SOURCE_ROLE_UNEXPECTED"],
-          stage4b: null,
-          ledgerAgreement: null,
-        };
+      : { status: "FAILED", findings: failed, stage4b: null, ledgerAgreement: null };
   }
   if (typeof securityDir !== "string" || !path.isAbsolute(securityDir)) {
     return { status: "SOURCE_MISSING", findings: [], stage4b: null, ledgerAgreement: null };
   }
-  const findings = new Set<string>();
+  const findings = new Set<string>(profileFindings);
   const bound = await verifyCpmmSecurityEvidenceForBinding(securityDir);
   const v = bound.verification;
   const stage4b = {
@@ -2263,13 +2279,9 @@ async function checkSecurityRole(
   if (v.integrity.status !== "VERIFIED") findings.add("STAGE4B_INTEGRITY_FAILED");
   if (v.transport.contradictions.length > 0) findings.add("STAGE4B_TRANSPORT_CONTRADICTED");
   if (v.recomputation.status === "MISMATCH") findings.add("STAGE4B_RECOMPUTATION_MISMATCH");
-  // 3. The enforced profile: the explicit label, the frozen V3 limits and their digest.
-  const profile = own(capture.lifecycle, "profile");
-  const limits = own(profile, "limits");
-  const expected = PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3;
-  const label = PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL;
-  if (own(profile, "label") !== label || r.profileLabel !== label) findings.add("PROFILE_LABEL");
-  if (canonicalJson(limits) !== canonicalJson(expected)) findings.add("PROFILE_LIMITS");
+  // 3. The role's own profile record: its label and the digest of the recorded limits (the label
+  // and limits themselves were checked above).
+  if (r.profileLabel !== label) findings.add("PROFILE_LABEL");
   if (cpmmActiveWindowProfileSha256(limits) !== r.profileSha256) findings.add("PROFILE_DIGEST");
   // 4. The bundle's lanes against the profile.
   const lanes = cpmmActiveWindowSessionLanes(limits);
@@ -2290,7 +2302,13 @@ async function checkSecurityRole(
       if (!isInt(ceiling) || used > ceiling) findings.add(`CEILING:${lane}`);
       if (ceiling === 0 && used > 0) findings.add(`DISABLED_LANE:${lane}`);
     }
+    // Every SECURITY entry is an LP batch or a mint-account request on SOLANA_RPC, at most one
+    // of each (V3 makes no other security request).
     const owned = ledger.entries.filter((e) => e.owner === "SECURITY");
+    for (const e of owned) {
+      if (!V3_SECURITY_PURPOSES.has(e.purpose)) findings.add(`SECURITY_ENTRY_PURPOSE:${e.seq}`);
+      if (e.lane !== "SOLANA_RPC") findings.add(`SECURITY_ENTRY_LANE:${e.seq}`);
+    }
     if (owned.length > 2 || new Set(owned.map((e) => e.purpose)).size !== owned.length) {
       findings.add("SECURITY_ENTRIES");
     }

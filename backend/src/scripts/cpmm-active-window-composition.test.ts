@@ -87,6 +87,7 @@ import { CPMM_WINDOW_SCOPED_FAILURES } from "../candidate-scanner/CpmmWindowPlac
 import { syntheticMintAccountResponse } from "../candidate-scanner/fixtures/SyntheticPaperSecurityEvidenceFixture.js";
 import {
   CPMM_LP_MINT_SEED_PINNED,
+  CPMM_SECURITY_EVIDENCE_FILES,
   CPMM_SECURITY_PURPOSES,
   verifyCpmmSecurityEvidenceForBinding,
 } from "./cpmm-security-evidence.js";
@@ -94,6 +95,7 @@ import {
   CPMM_ACTIVE_WINDOW_CONSTANTS,
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1,
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2_LABEL,
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3,
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL,
   checkCpmmActiveWindowProfile,
@@ -2617,6 +2619,204 @@ describe("Stage 4c: V3 security retrieval in the composition (S, W, F, E, V)", (
       const out = await check(twice);
       expect(out.status, field).toBe("SOURCE_FAILED");
       expect(out.codes).toContain(`SECURITY_ROLE:${finding}`);
+    }
+  });
+
+  it("V05: an ABSENT security role still binds the V3 profile; a wrong label or wrong limits each fail, and the genuine absent-role result verifies as a flow result", async () => {
+    const { h, r } = await compose(
+      v3({
+        over: {
+          ...V3_OVER,
+          testSeams: { holdSecurityRequest: (c: string) => c === "MINT_ACCOUNT" },
+        },
+      }),
+    );
+    expect(r.security?.status).toBe("ABSENT");
+    const lc = lifecycleOf(r);
+    expect(lc.profile.label).toBe(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL);
+    expect(lc.profile.limits).toEqual(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3);
+    // The control: valid V3 metadata, the role absent, the flow result verified.
+    const control = await verifyV3(h, r);
+    expect(control).toMatchObject({ status: "VERIFIED", codes: [], outcome: r.outcome });
+    expect(control.security).toMatchObject({
+      status: "ABSENT",
+      findings: ["SECURITY_CALL_UNRESOLVED:MINT_ACCOUNT"],
+    });
+    const f = CPMM_ACTIVE_WINDOW_RESULT_FILES;
+    for (const [edit, finding] of [
+      [
+        (l: Doc) => (l.profile.label = PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2_LABEL),
+        "PROFILE_LABEL",
+      ],
+      [
+        (l: Doc) => (l.profile.label = "PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V9"),
+        "PROFILE_LABEL",
+      ],
+      [(l: Doc) => (l.profile.limits.session.maxHttpAttempts = 33), "PROFILE_LIMITS"],
+      [(l: Doc) => (l.profile.limits.session.lanes.RUGCHECK.maxAttempts = 1), "PROFILE_LIMITS"],
+      [
+        (l: Doc) =>
+          (l.profile.limits = structuredClone(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2)),
+        "PROFILE_LIMITS",
+      ],
+    ] as const) {
+      const forged = tamper(resultDir(r), f.lifecycle, edit as (d: Doc) => void);
+      const out = await verifyCpmmActiveWindowResultWithSecurity(forged, {
+        sources: sourcesOf(h, r),
+        analysisSecrets: ANALYSIS,
+      });
+      expect(out.status, finding).toBe("SOURCE_FAILED");
+      expect(out.codes).toEqual([`SECURITY_ROLE:${finding}`]);
+      expect(out.security).toMatchObject({ status: "FAILED", findings: [finding] });
+      // The flow result itself is unchanged.
+      expect(out.outcome).toBe(control.outcome);
+      expect(out.recomputed).toEqual(control.recomputed);
+    }
+  });
+
+  it("V03: every SECURITY entry is an LP batch or mint account on SOLANA_RPC, at most one of each; disabled lanes and attempt ceilings hold over the bundle's ledger", async () => {
+    const { h, r } = genuine;
+    const S = CPMM_SECURITY_EVIDENCE_FILES;
+    const f = CPMM_ACTIVE_WINDOW_RESULT_FILES;
+    /** A copy of the genuine Stage 4b bundle with an edited ledger, consistently resealed. */
+    const reseal = (edit: (entries: Doc[]) => void) => {
+      // The bundle id is the directory name, so the copy keeps it under a fresh parent.
+      const src = securityDirOf(h, r)!;
+      const dir = path.join(freshRoot(), path.basename(src));
+      cpSync(src, dir, { recursive: true });
+      const write = (rel: string, doc: unknown) =>
+        writeFileSync(path.join(dir, ...rel.split("/")), `${JSON.stringify(doc, null, 2)}\n`);
+      const ledger = readJson(dir, S.ledger);
+      edit(ledger.entries as Doc[]);
+      ledger.endLength = (ledger.entries as Doc[]).length;
+      const tally = (key: string) => {
+        const out: Record<string, number> = {};
+        for (const e of ledger.entries as Doc[]) out[e[key]] = (out[e[key]] ?? 0) + 1;
+        return out;
+      };
+      ledger.counts = {
+        byLane: tally("lane"),
+        byOwner: tally("owner"),
+        byPurpose: tally("purpose"),
+      };
+      write(S.ledger, ledger);
+      const entry = (rel: string) => {
+        const data = readFileSync(path.join(dir, ...rel.split("/")));
+        return { path: rel, bytes: data.length, sha256: sha(data) };
+      };
+      for (const rel of [S.report, S.manifest]) {
+        const doc = readJson(dir, rel);
+        doc.files = (doc.files as { path: string }[]).map((x) => entry(x.path));
+        write(rel, doc);
+      }
+      return dir;
+    };
+    /** Appends `n` unrelated entries after the last one, paced and completed in order. */
+    const append =
+      (n: number, fields: { lane: string; owner: string; purpose: string }) => (entries: Doc[]) => {
+        let at = Math.max(...entries.map((e) => Math.max(e.dispatchedAtMs, e.completedAtMs ?? 0)));
+        for (let i = 0; i < n; i++) {
+          at += 2_500;
+          entries.push({
+            ownership: "UNRELATED",
+            seq: entries.length + 1,
+            ...fields,
+            dispatchedAtMs: at,
+            completedAtMs: at + 100,
+          });
+        }
+      };
+    /** The result rebound to the resealed bundle, verified through the result verifier. */
+    const check = async (securityDir: string) => {
+      const bound = await verifyCpmmSecurityEvidenceForBinding(securityDir);
+      expect(
+        bound.verification.integrity.status,
+        JSON.stringify(bound.verification.integrity),
+      ).toBe("VERIFIED");
+      expect(bound.ledger).not.toBeNull();
+      const digest = bound.manifestSha256!;
+      const once = tamper(resultDir(r), f.manifest, (m) => (m.security.manifestSha256 = digest));
+      const twice = tamper(once, f.lifecycle, (l) => (l.security.role.manifestSha256 = digest));
+      const out = await verifyCpmmActiveWindowResultWithSecurity(twice, {
+        sources: sourcesOf(h, r),
+        analysisSecrets: ANALYSIS,
+        securityDir,
+      });
+      return { out, entries: bound.ledger!.entries };
+    };
+    const security = (findings: readonly string[]) =>
+      findings.filter((x) => /^(SECURITY_ENTR|DISABLED_LANE|CEILING)/.test(x));
+
+    // The passing control: the same bundle resealed without an edit and rebound.
+    const control = await check(reseal(() => undefined));
+    expect(control.out).toMatchObject({ status: "VERIFIED", codes: [] });
+    expect(control.out.security).toMatchObject({ status: "VERIFIED", findings: [] });
+    const rpcUsed = control.entries.filter((e) => e.lane === "SOLANA_RPC").length;
+    const next = control.entries.length + 1;
+
+    // An unexpected purpose: an accepted Stage 4b purpose that V3 never dispatches.
+    const purpose = await check(
+      reseal(
+        append(1, {
+          lane: "SOLANA_RPC",
+          owner: "SECURITY",
+          purpose: CPMM_SECURITY_PURPOSES.RUGCHECK,
+        }),
+      ),
+    );
+    expect(purpose.out.status).toBe("SOURCE_FAILED");
+    expect(security(purpose.out.security!.findings)).toEqual([
+      "SECURITY_ENTRIES",
+      `SECURITY_ENTRY_PURPOSE:${next}`,
+    ]);
+    expect(purpose.out.codes).toContain(`SECURITY_ROLE:SECURITY_ENTRY_PURPOSE:${next}`);
+
+    // A security purpose on another lane, which V3 also disables.
+    const lane = await check(
+      reseal(
+        append(1, {
+          lane: "DEXSCREENER",
+          owner: "SECURITY",
+          purpose: CPMM_SECURITY_PURPOSES.LP_BATCH,
+        }),
+      ),
+    );
+    expect(lane.out.status).toBe("SOURCE_FAILED");
+    expect(security(lane.out.security!.findings)).toEqual([
+      "CEILING:DEXSCREENER",
+      "DISABLED_LANE:DEXSCREENER",
+      "SECURITY_ENTRIES",
+      `SECURITY_ENTRY_LANE:${next}`,
+    ]);
+
+    // A disabled lane used by another owner.
+    const disabled = await check(
+      reseal(append(1, { lane: "RUGCHECK", owner: "FLOW", purpose: "FLOW_PROBE" })),
+    );
+    expect(disabled.out.status).toBe("SOURCE_FAILED");
+    expect(security(disabled.out.security!.findings)).toEqual([
+      "CEILING:RUGCHECK",
+      "DISABLED_LANE:RUGCHECK",
+    ]);
+    expect(disabled.out.codes).toContain("SECURITY_ROLE:DISABLED_LANE:RUGCHECK");
+
+    // The SOLANA_RPC and total ceilings (32) exceeded by one.
+    const ceiling =
+      PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3.session.lanes.SOLANA_RPC.maxAttempts;
+    expect(ceiling).toBe(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3.session.maxHttpAttempts);
+    expect(control.entries.length).toBe(rpcUsed);
+    const over = await check(
+      reseal(
+        append(ceiling + 1 - rpcUsed, { lane: "SOLANA_RPC", owner: "FLOW", purpose: "FLOW_PROBE" }),
+      ),
+    );
+    expect(over.entries.filter((e) => e.lane === "SOLANA_RPC")).toHaveLength(ceiling + 1);
+    expect(over.out.status).toBe("SOURCE_FAILED");
+    expect(security(over.out.security!.findings)).toEqual(["CEILING:SOLANA_RPC", "CEILING:TOTAL"]);
+    // In every case the flow result itself is unchanged.
+    for (const c of [purpose, lane, disabled, over]) {
+      expect(c.out.outcome).toBe(control.out.outcome);
+      expect(c.out.recomputed).toEqual(control.out.recomputed);
     }
   });
 

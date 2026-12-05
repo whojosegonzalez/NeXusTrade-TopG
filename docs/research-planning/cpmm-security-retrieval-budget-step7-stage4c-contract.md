@@ -593,19 +593,21 @@ same synthetic session), which must pass before the one edit.
 
 ### 17.2 Corrections and clarifications settled by the implementation
 
-| Item               | Settled                                                                                                                                                                         |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| §10.3 pending form | A pending observation row may carry an integer `httpStatus` (headers before body); an `OWNED` status already recorded must be preserved (`STATUS_CHANGED`)                      |
-| §4.1 ids           | Explicit, caller-assigned ids from `session.nextJsonRpcId()`, the same value in the body and the ledger                                                                         |
-| §9.2 exit code     | A V3 result verified without `--security-dir` exits `4` (`SOURCE_MISSING:SECURITY`), as every missing source role does                                                          |
-| §9.1 reasons       | `DECISION_NOT_CAPTURED` added; write failures are `SEAL_REFUSED:<code>`                                                                                                         |
-| §10.1 code         | No `SESSION_LEDGER_NOT_EXPOSABLE` code; a null projection yields `LEDGER_AGREEMENT_UNAVAILABLE:OBSERVATION`                                                                     |
-| Setup refusals     | `SECURITY_REQUIRES_PROFILE_V3`, `SECURITY_REQUIRES_WINDOW_SEMANTICS`, `PROFILE_V3_REQUIRES_SECURITY_RETRIEVAL`, `SECURITY_COMPONENT_VERSIONS_INVALID`, `OUTPUT_EXISTS:SECURITY` |
-| Canonical encoding | `profileSha256` and `sessionLanesSha256` are SHA-256 of sorted-key JSON                                                                                                         |
-| Declined calls     | Recorded as `SECURITY_NOT_DISPATCHED_BY_D:<session refusal>` in the lifecycle; the Stage 4b slot is `ABSENT`, `DECLINED`                                                        |
-| Failed agreement   | Fails the `SECURITY` role, so the result verification is `SOURCE_FAILED` and the run's outcome `EVIDENCE_NOT_VERIFIED`; the flow section itself is unchanged                    |
-| Test seams         | `dropSecurityCapture` and `holdSecurityRequest` (tests only, default absent), next to the existing `beforeObservationSeal` seam                                                 |
-| Opt-in read        | `exposeSessionLedger` is accepted by the credentials key check and read as an own data property only; a revoked proxy or accessor is not an opt-in and never throws             |
+| Item               | Settled                                                                                                                                                                                                         |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| §10.3 pending form | A pending observation row may carry an integer `httpStatus` (headers before body); an `OWNED` status already recorded must be preserved (`STATUS_CHANGED`)                                                      |
+| §4.1 ids           | Explicit, caller-assigned ids from `session.nextJsonRpcId()`, the same value in the body and the ledger                                                                                                         |
+| §9.2 exit code     | A V3 result verified without `--security-dir` exits `4` (`SOURCE_MISSING:SECURITY`), as every missing source role does                                                                                          |
+| §9.1 reasons       | `DECISION_NOT_CAPTURED` added; write failures are `SEAL_REFUSED:<code>`                                                                                                                                         |
+| §10.1 code         | No `SESSION_LEDGER_NOT_EXPOSABLE` code; a null projection yields `LEDGER_AGREEMENT_UNAVAILABLE:OBSERVATION`                                                                                                     |
+| Setup refusals     | `SECURITY_REQUIRES_PROFILE_V3`, `SECURITY_REQUIRES_WINDOW_SEMANTICS`, `PROFILE_V3_REQUIRES_SECURITY_RETRIEVAL`, `SECURITY_COMPONENT_VERSIONS_INVALID`, `OUTPUT_EXISTS:SECURITY`                                 |
+| Canonical encoding | `profileSha256` and `sessionLanesSha256` are SHA-256 of sorted-key JSON                                                                                                                                         |
+| Declined calls     | Recorded as `SECURITY_NOT_DISPATCHED_BY_D:<session refusal>` in the lifecycle; the Stage 4b slot is `ABSENT`, `DECLINED`                                                                                        |
+| Failed agreement   | Fails the `SECURITY` role, so the result verification is `SOURCE_FAILED` and the run's outcome `EVIDENCE_NOT_VERIFIED`; the flow section itself is unchanged                                                    |
+| Test seams         | `dropSecurityCapture` and `holdSecurityRequest` (tests only, default absent), next to the existing `beforeObservationSeal` seam                                                                                 |
+| Opt-in read        | `exposeSessionLedger` is accepted by the credentials key check and read as an own data property only; a revoked proxy or accessor is not an opt-in and never throws                                             |
+| Profile, any role  | Review fix: the recorded label and complete V3 limits are checked for every version `3` result, also when the role is `ABSENT` (`PROFILE_LABEL`, `PROFILE_LIMITS` fail the role)                                |
+| Security entries   | Review fix: every `SECURITY` ledger entry must be the LP batch or mint-account purpose (`SECURITY_ENTRY_PURPOSE:<seq>`) on `SOLANA_RPC` (`SECURITY_ENTRY_LANE:<seq>`), at most one of each (`SECURITY_ENTRIES`) |
 
 ### 17.3 Tests (synthetic, offline guard)
 
@@ -614,7 +616,12 @@ S01/S02/W01 and F02 (V2 `D` earlier than V3 `D`, equal counts), L01/L02 (project
 sealed window, additive, null after tampering), V01, V02/V04, S04/S05/E02, S07 (a call waiting on
 the chain at `D` refused `CALLER_CANCELLED`), S08 (timeout after `D`), S06/S09 (a poll woken `400`
 ms late: flow `STALE_DATA`, LP timed out, mint account dispatched at `F` and complete by `D`), W02,
-E03 and E04. Result evidence ("Stage 4c ledger agreement"): L03-L08 from one genuine pair sealed
+E03 and E04. V05 (review fix): an `ABSENT`-role result with valid V3 metadata verifies as a flow
+result, and a wrong label or wrong limits each fail the role with the flow result unchanged. V03
+(review fix): resealed copies of the genuine Stage 4b bundle, rebound to the result, with an
+unexpected `SECURITY` purpose, a security purpose on a disabled lane, a disabled lane used by another
+owner and one attempt over the `32` `SOLANA_RPC` and total ceilings each fail through the result
+verifier; the same bundle resealed without an edit is the passing control. Result evidence ("Stage 4c ledger agreement"): L03-L08 from one genuine pair sealed
 from a real `PaperRequestSession` whose mint-account response has headers (`200`) and a body still
 pending at the observation snapshot; the stop then records `REQUEST_ABORTED` with the status kept,
 and the pair agrees with one pending transition. CLI (`cpmm-active-window.test.ts`): P01/C02 plans,
@@ -631,8 +638,8 @@ before and after the change; and the four historical captures verify with identi
   wait is covered instead.
 - E01 is covered by the single frozen snapshot in code, not by spies; L01's "no second read" is
   covered by equality with the sealed window and the tamper control, not by an fs spy.
-- V03 (bundle lanes, ceilings, disabled lanes, a third entry) is implemented but exercised only
-  through genuine bundles; no resealed Stage 4b bundle with those edits is constructed.
+- V03's resealed bundles edit the ledger only; plan lanes that differ from the profile
+  (`SESSION_LANES_MISMATCH`) are still exercised only through genuine bundles.
 - In the run core the owner's `25,000 ms` drain outlasts the `10,000 ms` request timeout, so a
   pending row at the observation snapshot arises only for a security request dispatched late
   (overshoot); the corrected rule is exercised at the session level, not end to end.
