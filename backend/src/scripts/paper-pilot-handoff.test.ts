@@ -1257,6 +1257,8 @@ describe("Watched-evidence handoff (offline integration)", () => {
       "backend/src/candidate-scanner/RaydiumCpmmLpEvidence.test.ts",
       "backend/src/candidate-scanner/CpmmPaperSecurityContext.ts",
       "backend/src/candidate-scanner/CpmmPaperSecurityContext.test.ts",
+      "backend/src/scripts/cpmm-security-evidence.ts",
+      "backend/src/scripts/cpmm-security-evidence.test.ts",
     ];
     // The wrapper and its sequence core are pinned (compared with the pinned commit, clean).
     expect(PIN_PATHS).toContain("scripts/paper-pilot-sequence.ps1");
@@ -1448,6 +1450,16 @@ describe("Watched-evidence handoff (offline integration)", () => {
       "backend/src/candidate-scanner/CpmmPaperSecurityContext.ts/extra.ts",
       "backend/src/scripts/CpmmPaperSecurityContext.ts",
       "backend/src/candidate-scanner/CpmmPaperSecurityContext",
+      "backend/src/scripts/cpmm-security-evidence.test-support.ts",
+      "backend/src/scripts/cpmm-security-evidence.fixtures.ts",
+      "backend/src/scripts/cpmm-security-evidence-loader.ts",
+      "backend/src/scripts/cpmm-security-evidence.js",
+      "backend/src/scripts/cpmm-security-evidence.test.js",
+      "backend/src/scripts/cpmm-security-evidence.ts/extra.ts",
+      "backend/src/scripts/fixtures/cpmm-security-evidence.ts",
+      "backend/src/candidate-scanner/cpmm-security-evidence.ts",
+      "backend/src/scripts/cpmm-security-evidence",
+      "scripts/cpmm-security-evidence.ts",
     ]) {
       expect(pinWith(`A\t${extra}`), extra).toEqual([
         `REVIEWED_RUNNER_DEPENDENCY_CHANGED:${extra}`,

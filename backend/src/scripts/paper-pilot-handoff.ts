@@ -194,6 +194,10 @@ export const ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER = Object.freeze([
   "backend/src/candidate-scanner/RaydiumCpmmLpEvidence.test.ts",
   "backend/src/candidate-scanner/CpmmPaperSecurityContext.ts",
   "backend/src/candidate-scanner/CpmmPaperSecurityContext.test.ts",
+  // The offline Stage 4b CPMM security evidence sealer and verifier and its synthetic tests
+  // (Step 7; docs/research-planning/cpmm-security-evidence-sealing-step7-stage4b-contract.md).
+  "backend/src/scripts/cpmm-security-evidence.ts",
+  "backend/src/scripts/cpmm-security-evidence.test.ts",
 ]);
 
 export interface ReviewedTreeEntry {
