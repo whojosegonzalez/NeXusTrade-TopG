@@ -1,8 +1,9 @@
-# Step 7 CPMM LP and Token-Security Evidence Contract (Stage 4a, Revision 2, Implemented For Review)
+# Step 7 CPMM LP and Token-Security Evidence Contract (Stage 4a, Revision 2, Implemented and Accepted)
 
 **Status**: revision 2 was accepted by independent review at
 `18ccf8fc81542f18c477835ac8c1769dafefae65`, including L1 and L3. Stage 4a is implemented as pure,
-offline, unwired modules, for independent review (§0). Nothing is wired or authorized to run. No
+offline, unwired modules (§0), and independent review accepted the implementation through
+`6916c4857b7b5738c2fd4b718e83fda2a37372c2` (§0 item 11). Nothing is wired or authorized to run. No
 request, credential, profile, limit, component pin, dependency, wallet, evidence or operator-script
 change is part of this slice. All qualification and admission flags stay `false`.
 
@@ -16,7 +17,7 @@ change is part of this slice. All qualification and admission flags stay `false`
 5. an aggregate that cannot read as "all security requirements complete" (§6.3);
 6. inventory corrections (assessment §8.38.51).
 
-## 0. Implementation record (Stage 4a, for review)
+## 0. Implementation record (Stage 4a, accepted)
 
 Files: `backend/src/candidate-scanner/RaydiumCpmmLpEvidence.ts`, `CpmmPaperSecurityContext.ts`
 and their tests, plus exact entries in the guarded CPMM test selection
@@ -78,6 +79,12 @@ Implementation clarifications accepted with the go-ahead, and the resulting cont
     frozen copy, so no returned value can change it. Every object reachable from a returned
     result is frozen. Original timestamps are kept and no component is removed from the recheck.
     Caller input is never frozen, and the accepted module is unchanged.
+11. **Acceptance.** Independent review accepted Stage 4a through `6916c4857b7b5738c2fd4b718e83fda2a37372c2`. The
+    reviewer reran the original provenance-mutation reproduction and its controls, all `181`
+    Stage 4a tests, the backend typecheck, focused lint and formatting, and the pin check
+    (`PIN_OK`). Broader local runs reached the reviewer's command cap, so integration requires
+    exact-SHA CI. Acceptance changes no behavior: the modules stay unwired, `PAPER_SIMULATION`
+    only, and every qualification and admission flag stays `false`.
 
 **Purpose**: the smallest next implementation slice for the remaining CPMM LP and security work
 (roadmap Stage 4, assessment §8.38.17 item 5 table). It produces **pure, offline, unwired**
