@@ -2199,6 +2199,8 @@ export interface CpmmActiveWindowSecurityCheck {
     readonly scoped: unknown;
   } | null;
   readonly ledgerAgreement: CpmmSecurityLedgerAgreement | null;
+  /** T3 revision 4: the provider-response detection policy of a schema 3 bundle; absent otherwise. */
+  readonly responseDetectionPolicyId?: string;
 }
 
 export interface CpmmActiveWindowResultSecurityVerification extends CpmmActiveWindowResultVerification {
@@ -2417,11 +2419,17 @@ async function checkSecurityRole(
   // 1-2. The bundle bytes read, and their integrity.
   if (bound.manifestSha256 !== r.manifestSha256) findings.add("SOURCE_BINDING_MISMATCH");
   if (v.integrity.status !== "VERIFIED") findings.add("STAGE4B_INTEGRITY_FAILED");
-  // T3 §11: the recognized policy, and the pairing manifest 4 with schema 2, manifest 3 with 1.
+  // T3 §11: the recognized policy, and the pairing manifest 4 with schema 2 (or schema 3, T3
+  // revision 4), manifest 3 with 1.
   if (v.integrity.problems.includes("SECURITY_POLICY_UNRECOGNIZED")) {
     findings.add("SECURITY_POLICY_UNRECOGNIZED");
   }
-  if (bound.schema !== null && bound.schema.evidenceSchemaVersion !== (v4 ? 2 : 1)) {
+  if (
+    bound.schema !== null &&
+    (v4
+      ? bound.schema.evidenceSchemaVersion !== 2 && bound.schema.evidenceSchemaVersion !== 3
+      : bound.schema.evidenceSchemaVersion !== 1)
+  ) {
     findings.add("SECURITY_SCHEMA_VERSION_MISMATCH");
   }
   if (v.transport.contradictions.length > 0) findings.add("STAGE4B_TRANSPORT_CONTRADICTED");
@@ -2475,7 +2483,7 @@ async function checkSecurityRole(
   }
   // T3 §7.2 (V4): the sealed capture ledger equals the decision state's ledger at D, and every
   // final entry is equal to it or a legitimate transition from pending.
-  if (v4 && bound.schema !== null && bound.schema.evidenceSchemaVersion === 2) {
+  if (v4 && bound.schema !== null && bound.schema.evidenceSchemaVersion >= 2) {
     for (const f of captureLedgerFindings(capture.decisionState, bound)) findings.add(f);
   }
   // 6. Ledger agreement with the observation's verified interval.
@@ -2489,6 +2497,9 @@ async function checkSecurityRole(
     findings: [...findings].sort(),
     stage4b,
     ledgerAgreement: agreement,
+    ...(bound.schema?.responseDetectionPolicyId == null
+      ? {}
+      : { responseDetectionPolicyId: bound.schema.responseDetectionPolicyId }),
   };
 }
 
@@ -3274,9 +3285,12 @@ export function classifyCpmmCombinedQualification(
         }
         // Row 10: a body the bundle does not hold. T3 §2.4 (version 4): a withheld provider body is
         // row 10 whatever the recomputation basis (a streamed overflow is decided from metadata).
+        // T3 revision 4 §6: so is a redacted provider body; only an ORIGINAL one can qualify.
         if (
           comp.basis === "PARTIAL" ||
-          (v4 && (c === "RUGCHECK" || c === "BUNDLER") && comp.response === "WITHHELD")
+          (v4 &&
+            (c === "RUGCHECK" || c === "BUNDLER") &&
+            (comp.response === "WITHHELD" || comp.response === "REDACTED"))
         ) {
           evidence.push(
             comp.response === "WITHHELD" || comp.response === "REDACTED"

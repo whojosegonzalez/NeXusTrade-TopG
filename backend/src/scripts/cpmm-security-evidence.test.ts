@@ -69,6 +69,7 @@ import {
   CPMM_SECURITY_EVIDENCE_LIMITS,
   CPMM_SECURITY_METADATA_DECIDED_CODES,
   CPMM_SECURITY_PURPOSES,
+  CPMM_T3_PROVIDER_RESPONSE_DETECTION_POLICY_V1,
   buildCpmmSecurityEvaluationInput,
   projectCpmmSecurityCaptureEntry,
   captureCpmmSecurityExchange,
@@ -84,6 +85,7 @@ import {
   type CpmmSecurityVerification,
   type SealCpmmSecurityEvidenceInput,
 } from "./cpmm-security-evidence.js";
+import { deriveEvidenceSecrets, sanitizeEvidenceBytes } from "./evidence-credential-sanitizer.js";
 
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof FsModule>();
@@ -2133,7 +2135,11 @@ describe("SV verification", () => {
     expect(await editManifest((m) => (m.evidenceSchemaVersion = 2))).toBe(
       "SECURITY_POLICY_UNRECOGNIZED",
     );
-    expect(await editManifest((m) => (m.evidenceSchemaVersion = 3))).toBe("MANIFEST_INVALID");
+    // T3 revision 4: schema 3 is recognized too; a schema 1 plan relabelled 3 carries no policy.
+    expect(await editManifest((m) => (m.evidenceSchemaVersion = 3))).toBe(
+      "SECURITY_POLICY_UNRECOGNIZED",
+    );
+    expect(await editManifest((m) => (m.evidenceSchemaVersion = 4))).toBe("MANIFEST_INVALID");
     expect(await editManifest((m) => (m.componentVersions.sanitizer = "0000000"))).toBe(
       "PLAN_MANIFEST_VERSIONS_DISAGREE",
     );
@@ -3416,11 +3422,12 @@ describe("SV verification", () => {
       "sessionLanes",
       "verification",
     ]);
-    // T3: the schema projection; schema 1 has no policy or capture ledger.
+    // T3: the schema projection; schema 1 has no policy, capture ledger or detection policy.
     expect(bound.schema).toEqual({
       evidenceSchemaVersion: 1,
       requirementPolicy: null,
       captureLedger: null,
+      responseDetectionPolicyId: null,
     });
     expect(bound.plan).toEqual({ target: TARGET, decisionTimeMs: D, minimumContextSlot: FLOOR });
     expect(Object.keys(bound.plan!.target).sort()).toEqual(["candidateMint", "poolAddress"]);
@@ -4053,4 +4060,380 @@ describe("T3 schema 2: policy, provider metrics, capture ledger and storage with
     expect(v.scoped).not.toHaveProperty("requirementCodes");
     expect(v.scoped.securityRequirementsComplete).toBe(false);
   });
+});
+
+describe("T3 revision 4: schema 3 provider-response detection (Stage 4b, synthetic)", () => {
+  const POLICY = CPMM_T3_REQUIREMENT_POLICY_V1;
+  const DETECTION = CPMM_T3_PROVIDER_RESPONSE_DETECTION_POLICY_V1;
+  /** The configured RPC URL's endpoint prefix and origin (both "https://rpc.synthetic.test"). */
+  const ORIGIN = new URL(RPC_URL).origin;
+  /** [SYNTHETIC] an ordinary public link of the kind a provider carries. */
+  const LINK = "https://ipfs.io/ipfs/bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+  const RETAINED: [string, string] = ["RETAINED", "ORIGINAL"];
+  const SANITIZER: [string, string] = ["WITHHELD_SANITIZER", "WITHHELD"];
+  const REDACTED: [string, string] = ["REDACTED", "REDACTED"];
+
+  /** Runtime and seal under the requirement policy; schema 3 adds the detection policy. */
+  async function sealT3(
+    o: {
+      evidence?: CpmmSecurityRawEvidence;
+      schema?: 2 | 3;
+      claim?: null;
+      credentials?: { urls: string[]; additional: string[] };
+    } = {},
+  ) {
+    const evidence = o.evidence ?? evidenceOf();
+    const captureLedger = ledgerOf(evidence);
+    let runtimeResult: CpmmPaperSecurityResult | null = null;
+    if (o.claim !== null) {
+      const built = buildCpmmSecurityEvaluationInput({
+        target: TARGET,
+        decisionTimeMs: D,
+        minimumContextSlot: FLOOR,
+        evidence,
+        requirementPolicy: POLICY,
+        captureLedger: captureLedger.map(projectCpmmSecurityCaptureEntry),
+      });
+      if (!built.ok) throw new Error(built.code);
+      runtimeResult = await evaluateCpmmPaperSecurityContext(built.params);
+    }
+    const input = sealInput(evidence, runtimeResult, {
+      requirementPolicy: structuredClone(POLICY),
+      captureLedger,
+      ...((o.schema ?? 3) === 3 ? { responseDetectionPolicy: structuredClone(DETECTION) } : {}),
+      ...(o.credentials === undefined ? {} : { credentials: o.credentials }),
+    });
+    return { input, result: sealCpmmSecurityEvidence(input), runtimeResult };
+  }
+  const dirOf = (r: Awaited<ReturnType<typeof sealT3>>): string => {
+    if (!r.result.ok) throw new Error(r.result.code);
+    return r.result.outDir;
+  };
+  const rugBody = (body: Buffer) => evidenceOf({ rugCheck: ex("RUGCHECK", { body }) });
+  const rugNote = (note: unknown) => rugBody(json(rugCheckPayload({ note })));
+  /** Paths (relative to the bundle) of the files whose bytes contain `needle`. */
+  const filesHolding = (dir: string, needle: string): string[] => {
+    const out: string[] = [];
+    const walk = (d: string): void => {
+      for (const e of readdirSync(d, { withFileTypes: true })) {
+        const full = path.join(d, e.name);
+        if (e.isDirectory()) walk(full);
+        else if (readFileSync(full, "latin1").includes(needle)) {
+          out.push(path.relative(dir, full).split(path.sep).join("/"));
+        }
+      }
+    };
+    walk(dir);
+    return out.sort();
+  };
+
+  it("T3R4-SCHEMA3: a complete bundle seals schema 3 with the policy; the schema 2 content is carried over", async () => {
+    const sealedBundle = await sealT3();
+    const dir = dirOf(sealedBundle);
+    expect(readDoc(dir, F.manifest).evidenceSchemaVersion).toBe(3);
+    const plan = readDoc(dir, F.plan);
+    expect(plan.responseDetectionPolicy).toEqual(DETECTION);
+    expect(plan.requirementPolicy).toEqual(POLICY);
+    expect(plan.captureLedger.map((e: Doc) => e.seq)).toEqual([1, 2, 3, 4]);
+    expect(readDoc(dir, F.runtimeClaims).claim.aggregate).toMatchObject({
+      securityRequirementsComplete: true,
+      requirementCodes: [],
+      policy: POLICY,
+    });
+    const bound = await verifyCpmmSecurityEvidenceForBinding(dir);
+    const v = bound.verification;
+    expect(v.integrity.status).toBe("VERIFIED");
+    expect(v.recomputation.status).toBe("REPRODUCED");
+    expect(v.scoped).toMatchObject({ securityRequirementsComplete: true, requirementCodes: [] });
+    expect(bound.schema).toMatchObject({
+      evidenceSchemaVersion: 3,
+      requirementPolicy: POLICY,
+      responseDetectionPolicyId: DETECTION.id,
+    });
+    expect(bound.schema!.captureLedger).toHaveLength(4);
+    expect(v.flags).toEqual(CPMM_SECURITY_EVIDENCE_FALSE_FLAGS);
+    // Schema 2 projects no detection policy.
+    const v2 = await verifyCpmmSecurityEvidenceForBinding(dirOf(await sealT3({ schema: 2 })));
+    expect(v2.schema).toMatchObject({ evidenceSchemaVersion: 2, responseDetectionPolicyId: null });
+  });
+
+  it("A02-A04/A10/A13 (Stage 4b): ordinary links are retained in schema 3; the same bodies are withheld in schema 2", async () => {
+    const evidence = evidenceOf({
+      rugCheck: ex("RUGCHECK", { body: json(rugCheckPayload({ tokenMeta: { uri: LINK } })) }),
+      bundler: ex("BUNDLER", { body: json(bundlerPayload({ image: `${LINK}?img=1` })) }),
+    });
+    const s3 = await sealT3({ evidence });
+    const dir = dirOf(s3);
+    expect(handling(dir, "RUGCHECK")).toEqual(RETAINED);
+    expect(handling(dir, "BUNDLER")).toEqual(RETAINED);
+    expect(s3.runtimeResult!.aggregate.securityRequirementsComplete).toBe(true);
+    const v = await verifyCpmmSecurityEvidence(dir);
+    expect(v.integrity.status).toBe("VERIFIED");
+    expect(v.recomputation.status).toBe("REPRODUCED");
+    expect(v.recomputation.components!.RUGCHECK.basis).toBe("FULL");
+    expect(v.scoped).toMatchObject({ securityRequirementsComplete: true, requirementCodes: [] });
+    // A10: the link text is held only by the provider exchange files.
+    expect(filesHolding(dir, LINK)).toEqual([F.exchanges.BUNDLER, F.exchanges.RUGCHECK].sort());
+    // A13 / A16: schema 2 keeps the legacy forms, so the same bodies are withheld (never residue).
+    const s2 = await sealT3({ evidence, schema: 2 });
+    const dir2 = dirOf(s2);
+    expect(handling(dir2, "RUGCHECK")).toEqual(SANITIZER);
+    expect(handling(dir2, "BUNDLER")).toEqual(SANITIZER);
+    expect(filesHolding(dir2, LINK)).toEqual([]);
+    const v2 = await verifyCpmmSecurityEvidence(dir2);
+    expect(v2.integrity.status).toBe("VERIFIED");
+    expect(v2.recomputation.components!.RUGCHECK.basis).toBe("PARTIAL");
+    expect(v2.scoped).toMatchObject({ securityRequirementsComplete: false });
+  });
+
+  it("A06/A07: the configured endpoints are still detected in every form; another path on the RPC host too", async () => {
+    const escapedSlashes = Buffer.from(
+      JSON.stringify(rugCheckPayload({ note: ORIGIN })).replace(
+        ORIGIN,
+        ORIGIN.replace(/\//g, "\\/"),
+      ),
+      "utf8",
+    );
+    expect(escapedSlashes.toString()).toContain("https:\\/\\/rpc.synthetic.test");
+    const cases: [string, CpmmSecurityRawEvidence][] = [
+      ["literal", rugNote(ORIGIN)],
+      ["upper-case", rugNote(ORIGIN.toUpperCase())],
+      ["slash-escaped", rugBody(escapedSlashes)],
+      ["percent-encoded", rugNote(encodeURIComponent(ORIGIN))],
+      ["in a key", rugBody(json(rugCheckPayload({ [ORIGIN]: 1 })))],
+      ["another path on the RPC host (A07)", rugNote(`${ORIGIN}/v2/other?x=1`)],
+    ];
+    for (const [label, evidence] of cases) {
+      const dir = dirOf(await sealT3({ evidence, claim: null }));
+      expect(handling(dir, "RUGCHECK"), label).toEqual(SANITIZER);
+      expect(handling(dir, "BUNDLER"), label).toEqual(RETAINED);
+      expect(filesHolding(dir, "rpc.synthetic.test"), label).toEqual([]);
+      const v = await verifyCpmmSecurityEvidence(dir);
+      expect(v.integrity.status, label).toBe("VERIFIED");
+      expect(v.recomputation.components!.RUGCHECK.basis, label).toBe("PARTIAL");
+    }
+    // A07: the configured stream URL's origin, with an RPC URL also configured.
+    const WS_URL = `wss://stream.synthetic.test/ws?api-key=${RPC_KEY}`;
+    const credentials = { urls: [RPC_URL, WS_URL], additional: [...CREDENTIALS.additional] };
+    const ws = dirOf(
+      await sealT3({ evidence: rugNote("wss://stream.synthetic.test"), claim: null, credentials }),
+    );
+    expect(handling(ws, "RUGCHECK")).toEqual(SANITIZER);
+    // ... while an ordinary link is still retained under the same two configured URLs.
+    const ok = dirOf(await sealT3({ evidence: rugNote(LINK), claim: null, credentials }));
+    expect(handling(ok, "RUGCHECK")).toEqual(RETAINED);
+  });
+
+  it("A08/A05 (Stage 4b): the whole configured URL, its key, and the provider key are redacted, never ORIGINAL", async () => {
+    for (const [label, note] of [
+      ["whole RPC URL", RPC_URL],
+      ["RPC api-key value", RPC_KEY],
+      ["provider key", PROVIDER_KEY],
+    ] as const) {
+      const sealedBundle = await sealT3({ evidence: rugNote(`see ${note} here`) });
+      const dir = dirOf(sealedBundle);
+      expect(handling(dir, "RUGCHECK"), label).toEqual(REDACTED);
+      expect(allBundleText(dir).toLowerCase(), label).not.toContain(note.toLowerCase());
+      const v = await verifyCpmmSecurityEvidence(dir);
+      expect(v.integrity.status, label).toBe("VERIFIED");
+      expect(v.recomputation.components!.RUGCHECK.basis, label).toBe("PARTIAL");
+      expect(v.scoped.securityRequirementsComplete, label).toBe(false);
+    }
+  });
+
+  it("A09: a base64 string decoding to a link is retained; one decoding to the RPC origin is withheld", async () => {
+    const link = dirOf(await sealT3({ evidence: rugNote(b64(LINK)), claim: null }));
+    expect(handling(link, "RUGCHECK")).toEqual(RETAINED);
+    const origin = dirOf(await sealT3({ evidence: rugNote(b64(`${ORIGIN}/`)), claim: null }));
+    expect(handling(origin, "RUGCHECK")).toEqual(["WITHHELD_BASE64_STRING_CREDENTIAL", "WITHHELD"]);
+    // Schema 2: the decoded link is withheld too (legacy "https://" needle).
+    const legacy = dirOf(await sealT3({ evidence: rugNote(b64(LINK)), claim: null, schema: 2 }));
+    expect(handling(legacy, "RUGCHECK")).toEqual(["WITHHELD_BASE64_STRING_CREDENTIAL", "WITHHELD"]);
+  });
+
+  it("A11: RPC components keep the legacy forms in schema 3 (out of scope)", async () => {
+    const mint = mintResponse();
+    mint.result.value.data.parsed.info.uri = LINK;
+    const evidence = evidenceOf({ mintAccount: ex("MINT_ACCOUNT", { body: json(mint) }) });
+    const h3 = handling(dirOf(await sealT3({ evidence, claim: null })), "MINT_ACCOUNT");
+    const h2 = handling(dirOf(await sealT3({ evidence, claim: null, schema: 2 })), "MINT_ACCOUNT");
+    expect(h3).toEqual(SANITIZER);
+    expect(h3).toEqual(h2);
+  });
+
+  it("A12/A17 (sanitizer): endpoint forms are never shorter than the legacy needle; the default path is unchanged", () => {
+    const COMPLETE = { partial: false, parseJson: true } as const;
+    const body = (note: string) => Buffer.from(JSON.stringify({ note }), "utf8");
+    const status = (b: Buffer, secrets: readonly string[], urls?: string[]) =>
+      sanitizeEvidenceBytes(
+        b,
+        secrets,
+        COMPLETE,
+        ...(urls === undefined ? [] : [{ configuredUrls: urls }]),
+      ).status;
+    const secrets = deriveEvidenceSecrets([RPC_URL], [PROVIDER_KEY]);
+    // A17: the default path still detects any https link by the legacy 8-character prefix.
+    for (const note of [LINK, "plain text", ORIGIN]) {
+      const deflt = sanitizeEvidenceBytes(body(note), secrets, COMPLETE);
+      expect(deflt.status, note).toBe(note === "plain text" ? "STORED" : "WITHHELD");
+      expect(sanitizeEvidenceBytes(body(note), secrets, COMPLETE, undefined)).toEqual(deflt);
+    }
+    expect(status(body(LINK), secrets, [RPC_URL])).toBe("STORED");
+    expect(status(body(ORIGIN), secrets, [RPC_URL])).toBe("WITHHELD");
+    // A12: an authority shorter than 8 characters falls back to the URL's first 8 characters.
+    const shortUrl = "ws://a/?k=SYNTHSHORTAUTHORITY01";
+    const short = deriveEvidenceSecrets([shortUrl], []);
+    expect(status(body("ws://a/?"), short, [shortUrl])).toBe("WITHHELD");
+    expect(status(body("ws://a "), short, [shortUrl])).toBe("STORED");
+    // A URL that does not parse keeps its legacy 8-character prefix.
+    const notUrl = "synthetic-not-a-url-credential";
+    expect(status(body("synthetic-"), [notUrl], [notUrl])).toBe("WITHHELD");
+    expect(status(body("synthet"), [notUrl], [notUrl])).toBe("STORED");
+    // A URL shorter than 8 characters is its own (whole) needle: redacted, never a shorter prefix.
+    const tiny = sanitizeEvidenceBytes(body("x a://b y"), ["a://b"], COMPLETE, {
+      configuredUrls: ["a://b"],
+    });
+    expect(tiny.status).toBe("STORED");
+    expect((tiny as { stored: string }).stored).not.toContain("a://b");
+    expect(status(body("x a:// y"), ["a://b"], ["a://b"])).toBe("STORED");
+    // The detection input is explicit and validated.
+    for (const bad of [
+      { configuredUrls: ["https://not.a.secret.test"] },
+      { configuredUrls: [RPC_URL], extra: 1 },
+      { urls: [RPC_URL] },
+      null,
+    ]) {
+      expect(() => sanitizeEvidenceBytes(body(LINK), secrets, COMPLETE, bad as never)).toThrow();
+    }
+  });
+
+  it("A14: a missing, altered or misplaced detection policy is DETECTION_POLICY_UNRECOGNIZED", async () => {
+    const evidence = evidenceOf();
+    const runtimeResult = await runtime(evidence);
+    // Seal: an unrecognized policy, or one without the requirement policy.
+    for (const responseDetectionPolicy of [
+      { ...DETECTION, id: "OTHER" },
+      { ...DETECTION, scope: ["RUGCHECK"] },
+      { ...DETECTION, extra: 1 },
+      { ...DETECTION, redaction: "CHANGED" },
+      null,
+    ]) {
+      const r = sealCpmmSecurityEvidence(
+        sealInput(evidence, runtimeResult, {
+          requirementPolicy: structuredClone(POLICY),
+          captureLedger: ledgerOf(evidence),
+          responseDetectionPolicy,
+        }),
+      );
+      expect(r).toMatchObject({ ok: false, code: "SEAL_REFUSED:DETECTION_POLICY_UNRECOGNIZED" });
+    }
+    expect(
+      sealCpmmSecurityEvidence(
+        sealInput(evidence, runtimeResult, { responseDetectionPolicy: structuredClone(DETECTION) }),
+      ),
+    ).toMatchObject({ ok: false, code: "SEAL_REFUSED:DETECTION_POLICY_UNRECOGNIZED" });
+    // Verify: resealed tampering of a genuine schema 3 bundle's policy.
+    const dir = dirOf(await sealT3());
+    const original = readDoc(dir, F.plan);
+    for (const edit of [
+      (p: Doc) => delete p.responseDetectionPolicy,
+      (p: Doc) => (p.responseDetectionPolicy.id = "CPMM_T3_PROVIDER_RESPONSE_DETECTION_POLICY_V2"),
+      (p: Doc) => p.responseDetectionPolicy.scope.pop(),
+      (p: Doc) => p.responseDetectionPolicy.scope.push("LP_BATCH"),
+      (p: Doc) => (p.responseDetectionPolicy.extra = true),
+      (p: Doc) => (p.responseDetectionPolicy.configuredUrlDetection = "LEADING_8_CHARACTERS"),
+    ]) {
+      const plan = structuredClone(original);
+      edit(plan);
+      writeDoc(dir, F.plan, plan);
+      rehash(dir);
+      const v = await verifyCpmmSecurityEvidence(dir);
+      expect(v.integrity.problems).toContain("DETECTION_POLICY_UNRECOGNIZED");
+      expect(v.integrity.status).toBe("FAILED");
+    }
+    // A policy added to a schema 1 or schema 2 bundle.
+    const { dir: v1 } = await sealed();
+    const v2 = dirOf(await sealT3({ schema: 2 }));
+    for (const target of [v1, v2]) {
+      const plan = readDoc(target, F.plan);
+      plan.responseDetectionPolicy = structuredClone(DETECTION);
+      writeDoc(target, F.plan, plan);
+      rehash(target);
+      const v = await verifyCpmmSecurityEvidence(target);
+      expect(v.integrity.problems).toContain("DETECTION_POLICY_UNRECOGNIZED");
+    }
+  });
+
+  it("A15 (Stage 4b): schema 3 is sealed only with both policies; a schema label change without the policy fails", async () => {
+    const dir = dirOf(await sealT3({ schema: 2 }));
+    // A schema 2 bundle relabelled 3 (policy absent).
+    reseal(dir, { [F.manifest]: (m) => (m.evidenceSchemaVersion = 3) });
+    expect((await verifyCpmmSecurityEvidence(dir)).integrity.status).toBe("FAILED");
+    // A schema 3 bundle relabelled 2 (policy present).
+    const d3 = dirOf(await sealT3());
+    reseal(d3, { [F.manifest]: (m) => (m.evidenceSchemaVersion = 2) });
+    expect((await verifyCpmmSecurityEvidence(d3)).integrity.status).toBe("FAILED");
+  });
+
+  it("T3R4-D03 (Stage 4b): the schema 3 capture ledger is bound; an edited copy no longer reproduces", async () => {
+    const atD = ex("RUGCHECK", { completedAtMs: D });
+    const evidence = evidenceOf({ rugCheck: atD });
+    const captureLedger = ledgerOf(evidence).map((e) =>
+      e.seq === SEQ.RUGCHECK
+        ? { ...e, completedAtMs: null, httpStatus: null, bodyComplete: false, error: null }
+        : e,
+    );
+    const built = buildCpmmSecurityEvaluationInput({
+      target: TARGET,
+      decisionTimeMs: D,
+      minimumContextSlot: FLOOR,
+      evidence,
+      requirementPolicy: POLICY,
+      captureLedger: captureLedger.map(projectCpmmSecurityCaptureEntry),
+    });
+    if (!built.ok) throw new Error(built.code);
+    const runtimeResult = await evaluateCpmmPaperSecurityContext(built.params);
+    expect(runtimeResult.rugCheck.status).toBe("COMPLETED_AFTER_DECISION");
+    const result = sealCpmmSecurityEvidence(
+      sealInput(evidence, runtimeResult, {
+        requirementPolicy: structuredClone(POLICY),
+        captureLedger,
+        responseDetectionPolicy: structuredClone(DETECTION),
+      }),
+    );
+    if (!result.ok) throw new Error(result.code);
+    const dir = result.outDir;
+    expect(readDoc(dir, F.manifest).evidenceSchemaVersion).toBe(3);
+    expect((await verifyCpmmSecurityEvidence(dir)).recomputation.status).toBe("REPRODUCED");
+    const plan = readDoc(dir, F.plan);
+    plan.captureLedger = plan.captureLedger.map((e: Doc) =>
+      e.seq === SEQ.RUGCHECK ? projectCpmmSecurityCaptureEntry(atD.entry) : e,
+    );
+    writeDoc(dir, F.plan, plan);
+    rehash(dir);
+    const tampered = await verifyCpmmSecurityEvidence(dir);
+    expect(tampered.integrity.status).toBe("VERIFIED");
+    expect(tampered.recomputation.status).toBe("MISMATCH");
+  });
+
+  it("T3R4-B02: provider storage withholding is carried into schema 3", async () => {
+    const lanes = { ...LANES, RUGCHECK: { pacingMs: 5_000, maxResponseBytes: 4_194_304 } };
+    const base = json(rugCheckPayload({ pad: "" })).length;
+    const pad = "\\".repeat(Math.floor((4_194_304 - base) / 2));
+    const body = json(rugCheckPayload({ pad }));
+    const evidence = evidenceOf({
+      rugCheck: ex("RUGCHECK", { body, maxResponseBytes: 4_194_304 }),
+    });
+    const input = sealInput(evidence, null, {
+      requirementPolicy: structuredClone(POLICY),
+      captureLedger: ledgerOf(evidence),
+      responseDetectionPolicy: structuredClone(DETECTION),
+      sessionLanes: lanes,
+    });
+    const result = sealCpmmSecurityEvidence(input);
+    if (!result.ok) throw new Error(result.code);
+    expect(readDoc(result.outDir, F.manifest).evidenceSchemaVersion).toBe(3);
+    expect(handling(result.outDir, "RUGCHECK")).toEqual(["WITHHELD_STORAGE_LIMIT", "WITHHELD"]);
+    expect((await verifyCpmmSecurityEvidence(result.outDir)).integrity.status).toBe("VERIFIED");
+  }, 120_000);
 });

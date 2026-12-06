@@ -3351,7 +3351,7 @@ describe("T3 CLI: --profile v4 (real CLI, synthetic transports, injected fetch)"
 // T3 rehearsal (offline): ordinary HTTPS links in otherwise identical valid provider bodies
 // ---------------------------------------------------------------------------------------------
 
-describe("T3 V4 rehearsal: HTTPS links in provider bodies (real CLI and verifiers, offline)", () => {
+describe("T3 revision 4 A01-A05, A10: HTTPS links in provider bodies (real CLI and verifiers, offline)", () => {
   beforeAll(async () => {
     const [pda] = await PublicKey.findProgramAddress(
       [Buffer.from(CPMM_LP_MINT_SEED_PINNED), new PublicKey(FIXTURE_CPMM_POOL_ADDRESS).toBytes()],
@@ -3382,6 +3382,8 @@ describe("T3 V4 rehearsal: HTTPS links in provider bodies (real CLI and verifier
     BOTH_LINKS: { rug: { tokenMeta: { uri: RUG_LINK } }, tracker: { image: TRACKER_LINK } },
     // Control: the Tracker key echoed in each body, no link anywhere.
     KEY_ECHO: { rug: { note: CLI_TRACKER_KEY }, tracker: { note: CLI_TRACKER_KEY } },
+    // A06 (Q level): the configured RPC origin echoed (no key) is still withheld, and blocks.
+    RPC_ORIGIN_ECHO: { rug: { note: `https://${HOST}` }, tracker: {} },
   } as const;
   const rehearse = async (v: (typeof variants)[keyof typeof variants]) => {
     const { h, r } = await live(
@@ -3405,6 +3407,10 @@ describe("T3 V4 rehearsal: HTTPS links in provider bodies (real CLI and verifier
       const x = (sv.retention.components as Doc)[c];
       return `${x.response}/${x.handling}`;
     };
+    const plan = JSON.parse(readFileSync(path.join(secDir, "security-plan.json"), "utf8")) as Doc;
+    const manifest = JSON.parse(
+      readFileSync(path.join(secDir, "security-manifest.json"), "utf8"),
+    ) as Doc;
     const vd = verifyDeps(h);
     const verified = await runCpmmActiveWindowCli(
       [...verifyArgs(h, r), "--analysis-credentials"],
@@ -3419,87 +3425,150 @@ describe("T3 V4 rehearsal: HTTPS links in provider bodies (real CLI and verifier
         else files.push(path.join(dir, d.name));
     };
     walk(h.root);
+    const holding = (needle: string) =>
+      files
+        .filter((f) => readFileSync(f, "latin1").includes(needle))
+        .map((f) => path.relative(secDir, f).split(path.sep).join("/"));
     return {
-      runExit: r.exitCode,
-      outcome: reportOf(r).outcome,
-      rugCheck: handling("RUGCHECK"),
-      bundler: handling("BUNDLER"),
-      securityIntegrity: sv.integrity.status,
-      verifyExit: verified.exitCode,
-      verifierStatus: rep.verifier.status,
-      securityRole: rep.security?.status,
-      qStatus: q.status,
-      qReasons: q.reasons,
-      gate11Inputs: q.gate11Inputs === null ? "null" : "present",
-      gate11Line: vd.lines.some((l) => l.startsWith("[VERIFY] Gate 11 inputs:")),
-      keyFound: [...h.lines, ...vd.lines, ...files.map((f) => readFileSync(f, "latin1"))].some(
-        (t) => t.toLowerCase().includes(CLI_TRACKER_KEY.toLowerCase()),
-      ),
-      flagsFalse: Object.values(rep.flags as Doc).every((x) => x === false),
+      got: {
+        runExit: r.exitCode,
+        outcome: reportOf(r).outcome,
+        evidenceSchemaVersion: manifest.evidenceSchemaVersion,
+        detectionPolicy: (plan.responseDetectionPolicy as Doc | undefined)?.id,
+        rugCheck: handling("RUGCHECK"),
+        bundler: handling("BUNDLER"),
+        securityIntegrity: sv.integrity.status,
+        verifyExit: verified.exitCode,
+        verifierStatus: rep.verifier.status,
+        securityRole: rep.security?.status,
+        securityDetection: rep.security?.responseDetectionPolicy,
+        detectionLine: vd.lines.some((l) =>
+          l.startsWith(
+            "[VERIFY] Provider response detection: CPMM_T3_PROVIDER_RESPONSE_DETECTION_POLICY_V1",
+          ),
+        ),
+        qStatus: q.status,
+        qReasons: q.reasons,
+        gate11Line: vd.lines.some((l) => l.startsWith("[VERIFY] Gate 11 inputs:")),
+        keyFound: [...h.lines, ...vd.lines, ...files.map((f) => readFileSync(f, "latin1"))].some(
+          (t) => t.toLowerCase().includes(CLI_TRACKER_KEY.toLowerCase()),
+        ),
+        // A10: link text is held only by its provider's exchange file; never printed.
+        rugLinkFiles: holding(RUG_LINK),
+        trackerLinkFiles: holding(TRACKER_LINK),
+        linkPrinted: [...h.lines, ...vd.lines].some(
+          (l) => l.includes(RUG_LINK) || l.includes(TRACKER_LINK),
+        ),
+        flagsFalse: Object.values(rep.flags as Doc).every((x) => x === false),
+      },
+      gate11Inputs: q.gate11Inputs as Doc | null,
     };
   };
 
-  // Observed at 2e22e8f: the sealed result and the security role verify in every variant; only the
-  // retention of the provider bodies and therefore Q change. The run's RPC URL is a whole-URL
-  // secret whose 8-character detection prefix is "https://", so any https link withholds its body.
-  const WITHHELD = "WITHHELD/WITHHELD_SANITIZER";
+  // At 2e22e8f (schema 2) any https link withheld its body (WITHHELD_SANITIZER, row 10): the run's
+  // RPC URL was detected by its first 8 characters, "https://". Revision 4 (schema 3) detects a
+  // configured URL by its endpoint prefix, so ordinary links are retained and Q qualifies on the
+  // same Gate 11 inputs as the link-free control; the echoed key (A05) still blocks.
   const RETAINED = "ORIGINAL/RETAINED";
+  const RUG_FILE = ["exchanges/rugcheck.json"];
+  const TRACKER_FILE = ["exchanges/bundler.json"];
+  const BOTH_WITHHELD = [
+    "MISSING_REQUIRED_EVIDENCE:BUNDLER:BODY_WITHHELD",
+    "MISSING_REQUIRED_EVIDENCE:RUGCHECK:BODY_WITHHELD",
+  ];
+  const none: string[] = [];
   const expected = {
-    NO_LINKS: { rugCheck: RETAINED, bundler: RETAINED, qStatus: "QUALIFIED", qReasons: [] },
-    RUGCHECK_LINK: {
-      rugCheck: WITHHELD,
+    NO_LINKS: {
+      rugCheck: RETAINED,
       bundler: RETAINED,
-      qStatus: "NOT_QUALIFIED",
-      qReasons: ["MISSING_REQUIRED_EVIDENCE:RUGCHECK:BODY_WITHHELD"],
+      rugLinks: none,
+      trackerLinks: none,
+      qReasons: none,
+    },
+    RUGCHECK_LINK: {
+      rugCheck: RETAINED,
+      bundler: RETAINED,
+      rugLinks: RUG_FILE,
+      trackerLinks: none,
+      qReasons: none,
     },
     TRACKER_LINK: {
       rugCheck: RETAINED,
-      bundler: WITHHELD,
-      qStatus: "NOT_QUALIFIED",
-      qReasons: ["MISSING_REQUIRED_EVIDENCE:BUNDLER:BODY_WITHHELD"],
+      bundler: RETAINED,
+      rugLinks: none,
+      trackerLinks: TRACKER_FILE,
+      qReasons: none,
     },
     BOTH_LINKS: {
-      rugCheck: WITHHELD,
-      bundler: WITHHELD,
-      qStatus: "NOT_QUALIFIED",
-      qReasons: [
-        "MISSING_REQUIRED_EVIDENCE:BUNDLER:BODY_WITHHELD",
-        "MISSING_REQUIRED_EVIDENCE:RUGCHECK:BODY_WITHHELD",
-      ],
+      rugCheck: RETAINED,
+      bundler: RETAINED,
+      rugLinks: RUG_FILE,
+      trackerLinks: TRACKER_FILE,
+      qReasons: none,
     },
-    // A redacted body is recomputed only partially (row 10), so the control never qualifies either.
+    // A05: the reasons keep their spelling; a redacted provider body is row 10.
     KEY_ECHO: {
       rugCheck: "REDACTED/REDACTED",
       bundler: "REDACTED/REDACTED",
-      qStatus: "NOT_QUALIFIED",
-      qReasons: [
-        "MISSING_REQUIRED_EVIDENCE:BUNDLER:BODY_WITHHELD",
-        "MISSING_REQUIRED_EVIDENCE:RUGCHECK:BODY_WITHHELD",
-      ],
+      rugLinks: none,
+      trackerLinks: none,
+      qReasons: BOTH_WITHHELD,
+    },
+    RPC_ORIGIN_ECHO: {
+      rugCheck: "WITHHELD/WITHHELD_SANITIZER",
+      bundler: RETAINED,
+      rugLinks: none,
+      trackerLinks: none,
+      qReasons: ["MISSING_REQUIRED_EVIDENCE:RUGCHECK:BODY_WITHHELD"],
     },
   } as const;
+  const ids = {
+    NO_LINKS: "A01",
+    RUGCHECK_LINK: "A02",
+    TRACKER_LINK: "A03",
+    BOTH_LINKS: "A04",
+    KEY_ECHO: "A05",
+    RPC_ORIGIN_ECHO: "A06",
+  };
+  // A01's Gate 11 inputs, which A02-A04 must equal.
+  let controlGate11: Doc | null = null;
 
   for (const name of Object.keys(variants) as (keyof typeof variants)[]) {
-    it(`REHEARSAL ${name}`, async () => {
-      const got = await rehearse(variants[name]);
+    it(`${ids[name]} ${name}`, async () => {
+      const { got, gate11Inputs } = await rehearse(variants[name]);
       const want = expected[name];
-      const qualified = want.qStatus === "QUALIFIED";
+      const qualified = want.qReasons.length === 0;
       expect(got).toEqual({
         runExit: X.OK,
         outcome: "DECIDED_PAPER_FLOW_ELIGIBLE",
+        evidenceSchemaVersion: 3,
+        detectionPolicy: "CPMM_T3_PROVIDER_RESPONSE_DETECTION_POLICY_V1",
         rugCheck: want.rugCheck,
         bundler: want.bundler,
         securityIntegrity: "VERIFIED",
         verifyExit: X.OK,
         verifierStatus: "VERIFIED",
         securityRole: "VERIFIED",
-        qStatus: want.qStatus,
+        securityDetection: "CPMM_T3_PROVIDER_RESPONSE_DETECTION_POLICY_V1",
+        detectionLine: true,
+        qStatus: qualified ? "QUALIFIED" : "NOT_QUALIFIED",
         qReasons: want.qReasons,
-        gate11Inputs: qualified ? "present" : "null",
         gate11Line: qualified,
         keyFound: false,
+        rugLinkFiles: want.rugLinks,
+        trackerLinkFiles: want.trackerLinks,
+        linkPrinted: false,
         flagsFalse: true,
       });
+      if (name === "NO_LINKS") {
+        expect(gate11Inputs).not.toBeNull();
+        controlGate11 = gate11Inputs;
+      } else if (qualified) {
+        expect(controlGate11).not.toBeNull();
+        expect(gate11Inputs).toEqual(controlGate11);
+      } else {
+        expect(gate11Inputs).toBeNull();
+      }
     }, 300_000);
   }
 });

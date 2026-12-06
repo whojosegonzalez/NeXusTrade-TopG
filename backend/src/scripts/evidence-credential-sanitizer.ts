@@ -99,6 +99,18 @@ export interface EvidenceSanitizeScope {
   readonly parseJson: boolean;
 }
 
+/**
+ * T3 revision 4 (`cpmm-t3-provider-response-url-detection-step7-contract.md` §3.2): an explicit,
+ * separately named detection input. Each listed configured URL, which must also be one of the
+ * secrets, is detected by its endpoint prefix (the raw leading text through the end of its
+ * authority, and its serialized origin) instead of its first 8 characters. Every form shorter than
+ * 8 characters, and every URL that does not parse or has no host, keeps the legacy needle.
+ * Redaction and every other secret's detection are unchanged. Omitted: the default path, unchanged.
+ */
+export interface EvidenceEndpointDetection {
+  readonly configuredUrls: readonly string[];
+}
+
 export type EvidenceJsonInspection =
   | "INSPECTED"
   | "NOT_REQUESTED"
@@ -526,23 +538,71 @@ const sha256Hex = (b: Uint8Array) => createHash("sha256").update(b).digest("hex"
 interface SecretForm {
   readonly latin1: string;
   readonly escaped: RegExp | null;
-  /** The first 8 characters of the UTF-8 bytes mapped to Latin-1 (exact). */
-  readonly byteNeedle: string;
-  /** The first 8 code points of the Unicode text (exact). */
-  readonly unicodeNeedle: string;
+  /**
+   * Detection needles (exact). By default one each: the first 8 characters of the UTF-8 bytes
+   * mapped to Latin-1, and the first 8 code points of the Unicode text. A configured URL under
+   * endpoint detection has its endpoint forms instead (§3.2).
+   */
+  readonly byteNeedles: readonly string[];
+  readonly unicodeNeedles: readonly string[];
   /** Whole secret in both representations, exact and folded, for partial-payload tails. */
   readonly exactFragments: readonly FragmentPattern[];
   readonly foldedFragments: readonly FragmentPattern[];
 }
 
-function secretForms(secrets: readonly string[]): readonly SecretForm[] {
+/**
+ * §3.2: the endpoint forms of one configured URL, or `null` when it keeps the legacy needle (it
+ * does not parse, has no host, or has a non-hierarchical form). Form 1 is the raw leading text
+ * through the end of the authority; form 2 the serialized origin when it is not "null". A form
+ * shorter than 8 code points is replaced by the legacy needle (the URL's first 8 code points).
+ */
+function endpointForms(url: string): readonly string[] | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.hostname === "") return null;
+  const m = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.exec(url);
+  if (m === null) return null;
+  const rest = url.slice(m[0].length);
+  const end = rest.search(/[/?#\\]/);
+  const raw = url.slice(0, m[0].length + (end === -1 ? rest.length : end));
+  const legacy = Array.from(url).slice(0, L.detectionPrefixChars).join("");
+  const atLeast = (f: string) => (Array.from(f).length < L.detectionPrefixChars ? legacy : f);
+  const forms = [atLeast(raw)];
+  if (parsed.origin !== "null") forms.push(atLeast(parsed.origin));
+  return [...new Set(forms)];
+}
+
+function secretForms(
+  secrets: readonly string[],
+  detection: EvidenceEndpointDetection | null,
+): readonly SecretForm[] {
   const markers = [EVIDENCE_REDACTED.toLowerCase(), EVIDENCE_REDACTED_PARTIAL.toLowerCase()];
+  const endpoints = new Map<string, readonly string[]>();
+  for (const url of detection?.configuredUrls ?? []) {
+    const forms = endpointForms(url);
+    if (forms !== null) endpoints.set(url, forms);
+  }
   return secrets.map((s) => {
     const latin1 = Buffer.from(s, "utf8").toString("latin1");
-    const byteNeedle = latin1.slice(0, L.detectionPrefixChars);
-    const unicodeNeedle = Array.from(s).slice(0, L.detectionPrefixChars).join("");
+    const endpoint = endpoints.get(s);
+    const byteNeedles =
+      endpoint === undefined
+        ? [latin1.slice(0, L.detectionPrefixChars)]
+        : endpoint.map((f) => Buffer.from(f, "utf8").toString("latin1"));
+    const unicodeNeedles =
+      endpoint === undefined
+        ? [Array.from(s).slice(0, L.detectionPrefixChars).join("")]
+        : [...endpoint];
     // A secret (or its detection prefix) inside a marker could never be redacted to a marker.
-    if (markers.some((m) => m.includes(fold(byteNeedle)) || m.includes(fold(unicodeNeedle)))) {
+    if (
+      markers.some((m) =>
+        [...byteNeedles, ...unicodeNeedles].some((needle) => m.includes(fold(needle))),
+      )
+    ) {
       throw inputError("a secret collides with a redaction marker");
     }
     const patterns = (forms: readonly string[]) =>
@@ -550,12 +610,28 @@ function secretForms(secrets: readonly string[]): readonly SecretForm[] {
     return {
       latin1,
       escaped: escapedSecretRegex(latin1),
-      byteNeedle,
-      unicodeNeedle,
+      byteNeedles,
+      unicodeNeedles,
       exactFragments: patterns([s, latin1]),
       foldedFragments: patterns([fold(s), fold(latin1)]),
     };
   });
+}
+
+/** Reads the explicit detection input: exactly `{ configuredUrls }`, each one of the secrets. */
+function readDetection(
+  v: unknown,
+  secrets: readonly string[],
+): EvidenceEndpointDetection | null | "INVALID" {
+  if (v === undefined) return null;
+  if (v === null || typeof v !== "object" || isProxy(v)) return "INVALID";
+  const keys = Reflect.ownKeys(v);
+  if (keys.length !== 1 || keys[0] !== "configuredUrls") return "INVALID";
+  const d = getOwnDescriptor(v, "configuredUrls");
+  if (d === undefined || !("value" in d)) return "INVALID";
+  const urls = readStringArray(d.value, L.maxUrls);
+  if (urls === null || urls.some((u) => !secrets.includes(u))) return "INVALID";
+  return Object.freeze({ configuredUrls: Object.freeze([...urls]) });
 }
 
 /**
@@ -570,6 +646,7 @@ export function sanitizeEvidenceBytes(
   original: Uint8Array,
   secrets: readonly string[],
   scope: EvidenceSanitizeScope,
+  endpointDetection?: EvidenceEndpointDetection,
 ): SanitizedEvidenceBytes {
   const copy = payloadCopy(original);
   if (copy === null) throw inputError("original must be a genuine Uint8Array");
@@ -587,7 +664,11 @@ export function sanitizeEvidenceBytes(
   }
   const sc = readScope(scope);
   if (sc === null) throw inputError("scope must be exactly { partial, parseJson } booleans");
-  const forms = secretForms(list);
+  const detection = readDetection(endpointDetection, list);
+  if (detection === "INVALID") {
+    throw inputError("endpointDetection must be exactly { configuredUrls } listing given secrets");
+  }
+  const forms = secretForms(list, detection);
   const originalSha256 = sha256Hex(copy);
   const withheld = (
     reason: EvidenceWithheldReason,
@@ -658,7 +739,9 @@ export function sanitizeEvidenceBytes(
     // 3. Detection after redaction, in both representations: the raw byte view and the UTF-8
     //    decoded view (each with trailing-fragment checks for partial payloads), then parsed JSON
     //    keys and string values.
-    const exactNeedles = [...new Set(forms.flatMap((f) => [f.byteNeedle, f.unicodeNeedle]))];
+    const exactNeedles = [
+      ...new Set(forms.flatMap((f) => [...f.byteNeedles, ...f.unicodeNeedles])),
+    ];
     const matchers: Matchers = {
       exactNeedles,
       foldedNeedles: [...new Set(exactNeedles.map(fold))],

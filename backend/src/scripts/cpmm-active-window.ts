@@ -170,7 +170,8 @@ export const CPMM_ACTIVE_WINDOW_CLI_USAGE = [
   "  --profile v1|v2|v3   Default v1 (unqueued); v2 opts into the bounded queue; v3 is v2 plus the",
   "                       LP batch and mint account (two attempts) and a sealed security bundle.",
   "                       v4 is v3 plus one RugCheck report and one Solana Tracker bundlers request",
-  "                       (34 attempts) and the T3 requirement policy (security evidence schema 2).",
+  "                       (34 attempts), the T3 requirement policy and the provider-response detection",
+  "                       policy (security evidence schema 3).",
   "                       Linked observation schema / decision state: v1 4/1, v2 5/2, v3 5/2, v4 5/2.",
   "  --live               One composition under the proposed profile. Requires explicit",
   "                       SOLANA_RPC_URL (https) and SOLANA_WS_URL (wss); v4 also needs",
@@ -302,7 +303,7 @@ export function buildCpmmActiveWindowPlan(input: {
           ? [
               "session.maxHttpAttempts 32 -> 34: RUGCHECK 1 attempt (5000 ms, 4194304 bytes) and SOLANA_TRACKER 1 attempt (5000 ms, 1048576 bytes); DEXSCREENER 0",
               "providers: one RugCheck report and one Solana Tracker bundlers request, dispatched with the LP batch and mint account, never retried",
-              "requirement policy CPMM_T3_REQUIREMENT_POLICY_V1 (security evidence schema 2); Gate 11 inputs reported on QUALIFIED only, never applied",
+              "requirement policy CPMM_T3_REQUIREMENT_POLICY_V1 and response detection policy CPMM_T3_PROVIDER_RESPONSE_DETECTION_POLICY_V1 (security evidence schema 3); Gate 11 inputs reported on QUALIFIED only, never applied",
             ]
           : []),
       ],
@@ -707,6 +708,10 @@ export function cpmmActiveWindowVerifyReport(
             status: security.status,
             findings: [...security.findings],
             ledgerAgreement: security.ledgerAgreement?.status ?? NOT_AVAILABLE,
+            // T3 revision 4: schema 3 bundles only; earlier output is unchanged.
+            ...(security.responseDetectionPolicyId === undefined
+              ? {}
+              : { responseDetectionPolicy: security.responseDetectionPolicyId }),
             scoped:
               (security.stage4b?.scoped as Record<string, unknown> | undefined) ?? NOT_AVAILABLE,
           },
@@ -909,6 +914,11 @@ async function runVerify(
     log(
       `[VERIFY] Security role: ${v.security.status}; findings: ${v.security.findings.length ? v.security.findings.join(", ") : "none"}; ledger agreement: ${v.security.ledgerAgreement?.status ?? NOT_AVAILABLE}`,
     );
+    if (v.security.responseDetectionPolicyId !== undefined) {
+      log(
+        `[VERIFY] Provider response detection: ${v.security.responseDetectionPolicyId} (security evidence schema 3; redaction unchanged)`,
+      );
+    }
   }
   if (v.qualification !== null) {
     log(

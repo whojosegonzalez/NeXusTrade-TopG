@@ -44,6 +44,7 @@ import {
   CPMM_LP_MINT_SEED_PINNED,
   CPMM_SECURITY_EVIDENCE_ROOT_SEGMENTS,
   CPMM_SECURITY_PURPOSES,
+  CPMM_T3_PROVIDER_RESPONSE_DETECTION_POLICY_V1,
   buildCpmmSecurityEvaluationInput,
   captureCpmmSecurityExchange,
   projectCpmmSecurityCaptureEntry,
@@ -1383,7 +1384,12 @@ export async function runCpmmActiveWindowComposition(
       const t3 =
         captureLedger === null
           ? {}
-          : { requirementPolicy: CPMM_T3_REQUIREMENT_POLICY_V1, captureLedger };
+          : {
+              requirementPolicy: CPMM_T3_REQUIREMENT_POLICY_V1,
+              captureLedger,
+              // T3 revision 4: the provider-response detection policy, sealing schema 3.
+              responseDetectionPolicy: CPMM_T3_PROVIDER_RESPONSE_DETECTION_POLICY_V1,
+            };
       const built = buildCpmmSecurityEvaluationInput({
         target: securityTarget,
         decisionTimeMs: D0,

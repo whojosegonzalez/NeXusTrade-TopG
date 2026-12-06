@@ -65,6 +65,7 @@ import {
 import {
   EVIDENCE_SANITIZER_LIMITS,
   deriveEvidenceSecrets,
+  type EvidenceEndpointDetection,
   sanitizeEvidenceBytes,
   type EvidenceSanitizeScope,
 } from "./evidence-credential-sanitizer.js";
@@ -202,11 +203,56 @@ const EVIDENCE_SCHEMA_VERSION = 1;
  * 1 bundles keep every file, field and check exactly as before.
  */
 const EVIDENCE_SCHEMA_VERSION_T3 = 2;
+/**
+ * T3 revision 4 (`cpmm-t3-provider-response-url-detection-step7-contract.md` §5): schema 3 is
+ * schema 2 (requirement policy, claim with metrics, capture ledger, storage withholding) plus the
+ * recognized provider-response detection policy. Schemas 1 and 2 keep their meaning.
+ */
+const EVIDENCE_SCHEMA_VERSION_T3_DETECTION = 3;
 export const CPMM_SECURITY_EVIDENCE_SCHEMA_VERSIONS = Object.freeze({
   WITHOUT_POLICY: EVIDENCE_SCHEMA_VERSION,
   T3_POLICY: EVIDENCE_SCHEMA_VERSION_T3,
+  T3_POLICY_WITH_DETECTION: EVIDENCE_SCHEMA_VERSION_T3_DETECTION,
 } as const);
-type EvidenceSchemaVersion = 1 | 2;
+type EvidenceSchemaVersion = 1 | 2 | 3;
+/** Schemas 2 and 3 carry every T3 requirement-policy rule. */
+const hasT3Policy = (v: EvidenceSchemaVersion): boolean =>
+  v === EVIDENCE_SCHEMA_VERSION_T3 || v === EVIDENCE_SCHEMA_VERSION_T3_DETECTION;
+
+/** T3 revision 4 §3.1: the one recognized provider-response detection policy. */
+export const CPMM_T3_PROVIDER_RESPONSE_DETECTION_POLICY_V1 = Object.freeze({
+  id: "CPMM_T3_PROVIDER_RESPONSE_DETECTION_POLICY_V1",
+  scope: Object.freeze(["RUGCHECK", "BUNDLER"] as const),
+  configuredUrlDetection: "ENDPOINT_PREFIX",
+  otherSecretDetection: "LEADING_8_CHARACTERS",
+  redaction: "UNCHANGED",
+} as const);
+const detectionPolicySchema = z
+  .object({
+    id: z.literal(CPMM_T3_PROVIDER_RESPONSE_DETECTION_POLICY_V1.id),
+    scope: z.tuple([z.literal("RUGCHECK"), z.literal("BUNDLER")]),
+    configuredUrlDetection: z.literal("ENDPOINT_PREFIX"),
+    otherSecretDetection: z.literal("LEADING_8_CHARACTERS"),
+    redaction: z.literal("UNCHANGED"),
+  })
+  .strict();
+/** Exactly the recognized detection policy (a subset, superset or changed value is not). */
+export function isCpmmT3ProviderResponseDetectionPolicy(value: unknown): boolean {
+  try {
+    return detectionPolicySchema.safeParse(JSON.parse(JSON.stringify(value))).success;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The secrets one scan uses: the derived list, and (schema 3 provider responses only) the explicit
+ * endpoint detection for the configured URLs (revision 4 §3.2, §4.1).
+ */
+interface ScanSecrets {
+  readonly list: readonly string[];
+  readonly detection?: EvidenceEndpointDetection;
+}
 
 type ComponentVersionKey =
   | "lpEvidence"
@@ -1104,7 +1150,7 @@ const claimSchemaV2 = claimSchema.extend({
 export type CpmmSecurityRuntimeClaim = z.infer<typeof claimSchema> | z.infer<typeof claimSchemaV2>;
 export type CpmmSecurityRuntimeClaimV2 = z.infer<typeof claimSchemaV2>;
 const claimSchemaFor = (version: EvidenceSchemaVersion) =>
-  version === EVIDENCE_SCHEMA_VERSION_T3 ? claimSchemaV2 : claimSchema;
+  hasT3Policy(version) ? claimSchemaV2 : claimSchema;
 
 /** Pure fixed projection of a Stage 4a result; used by the sealer and the verifier. */
 export function projectCpmmSecurityRuntimeClaim(
@@ -1431,12 +1477,11 @@ const withheldPayload = (data: Uint8Array): Payload => ({
   originalSha256: sha(data),
 });
 
-function scrub(
-  data: Uint8Array,
-  secrets: readonly string[],
-  scope: EvidenceSanitizeScope,
-): Payload {
-  const result = sanitizeEvidenceBytes(data, secrets, scope);
+function scrub(data: Uint8Array, secrets: ScanSecrets, scope: EvidenceSanitizeScope): Payload {
+  const result =
+    secrets.detection === undefined
+      ? sanitizeEvidenceBytes(data, secrets.list, scope)
+      : sanitizeEvidenceBytes(data, secrets.list, scope, secrets.detection);
   if (result.status === "WITHHELD") return withheldPayload(data);
   return {
     state: result.redacted ? "REDACTED" : "ORIGINAL",
@@ -1501,7 +1546,7 @@ function decodeCanonicalBase64(text: string): Buffer | null {
   return bytes.toString("base64") === text ? bytes : null;
 }
 
-const decodedClean = (bytes: Uint8Array, secrets: readonly string[]): boolean =>
+const decodedClean = (bytes: Uint8Array, secrets: ScanSecrets): boolean =>
   bytes.length === 0 || scrub(bytes, secrets, BINARY_SCOPE).state === "ORIGINAL";
 
 /** Numeric-only `error.data`: a plain object whose values are finite numbers, booleans or null. */
@@ -1526,7 +1571,7 @@ const isJsonParsedAccountData = (v: unknown): boolean =>
 function opaqueFailure(
   responseClass: ResponseClass,
   doc: unknown,
-  secrets: readonly string[],
+  secrets: ScanSecrets,
 ): CpmmSecurityHandling | null {
   const tuple = (v: [string, string]): CpmmSecurityHandling | null => {
     if (v[1] !== "base64") return "WITHHELD_OPAQUE_ENCODING";
@@ -1579,10 +1624,7 @@ function opaqueFailure(
  * strings of at least 8 characters are decoded once and scanned; decoded output is never decoded
  * again. Over 4,096 candidates or 4 MiB decoded is inconclusive.
  */
-function base64StringFailure(
-  doc: unknown,
-  secrets: readonly string[],
-): CpmmSecurityHandling | null {
+function base64StringFailure(doc: unknown, secrets: ScanSecrets): CpmmSecurityHandling | null {
   const candidates: Buffer[] = [];
   let decodedBytes = 0;
   let inconclusive = false;
@@ -1626,7 +1668,7 @@ function classifyResponse(
   component: CpmmSecurityComponent,
   body: Buffer | null,
   bodyState: string,
-  secrets: readonly string[],
+  secrets: ScanSecrets,
 ): { payload: Payload; handling: CpmmSecurityHandling } {
   if (body === null) return { payload: { state: "NOT_CAPTURED" }, handling: "NOT_CAPTURED" };
   const withhold = (handling: CpmmSecurityHandling) => ({
@@ -1834,6 +1876,7 @@ const sealInputSchema = z
     ledger: z.array(ledgerEntrySchema).max(LIM.maxLedgerEntries),
     requirementPolicy: z.unknown().optional(),
     captureLedger: z.array(ledgerEntrySchema).max(LIM.maxLedgerEntries).optional(),
+    responseDetectionPolicy: z.unknown().optional(),
     runtimeResult: z.unknown(),
     credentials: z
       .object({
@@ -1928,9 +1971,19 @@ const planSchemaV2 = planSchema
     captureLedger: z.array(captureEntrySchema).max(LIM.maxExchanges),
   })
   .strict();
+const planSchemaV3 = planSchemaV2
+  .extend({ responseDetectionPolicy: detectionPolicySchema })
+  .strict();
+const planSchemaFor = (v: EvidenceSchemaVersion) =>
+  v === EVIDENCE_SCHEMA_VERSION_T3_DETECTION
+    ? planSchemaV3
+    : v === EVIDENCE_SCHEMA_VERSION_T3
+      ? planSchemaV2
+      : planSchema;
 type Plan = z.infer<typeof planSchema> & {
   readonly requirementPolicy?: z.infer<typeof requirementPolicySchema>;
   readonly captureLedger?: readonly CpmmSecurityCaptureEntry[];
+  readonly responseDetectionPolicy?: z.infer<typeof detectionPolicySchema>;
 };
 const unrelatedEntrySchema = z
   .object({
@@ -2068,6 +2121,7 @@ const manifestSchema = z
     evidenceSchemaVersion: z.union([
       z.literal(EVIDENCE_SCHEMA_VERSION),
       z.literal(EVIDENCE_SCHEMA_VERSION_T3),
+      z.literal(EVIDENCE_SCHEMA_VERSION_T3_DETECTION),
     ]),
     evaluatorConstants: jsonValue,
     componentVersions: componentVersionsSchema,
@@ -2124,6 +2178,11 @@ export interface SealCpmmSecurityEvidenceInput {
    */
   readonly requirementPolicy?: unknown;
   readonly captureLedger?: readonly PaperRequestLedgerEntry[];
+  /**
+   * T3 revision 4 (V4 only, schema 3): `CPMM_T3_PROVIDER_RESPONSE_DETECTION_POLICY_V1`. Only with
+   * the requirement policy and the capture ledger.
+   */
+  readonly responseDetectionPolicy?: unknown;
   readonly runtimeResult: CpmmPaperSecurityResult | null;
   /** Caller-supplied only; nothing reads the environment or a credential file. */
   readonly credentials: {
@@ -2154,8 +2213,11 @@ interface RenderedFile {
   readonly sha256: string;
 }
 
-function residueState(data: Buffer, secrets: readonly string[]): PayloadState {
-  const check = sanitizeEvidenceBytes(data, secrets, JSON_SCOPE);
+function residueState(data: Buffer, secrets: ScanSecrets): PayloadState {
+  const check =
+    secrets.detection === undefined
+      ? sanitizeEvidenceBytes(data, secrets.list, JSON_SCOPE)
+      : sanitizeEvidenceBytes(data, secrets.list, JSON_SCOPE, secrets.detection);
   return check.status === "WITHHELD" ? "WITHHELD" : check.redacted ? "REDACTED" : "ORIGINAL";
 }
 
@@ -2186,6 +2248,7 @@ function prepareSeal(input: SealCpmmSecurityEvidenceInput) {
     credentials,
     requirementPolicy,
     captureLedger: captureSupplied,
+    responseDetectionPolicy,
   } = parsed.data;
   // T3 §11: schema 2 exactly when the recognized policy and a capture ledger are supplied.
   const policySupplied = "requirementPolicy" in parsed.data && requirementPolicy !== undefined;
@@ -2193,9 +2256,18 @@ function prepareSeal(input: SealCpmmSecurityEvidenceInput) {
   if (policySupplied && !isCpmmT3RequirementPolicy(requirementPolicy)) {
     reject("SECURITY_POLICY_UNRECOGNIZED");
   }
-  const schemaVersion: EvidenceSchemaVersion = policySupplied
-    ? EVIDENCE_SCHEMA_VERSION_T3
-    : EVIDENCE_SCHEMA_VERSION;
+  // T3 revision 4 §5: schema 3 exactly when the recognized detection policy is also supplied.
+  const detectionSupplied =
+    "responseDetectionPolicy" in parsed.data && responseDetectionPolicy !== undefined;
+  if (detectionSupplied && !policySupplied) reject("DETECTION_POLICY_UNRECOGNIZED");
+  if (detectionSupplied && !isCpmmT3ProviderResponseDetectionPolicy(responseDetectionPolicy)) {
+    reject("DETECTION_POLICY_UNRECOGNIZED");
+  }
+  const schemaVersion: EvidenceSchemaVersion = detectionSupplied
+    ? EVIDENCE_SCHEMA_VERSION_T3_DETECTION
+    : policySupplied
+      ? EVIDENCE_SCHEMA_VERSION_T3
+      : EVIDENCE_SCHEMA_VERSION;
 
   const inputs = checkCpmmEvaluationInputs(
     "PAPER_SIMULATION",
@@ -2216,13 +2288,22 @@ function prepareSeal(input: SealCpmmSecurityEvidenceInput) {
   }
   if (sessionLanes.SOLANA_RPC.pacingMs < MIN_SOLANA_RPC_PACING_MS) reject("SESSION_LIMITS_INVALID");
 
-  let secrets: readonly string[];
+  let derived: readonly string[];
   try {
-    secrets = deriveEvidenceSecrets(credentials.urls, credentials.additional);
+    derived = deriveEvidenceSecrets(credentials.urls, credentials.additional);
   } catch {
     return reject("CREDENTIAL_INPUT_INVALID");
   }
-  if (secrets.length === 0) reject("CREDENTIAL_INPUT_INVALID");
+  if (derived.length === 0) reject("CREDENTIAL_INPUT_INVALID");
+  // Revision 4 §4: the legacy scan everywhere, and (schema 3 only) the endpoint detection for the
+  // two provider responses and their exchange files.
+  const secrets: ScanSecrets = { list: derived };
+  const providerSecrets: ScanSecrets =
+    schemaVersion === EVIDENCE_SCHEMA_VERSION_T3_DETECTION
+      ? { list: derived, detection: { configuredUrls: [...credentials.urls] } }
+      : secrets;
+  const scanFor = (component: CpmmSecurityComponent): ScanSecrets =>
+    RPC_COMPONENTS.has(component) ? secrets : providerSecrets;
 
   // Components and ownership (L6).
   type RawExchange = z.infer<typeof rawExchangeSchema>;
@@ -2366,7 +2447,12 @@ function prepareSeal(input: SealCpmmSecurityEvidenceInput) {
         pathTemplate: descriptor.pathTemplate,
       };
     }
-    const response = classifyResponse(component, exchange.body, exchange.bodyState, secrets);
+    const response = classifyResponse(
+      component,
+      exchange.body,
+      exchange.bodyState,
+      scanFor(component),
+    );
     const overflow =
       exchange.bodyState === "PARTIAL_OVERFLOW"
         ? (exchange.observedBodyBytes as number) - exchange.maxResponseBytes
@@ -2391,11 +2477,11 @@ function prepareSeal(input: SealCpmmSecurityEvidenceInput) {
         "EXCHANGE_INVALID",
       );
     let doc = exchangeDoc(response);
-    // T3 §10.3 (schema 2 only): a provider body whose rendered exchange file would exceed
+    // T3 §10.3 (schemas 2 and 3): a provider body whose rendered exchange file would exceed
     // maxFileBytes is stored WITHHELD for that component only; the seal continues. A schema 1
     // bundle keeps the Stage 4b rule: the render below refuses the seal with FILE_LIMIT.
     if (
-      schemaVersion === EVIDENCE_SCHEMA_VERSION_T3 &&
+      hasT3Policy(schemaVersion) &&
       !RPC_COMPONENTS.has(component) &&
       exchange.body !== null &&
       Buffer.byteLength(renderFile(doc), "utf8") > LIM.maxFileBytes
@@ -2426,7 +2512,7 @@ function prepareSeal(input: SealCpmmSecurityEvidenceInput) {
   );
 
   const plan: Plan = get(
-    schemaVersion === EVIDENCE_SCHEMA_VERSION_T3 ? planSchemaV2 : planSchema,
+    planSchemaFor(schemaVersion),
     {
       kind: KINDS.plan,
       version: FILE_VERSION,
@@ -2451,10 +2537,17 @@ function prepareSeal(input: SealCpmmSecurityEvidenceInput) {
       ),
       credentialsRecorded: false,
       flags: { ...CPMM_SECURITY_EVIDENCE_FALSE_FLAGS },
-      ...(schemaVersion === EVIDENCE_SCHEMA_VERSION_T3
+      ...(hasT3Policy(schemaVersion)
         ? {
             requirementPolicy: JSON.parse(JSON.stringify(CPMM_T3_REQUIREMENT_POLICY_V1)) as unknown,
             captureLedger,
+          }
+        : {}),
+      ...(schemaVersion === EVIDENCE_SCHEMA_VERSION_T3_DETECTION
+        ? {
+            responseDetectionPolicy: JSON.parse(
+              JSON.stringify(CPMM_T3_PROVIDER_RESPONSE_DETECTION_POLICY_V1),
+            ) as unknown,
           }
         : {}),
     },
@@ -2494,10 +2587,12 @@ function prepareSeal(input: SealCpmmSecurityEvidenceInput) {
 
   // Render and residue-scan every file, including metadata and the manifest, before any write.
   let total = 0;
-  const render = (file: string, value: unknown): RenderedFile => {
+  // Revision 4 §4.1: the two provider exchange files of a schema 3 bundle use the endpoint
+  // detection; every other file keeps the legacy scan.
+  const render = (file: string, value: unknown, scan: ScanSecrets = secrets): RenderedFile => {
     const data = Buffer.from(renderFile(value), "utf8");
     if (data.length > LIM.maxFileBytes) reject("FILE_LIMIT");
-    if (residueState(data, secrets) !== "ORIGINAL") reject("RESIDUAL_CREDENTIAL");
+    if (residueState(data, scan) !== "ORIGINAL") reject("RESIDUAL_CREDENTIAL");
     total += data.length;
     if (total > LIM.maxBundleBytes) reject("BUNDLE_BYTE_LIMIT");
     return { path: file, data, bytes: data.length, sha256: sha(data) };
@@ -2506,7 +2601,7 @@ function prepareSeal(input: SealCpmmSecurityEvidenceInput) {
     render(F.plan, plan),
     render(F.ledger, ledgerDoc),
     ...COMPONENTS.filter((c) => exchangeDocs.has(c)).map((c) =>
-      render(F.exchanges[c], exchangeDocs.get(c)),
+      render(F.exchanges[c], exchangeDocs.get(c), scanFor(c)),
     ),
     render(F.lpAccounts, lpAccounts),
     render(F.runtimeClaims, claimsDoc),
@@ -2796,16 +2891,24 @@ function loadBundle(dir: string, onManifest: (digest: string) => void): LoadedBu
     reject("SECURITY_POLICY_UNRECOGNIZED");
   }
   if (
-    schemaVersion === EVIDENCE_SCHEMA_VERSION_T3 &&
+    hasT3Policy(schemaVersion) &&
     (policyValue === undefined || !isCpmmT3RequirementPolicy(policyValue.value))
   ) {
     reject("SECURITY_POLICY_UNRECOGNIZED");
   }
-  const plan: Plan = get(
-    schemaVersion === EVIDENCE_SCHEMA_VERSION_T3 ? planSchemaV2 : planSchema,
-    planDoc,
-    "PLAN_INVALID",
-  );
+  // Revision 4 §3.1: schema 3 carries exactly the recognized detection policy; 1 and 2 carry none.
+  const detectionValue = isRecord(planDoc)
+    ? Object.getOwnPropertyDescriptor(planDoc, "responseDetectionPolicy")
+    : undefined;
+  if (
+    schemaVersion === EVIDENCE_SCHEMA_VERSION_T3_DETECTION
+      ? detectionValue === undefined ||
+        !isCpmmT3ProviderResponseDetectionPolicy(detectionValue.value)
+      : detectionValue !== undefined
+  ) {
+    reject("DETECTION_POLICY_UNRECOGNIZED");
+  }
+  const plan: Plan = get(planSchemaFor(schemaVersion), planDoc, "PLAN_INVALID");
   if (plan.bundleId !== bundleId) reject("PLAN_BUNDLE_ID_MISMATCH");
   if (!sameJson(plan.evaluatorConstants, manifest.evaluatorConstants)) {
     reject("PLAN_MANIFEST_CONSTANTS_DISAGREE");
@@ -2848,7 +2951,7 @@ function loadBundle(dir: string, onManifest: (digest: string) => void): LoadedBu
     // T3 §10.3: storage withholding exists only for provider components in schema 2.
     if (
       exchange.handling === "WITHHELD_STORAGE_LIMIT" &&
-      (schemaVersion !== EVIDENCE_SCHEMA_VERSION_T3 || RPC_COMPONENTS.has(component))
+      (!hasT3Policy(schemaVersion) || RPC_COMPONENTS.has(component))
     ) {
       reject("EXCHANGE_HANDLING_INVALID");
     }
@@ -3336,7 +3439,7 @@ async function assess(
   // Recomputation (§9.4).
   const reconstruction = reconstruct(bundle);
   const requestUnavailable = new Set(reconstruction.requestUnavailable);
-  const t3 = bundle.schemaVersion === EVIDENCE_SCHEMA_VERSION_T3;
+  const t3 = hasT3Policy(bundle.schemaVersion);
   const built = buildEvaluationInput(
     {
       target: plan.target,
@@ -3713,11 +3816,15 @@ export interface CpmmSecurityLedgerProjection {
   readonly endLength: number;
   readonly entries: readonly CpmmSecurityLedgerProjectionEntry[];
 }
-/** T3: the sealed evidence schema, and for schema 2 the policy and capture ledger as sealed. */
+/**
+ * T3: the sealed evidence schema, and for schemas 2 and 3 the policy and capture ledger as sealed;
+ * for schema 3 (revision 4) the recognized detection policy's id (display only).
+ */
 export interface CpmmSecuritySchemaProjection {
   readonly evidenceSchemaVersion: EvidenceSchemaVersion;
   readonly requirementPolicy: unknown;
   readonly captureLedger: readonly CpmmSecurityCaptureEntry[] | null;
+  readonly responseDetectionPolicyId: string | null;
 }
 
 /**
@@ -3775,6 +3882,7 @@ export async function verifyCpmmSecurityEvidenceForBinding(dir: string): Promise
             bundle.plan.captureLedger === undefined
               ? null
               : bundle.plan.captureLedger.map((e) => ({ ...e })),
+          responseDetectionPolicyId: bundle.plan.responseDetectionPolicy?.id ?? null,
         }
       : null,
   };

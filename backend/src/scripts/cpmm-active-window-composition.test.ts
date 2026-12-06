@@ -93,6 +93,7 @@ import {
   syntheticRugCheckReport,
   syntheticSolanaTrackerBundlersPayload,
 } from "../candidate-scanner/fixtures/SyntheticPaperSecurityEvidenceFixture.js";
+import { CPMM_T3_REQUIREMENT_POLICY_V1 } from "../candidate-scanner/CpmmPaperSecurityContext.js";
 import {
   CPMM_LP_MINT_SEED_PINNED,
   CPMM_SECURITY_EVIDENCE_FILES,
@@ -4244,7 +4245,15 @@ describe("T3: V4 provider requirements in the composition (§14)", () => {
     expect(Object.values(x.flags).every((flag) => flag === false)).toBe(true);
     expect(Object.values(r.nonCertifications).every((flag) => flag === false)).toBe(true);
     const bound = await bundleOf(h, r);
-    expect(bound.schema).toMatchObject({ evidenceSchemaVersion: 2 });
+    // T3 revision 4: V4 seals schema 3 (the schema 2 content plus the detection policy).
+    expect(bound.schema).toMatchObject({
+      evidenceSchemaVersion: 3,
+      requirementPolicy: CPMM_T3_REQUIREMENT_POLICY_V1,
+      responseDetectionPolicyId: "CPMM_T3_PROVIDER_RESPONSE_DETECTION_POLICY_V1",
+    });
+    expect(v.security?.responseDetectionPolicyId).toBe(
+      "CPMM_T3_PROVIDER_RESPONSE_DETECTION_POLICY_V1",
+    );
     expect(bound.schema!.captureLedger!.map((e) => e.purpose).sort()).toEqual(
       Object.values(CPMM_SECURITY_PURPOSES).slice().sort(),
     );
@@ -4507,6 +4516,42 @@ describe("T3: V4 provider requirements in the composition (§14)", () => {
     const d03 = await rebound(h, r, resealed);
     expect(d03.security?.status).not.toBe("VERIFIED");
     expect(d03.security?.findings).toContain(`CAPTURE_LEDGER_MISMATCH:${rug.seq}`);
+    // T3 revision 4: that was a schema 3 bundle. The same tamper of the bundle downgraded to
+    // schema 2 (detection policy removed, otherwise unchanged) is refused the same way.
+    expect(schema!.evidenceSchemaVersion).toBe(3);
+    const downgrade = (read: (rel: string) => Doc, write: (rel: string, d: unknown) => void) => {
+      const plan = read(S.plan);
+      delete plan.responseDetectionPolicy;
+      write(S.plan, plan);
+      const m = read(S.manifest);
+      m.evidenceSchemaVersion = 2;
+      write(S.manifest, m);
+    };
+    const asSchema2 = await rebound(h, r, resealFiles(h, r, downgrade));
+    expect(asSchema2.security?.status).toBe("VERIFIED");
+    expect(asSchema2.qualification!.reasons).toEqual(v.qualification!.reasons);
+    const recomputed2 = (
+      await verifyCpmmSecurityEvidenceForBinding(
+        resealFiles(h, r, (read, write) => {
+          downgrade(read, write);
+          editCapture(read, write);
+        }),
+      )
+    ).verification.recomputation.recomputed;
+    const tampered2 = resealFiles(h, r, (read, write) => {
+      downgrade(read, write);
+      editCapture(read, write);
+      const claims = read(S.runtimeClaims);
+      claims.claim = recomputed2;
+      write(S.runtimeClaims, claims);
+    });
+    expect((await verifyCpmmSecurityEvidenceForBinding(tampered2)).schema).toMatchObject({
+      evidenceSchemaVersion: 2,
+      responseDetectionPolicyId: null,
+    });
+    const d03v2 = await rebound(h, r, tampered2);
+    expect(d03v2.security?.status).not.toBe("VERIFIED");
+    expect(d03v2.security?.findings).toContain(`CAPTURE_LEDGER_MISMATCH:${rug.seq}`);
 
     // D04: a final ledger entry complete at capture whose completion time was altered.
     const lp = owned(ledger, "LP_BATCH")!;
@@ -4654,6 +4699,85 @@ describe("T3: V4 provider requirements in the composition (§14)", () => {
     expect(v04.security?.status).not.toBe("VERIFIED");
   }, 300_000);
 
+  it("A15 (T3 revision 4): manifest 4 pairs with schema 2 or 3; manifest 3 with schema 3 and manifest 4 with schema 1 do not", async () => {
+    const { h, r } = genuine;
+    const base = await verifyV3(h, r);
+    expect((await bundleOf(h, r)).schema!.evidenceSchemaVersion).toBe(3);
+    expect(base.security?.status).toBe("VERIFIED");
+    expect(base.security?.responseDetectionPolicyId).toBe(
+      "CPMM_T3_PROVIDER_RESPONSE_DETECTION_POLICY_V1",
+    );
+    expect(base.qualification!.status).toBe("QUALIFIED");
+    // Manifest 4 with schema 2: the same bundle without the detection policy (link-free bodies).
+    const schema2 = resealFiles(h, r, (read, write) => {
+      const plan = read(S.plan);
+      delete plan.responseDetectionPolicy;
+      write(S.plan, plan);
+      const m = read(S.manifest);
+      m.evidenceSchemaVersion = 2;
+      write(S.manifest, m);
+    });
+    const v2 = await rebound(h, r, schema2);
+    expect(v2.security?.status).toBe("VERIFIED");
+    expect(v2.security).not.toHaveProperty("responseDetectionPolicyId");
+    expect(v2.qualification!.status).toBe("QUALIFIED");
+    expect(v2.qualification!.gate11Inputs).toEqual(base.qualification!.gate11Inputs);
+    // Manifest 3 with schema 3, and manifest 4 with schema 1 (each linked to the other's bundle).
+    const three = await compose(v3());
+    expect((await bundleOf(three.h, three.r)).schema!.evidenceSchemaVersion).toBe(1);
+    const m3s3 = await rebound(three.h, three.r, securityDirOf(h, r)!);
+    expect(m3s3.security?.findings).toContain("SECURITY_SCHEMA_VERSION_MISMATCH");
+    const m4s1 = await rebound(h, r, securityDirOf(three.h, three.r)!);
+    expect(m4s1.security?.findings).toContain("SECURITY_SCHEMA_VERSION_MISMATCH");
+  }, 600_000);
+
+  it("T3R4-Q: under schema 3 the unread, redacted and withheld provider reasons keep their spelling", async () => {
+    const reasonsOf = async (s: Scenario) => {
+      const { h, r, v } = await runQ(s);
+      expect((await bundleOf(h, r)).schema!.evidenceSchemaVersion).toBe(3);
+      expect(v.security?.status).toBe("VERIFIED");
+      expect(v.qualification!.status).toBe("NOT_QUALIFIED");
+      return v.qualification!.reasons;
+    };
+    // Unread: a declared length over the lane limit (row 9).
+    expect(
+      await reasonsOf(
+        v4(
+          {},
+          {},
+          {
+            rug: () =>
+              new Response("{}", {
+                status: 200,
+                headers: { "content-length": String(5 * 1024 * 1024) },
+              }),
+          },
+        ),
+      ),
+    ).toEqual([
+      "MISSING_REQUIRED_EVIDENCE:RUGCHECK:BODY_NOT_READ",
+      "MISSING_REQUIRED_EVIDENCE:RUGCHECK:ERROR:RESPONSE_TOO_LARGE",
+      "MISSING_REQUIRED_EVIDENCE:RUGCHECK:RESPONSE_INCOMPLETE",
+    ]);
+    // Redacted: the Tracker key echoed in the RugCheck body (row 10).
+    expect(
+      await reasonsOf(v4({}, {}, { rug: () => Response.json(rugReport({ echo: TRACKER_KEY })) })),
+    ).toEqual(["MISSING_REQUIRED_EVIDENCE:RUGCHECK:BODY_WITHHELD"]);
+    // Withheld: the configured RPC endpoint echoed in the bundlers body (row 10).
+    expect(
+      await reasonsOf(
+        v4(
+          {},
+          {},
+          {
+            bundler: () =>
+              Response.json(syntheticSolanaTrackerBundlersPayload({ echo: `https://${HOST}` })),
+          },
+        ),
+      ),
+    ).toEqual(["MISSING_REQUIRED_EVIDENCE:BUNDLER:BODY_WITHHELD"]);
+  }, 600_000);
+
   it("T3-C01: a key or origin echoed in a provider body is redacted or withheld; the key is in no file", async () => {
     const { h, r } = await compose(
       v4(
@@ -4689,11 +4813,10 @@ describe("T3: V4 provider requirements in the composition (§14)", () => {
     ).toMatchObject({ response: "WITHHELD", handling: "WITHHELD_SANITIZER" });
   }, 300_000);
 
-  it("T3-C01 (origin only): an echoed reviewed origin is withheld by the https:// prefix of the RPC URL secret; the bare host is retained", async () => {
-    // Observed Stage 4b behaviour, unchanged by T3: the configured RPC URL is a whole-URL secret,
-    // and the sanitizer withholds any body holding a secret's first 8 characters ("https://").
-    // So any https URL in a provider body, the reviewed origins included, withholds that body
-    // (row 10); the key itself is absent here.
+  it("T3-C01 (origin only, revision 4): an echoed reviewed origin is retained; the configured RPC origin is withheld", async () => {
+    // At 2e22e8f (schema 2) the configured RPC URL was detected by its first 8 characters
+    // ("https://"), so any https URL withheld a provider body. Schema 3 (T3 revision 4) detects a
+    // configured URL by its endpoint prefix: the reviewed provider origins are ordinary links.
     const origins = await compose(
       v4(
         {},
@@ -4708,40 +4831,41 @@ describe("T3: V4 provider requirements in the composition (§14)", () => {
       ),
     );
     const bound = await bundleOf(origins.h, origins.r);
+    expect(bound.schema).toMatchObject({ evidenceSchemaVersion: 3 });
     expect(bound.verification.integrity.status).toBe("VERIFIED");
     for (const c of ["RUGCHECK", "BUNDLER"] as const) {
       expect((bound.verification.retention.components as Doc)[c]).toMatchObject({
-        response: "WITHHELD",
-        handling: "WITHHELD_SANITIZER",
+        response: "ORIGINAL",
+        handling: "RETAINED",
       });
     }
     const q = (await verifyV3(origins.h, origins.r)).qualification!;
-    expect(q.status).toBe("NOT_QUALIFIED");
-    expect(q.reasons).toEqual(
-      expect.arrayContaining([
-        "MISSING_REQUIRED_EVIDENCE:RUGCHECK:BODY_WITHHELD",
-        "MISSING_REQUIRED_EVIDENCE:BUNDLER:BODY_WITHHELD",
-      ]),
-    );
-    expect(q.gate11Inputs).toBeNull();
+    expect(q.status).toBe("QUALIFIED");
+    expect(q.reasons).toEqual([]);
     for (const file of allFiles(origins.h.root)) {
       const text = readFileSync(file, "utf8").toLowerCase();
       expect(text.includes(TRACKER_KEY.toLowerCase()), file).toBe(false);
     }
-    const rugHandling = async (echo: string) => {
+    const rugRun = async (echo: string) => {
       const { h, r } = await compose(v4({}, {}, { rug: () => Response.json(rugReport({ echo })) }));
-      return ((await bundleOf(h, r)).verification.retention.components as Doc).RUGCHECK;
+      const retention = ((await bundleOf(h, r)).verification.retention.components as Doc).RUGCHECK;
+      return { retention, q: (await verifyV3(h, r)).qualification! };
     };
-    // The cause is the scheme prefix, not the origin: the bare host is retained, and an unrelated
-    // https URL is withheld the same way.
-    expect(await rugHandling(new URL(CPMM_RUGCHECK_ORIGIN).host)).toMatchObject({
-      response: "ORIGINAL",
-      handling: "RETAINED",
-    });
-    expect(await rugHandling("https://example.test/logo.png")).toMatchObject({
+    // The bare host and an unrelated https URL are retained.
+    for (const echo of [new URL(CPMM_RUGCHECK_ORIGIN).host, "https://example.test/logo.png"]) {
+      expect((await rugRun(echo)).retention, echo).toMatchObject({
+        response: "ORIGINAL",
+        handling: "RETAINED",
+      });
+    }
+    // The configured RPC endpoint (scheme and authority, no key) is still withheld, and blocks Q.
+    const echoed = await rugRun(`https://${HOST}`);
+    expect(echoed.retention).toMatchObject({
       response: "WITHHELD",
       handling: "WITHHELD_SANITIZER",
     });
+    expect(echoed.q.status).toBe("NOT_QUALIFIED");
+    expect(echoed.q.reasons).toContain("MISSING_REQUIRED_EVIDENCE:RUGCHECK:BODY_WITHHELD");
   }, 600_000);
 
   it("T3-H01: V1 to V3 make no provider request and keep their versions and Q output", async () => {
