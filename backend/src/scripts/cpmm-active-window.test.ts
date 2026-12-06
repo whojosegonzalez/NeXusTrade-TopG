@@ -89,7 +89,7 @@ import {
   syntheticRugCheckReport,
   syntheticSolanaTrackerBundlersPayload,
 } from "../candidate-scanner/fixtures/SyntheticPaperSecurityEvidenceFixture.js";
-import { CPMM_LP_MINT_SEED_PINNED } from "./cpmm-security-evidence.js";
+import { CPMM_LP_MINT_SEED_PINNED, verifyCpmmSecurityEvidence } from "./cpmm-security-evidence.js";
 import {
   CPMM_EVIDENCE_FILES,
   verifyCpmmObservationEvidence,
@@ -3345,4 +3345,161 @@ describe("T3 CLI: --profile v4 (real CLI, synthetic transports, injected fetch)"
     }
     noKeyAnywhere(stopped.h, []);
   });
+});
+
+// ---------------------------------------------------------------------------------------------
+// T3 rehearsal (offline): ordinary HTTPS links in otherwise identical valid provider bodies
+// ---------------------------------------------------------------------------------------------
+
+describe("T3 V4 rehearsal: HTTPS links in provider bodies (real CLI and verifiers, offline)", () => {
+  beforeAll(async () => {
+    const [pda] = await PublicKey.findProgramAddress(
+      [Buffer.from(CPMM_LP_MINT_SEED_PINNED), new PublicKey(FIXTURE_CPMM_POOL_ADDRESS).toBytes()],
+      new PublicKey(RAYDIUM_CPMM_PROGRAM_ID),
+    );
+    CLI_LP_MINT = pda.toBase58();
+  });
+  /** [SYNTHETIC] ordinary public links of the kinds the providers carry (metadata, images). */
+  const RUG_LINK =
+    "https://ipfs.io/ipfs/bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+  const TRACKER_LINK = "https://image.solanatracker.io/proxy?url=token-image.png";
+  /** The CLI fixture's own valid bodies, plus one extra field each; nothing else differs. */
+  const rugBody = (extra: Record<string, unknown>) =>
+    syntheticRugCheckReport({
+      mint: CANDIDATE,
+      risks: [{ name: "informational risk", level: "info" }],
+      topHolders: [
+        { address: "HOLDER_A", pct: 4 },
+        { address: "HOLDER_B", pct: 3 },
+        { address: "HOLDER_C", pct: 2 },
+      ],
+      ...extra,
+    });
+  const variants = {
+    NO_LINKS: { rug: {}, tracker: {} },
+    RUGCHECK_LINK: { rug: { tokenMeta: { uri: RUG_LINK } }, tracker: {} },
+    TRACKER_LINK: { rug: {}, tracker: { image: TRACKER_LINK } },
+    BOTH_LINKS: { rug: { tokenMeta: { uri: RUG_LINK } }, tracker: { image: TRACKER_LINK } },
+    // Control: the Tracker key echoed in each body, no link anywhere.
+    KEY_ECHO: { rug: { note: CLI_TRACKER_KEY }, tracker: { note: CLI_TRACKER_KEY } },
+  } as const;
+  const rehearse = async (v: (typeof variants)[keyof typeof variants]) => {
+    const { h, r } = await live(
+      {
+        ...ACTIVE,
+        rpc: qualifiedSecurityRpc,
+        provider: (url: string) =>
+          url === `${CPMM_RUGCHECK_ORIGIN}/v1/tokens/${CANDIDATE}/report`
+            ? Response.json(rugBody(v.rug))
+            : url === `${CPMM_SOLANA_TRACKER_ORIGIN}/tokens/${CANDIDATE}/bundlers`
+              ? Response.json(syntheticSolanaTrackerBundlersPayload(v.tracker))
+              : undefined,
+      },
+      { env: ENV4 },
+      "v4",
+    );
+    const security = reportOf(r).security as Doc;
+    const secDir = path.join(h.root, security.relativeDir as string);
+    const sv = await verifyCpmmSecurityEvidence(secDir);
+    const handling = (c: "RUGCHECK" | "BUNDLER") => {
+      const x = (sv.retention.components as Doc)[c];
+      return `${x.response}/${x.handling}`;
+    };
+    const vd = verifyDeps(h);
+    const verified = await runCpmmActiveWindowCli(
+      [...verifyArgs(h, r), "--analysis-credentials"],
+      vd.deps,
+    );
+    const rep = reportOf(verified);
+    const q = rep.qualification as Doc;
+    const files: string[] = [];
+    const walk = (dir: string): void => {
+      for (const d of readdirSync(dir, { withFileTypes: true }))
+        if (d.isDirectory()) walk(path.join(dir, d.name));
+        else files.push(path.join(dir, d.name));
+    };
+    walk(h.root);
+    return {
+      runExit: r.exitCode,
+      outcome: reportOf(r).outcome,
+      rugCheck: handling("RUGCHECK"),
+      bundler: handling("BUNDLER"),
+      securityIntegrity: sv.integrity.status,
+      verifyExit: verified.exitCode,
+      verifierStatus: rep.verifier.status,
+      securityRole: rep.security?.status,
+      qStatus: q.status,
+      qReasons: q.reasons,
+      gate11Inputs: q.gate11Inputs === null ? "null" : "present",
+      gate11Line: vd.lines.some((l) => l.startsWith("[VERIFY] Gate 11 inputs:")),
+      keyFound: [...h.lines, ...vd.lines, ...files.map((f) => readFileSync(f, "latin1"))].some(
+        (t) => t.toLowerCase().includes(CLI_TRACKER_KEY.toLowerCase()),
+      ),
+      flagsFalse: Object.values(rep.flags as Doc).every((x) => x === false),
+    };
+  };
+
+  // Observed at 2e22e8f: the sealed result and the security role verify in every variant; only the
+  // retention of the provider bodies and therefore Q change. The run's RPC URL is a whole-URL
+  // secret whose 8-character detection prefix is "https://", so any https link withholds its body.
+  const WITHHELD = "WITHHELD/WITHHELD_SANITIZER";
+  const RETAINED = "ORIGINAL/RETAINED";
+  const expected = {
+    NO_LINKS: { rugCheck: RETAINED, bundler: RETAINED, qStatus: "QUALIFIED", qReasons: [] },
+    RUGCHECK_LINK: {
+      rugCheck: WITHHELD,
+      bundler: RETAINED,
+      qStatus: "NOT_QUALIFIED",
+      qReasons: ["MISSING_REQUIRED_EVIDENCE:RUGCHECK:BODY_WITHHELD"],
+    },
+    TRACKER_LINK: {
+      rugCheck: RETAINED,
+      bundler: WITHHELD,
+      qStatus: "NOT_QUALIFIED",
+      qReasons: ["MISSING_REQUIRED_EVIDENCE:BUNDLER:BODY_WITHHELD"],
+    },
+    BOTH_LINKS: {
+      rugCheck: WITHHELD,
+      bundler: WITHHELD,
+      qStatus: "NOT_QUALIFIED",
+      qReasons: [
+        "MISSING_REQUIRED_EVIDENCE:BUNDLER:BODY_WITHHELD",
+        "MISSING_REQUIRED_EVIDENCE:RUGCHECK:BODY_WITHHELD",
+      ],
+    },
+    // A redacted body is recomputed only partially (row 10), so the control never qualifies either.
+    KEY_ECHO: {
+      rugCheck: "REDACTED/REDACTED",
+      bundler: "REDACTED/REDACTED",
+      qStatus: "NOT_QUALIFIED",
+      qReasons: [
+        "MISSING_REQUIRED_EVIDENCE:BUNDLER:BODY_WITHHELD",
+        "MISSING_REQUIRED_EVIDENCE:RUGCHECK:BODY_WITHHELD",
+      ],
+    },
+  } as const;
+
+  for (const name of Object.keys(variants) as (keyof typeof variants)[]) {
+    it(`REHEARSAL ${name}`, async () => {
+      const got = await rehearse(variants[name]);
+      const want = expected[name];
+      const qualified = want.qStatus === "QUALIFIED";
+      expect(got).toEqual({
+        runExit: X.OK,
+        outcome: "DECIDED_PAPER_FLOW_ELIGIBLE",
+        rugCheck: want.rugCheck,
+        bundler: want.bundler,
+        securityIntegrity: "VERIFIED",
+        verifyExit: X.OK,
+        verifierStatus: "VERIFIED",
+        securityRole: "VERIFIED",
+        qStatus: want.qStatus,
+        qReasons: want.qReasons,
+        gate11Inputs: qualified ? "present" : "null",
+        gate11Line: qualified,
+        keyFound: false,
+        flagsFalse: true,
+      });
+    }, 300_000);
+  }
 });
