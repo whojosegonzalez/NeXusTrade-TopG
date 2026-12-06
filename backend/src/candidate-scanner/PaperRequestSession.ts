@@ -514,6 +514,9 @@ export class PaperRequestSession {
       const late = this.refusalOf(req);
       if (late) return this.refuse(late);
       const now = this.clockFn();
+      // The dispatch timestamp itself must precede the deadline: the clock may reach it after the recheck.
+      if (this.deadlineMs !== null && now >= this.deadlineMs)
+        return this.refuse("LIFETIME_EXPIRED");
       // The only place a dispatch is counted.
       if (!this.budget.recordActualDispatch(now, lane)) return this.refuse("BUDGET_MANAGER_DENIED");
 
