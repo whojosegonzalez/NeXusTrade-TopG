@@ -283,7 +283,7 @@ export const CPMM_OBSERVATION_COMPONENT_VERSIONS: Readonly<Record<string, string
   decoder: "0d3e6de",
   session: "bebe191",
   recorder: "5de691f",
-  sanitizer: "5868764",
+  sanitizer: "378c893",
 });
 export const CPMM_OBSERVATION_COMPONENT_SOURCES: Readonly<Record<string, string>> = deepFreeze({
   owner: "backend/src/candidate-scanner/CpmmPoolConnectionOwner.ts",
