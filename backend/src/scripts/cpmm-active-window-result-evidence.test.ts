@@ -1971,6 +1971,25 @@ describe("T3: version 4 classifier (rows 1-14 and 16, gate11Inputs, provider cod
     expect(Object.isFrozen(out.gate11Inputs)).toBe(true);
   });
 
+  it("T3 row 12: cutoff-slot reasons come only from the LP batch and the mint account", () => {
+    // A stale mint slot is the mint account's reason alone; neither provider inherits it.
+    const staleMint = run((p) => (scoped(p).contextSlots.mint = CUT - 1));
+    expect(staleMint.status).toBe("NOT_QUALIFIED");
+    expect(staleMint.reasons).toEqual(["EVIDENCE_BEFORE_CUTOFF:MINT_ACCOUNT"]);
+    expect(staleMint.reasons.some((r) => /RUGCHECK|BUNDLER/.test(r))).toBe(false);
+    expect(staleMint.gate11Inputs).toBeNull();
+    expect(brief((p) => (scoped(p).contextSlots.lp = CUT - 1)).reasons).toEqual([
+      "EVIDENCE_BEFORE_CUTOFF:LP_BATCH",
+    ]);
+    // Both slots stale: one reason each, still none for a provider.
+    expect(
+      brief((p) => {
+        scoped(p).contextSlots.lp = CUT - 1;
+        scoped(p).contextSlots.mint = CUT - 1;
+      }).reasons,
+    ).toEqual(["EVIDENCE_BEFORE_CUTOFF:LP_BATCH", "EVIDENCE_BEFORE_CUTOFF:MINT_ACCOUNT"]);
+  });
+
   it("T3-Q03: Gate 11-failing values are still QUALIFIED and exposed unchanged (no threshold)", () => {
     const failing = {
       rugScore: 900,

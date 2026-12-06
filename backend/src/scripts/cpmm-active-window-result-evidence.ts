@@ -3289,8 +3289,14 @@ export function classifyCpmmCombinedQualification(
       if (evidence.length === before && comp.recomputation !== "REPRODUCED") {
         evidence.push(`MISSING_REQUIRED_EVIDENCE:${c}:${comp.recomputation ?? "NOT_EVALUATED"}`);
       }
-      // Row 12: slot values (only a slot that is present; a missing one comes from its code).
-      const slot = c === "LP_BATCH" ? scoped.contextSlots.lp : scoped.contextSlots.mint;
+      // Row 12: slot values (only a slot that is present; a missing one comes from its code). Only
+      // the LP batch and the mint account carry a context slot; a provider has no cutoff slot.
+      const slotted = c === "LP_BATCH" || c === "MINT_ACCOUNT";
+      const slot = !slotted
+        ? null
+        : c === "LP_BATCH"
+          ? scoped.contextSlots.lp
+          : scoped.contextSlots.mint;
       if (slot !== null && slot < cutoff) evidence.push(`EVIDENCE_BEFORE_CUTOFF:${c}`);
       // Part codes (rows 9, 12, 13), and the candidates for row 14.
       const negatives: string[] = [];
@@ -3314,9 +3320,9 @@ export function classifyCpmmCombinedQualification(
         if (cls === "MISSING" && comp.presence === "ABSENT") continue;
         if (cls === "MISSING" || cls === "LATE") {
           evidence.push(`MISSING_REQUIRED_EVIDENCE:${key}:${part.code}`);
-        } else if (cls === "SLOT_MISSING") {
+        } else if (cls === "SLOT_MISSING" && slotted) {
           evidence.push(`MISSING_REQUIRED_EVIDENCE:${c}:CONTEXT_SLOT`);
-        } else if (cls === "SLOT_BEFORE_CUTOFF") {
+        } else if (cls === "SLOT_BEFORE_CUTOFF" && slotted) {
           evidence.push(`EVIDENCE_BEFORE_CUTOFF:${c}`);
         } else if (cls === "UNUSABLE") {
           evidence.push(`EVIDENCE_UNUSABLE:${key}:${part.code}`);

@@ -2391,9 +2391,11 @@ function prepareSeal(input: SealCpmmSecurityEvidenceInput) {
         "EXCHANGE_INVALID",
       );
     let doc = exchangeDoc(response);
-    // T3 §10.3: a provider body whose rendered exchange file would exceed maxFileBytes is stored
-    // WITHHELD for that component only; the seal continues.
+    // T3 §10.3 (schema 2 only): a provider body whose rendered exchange file would exceed
+    // maxFileBytes is stored WITHHELD for that component only; the seal continues. A schema 1
+    // bundle keeps the Stage 4b rule: the render below refuses the seal with FILE_LIMIT.
     if (
+      schemaVersion === EVIDENCE_SCHEMA_VERSION_T3 &&
       !RPC_COMPONENTS.has(component) &&
       exchange.body !== null &&
       Buffer.byteLength(renderFile(doc), "utf8") > LIM.maxFileBytes
@@ -2841,6 +2843,13 @@ function loadBundle(dir: string, onManifest: (digest: string) => void): LoadedBu
     }
     storedBytes(exchange.response);
     if (!handlingAgrees(exchange.response.state, exchange.handling)) {
+      reject("EXCHANGE_HANDLING_INVALID");
+    }
+    // T3 §10.3: storage withholding exists only for provider components in schema 2.
+    if (
+      exchange.handling === "WITHHELD_STORAGE_LIMIT" &&
+      (schemaVersion !== EVIDENCE_SCHEMA_VERSION_T3 || RPC_COMPONENTS.has(component))
+    ) {
       reject("EXCHANGE_HANDLING_INVALID");
     }
     states.push(exchange.response.state);

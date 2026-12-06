@@ -20,6 +20,7 @@ import {
   evaluateCpmmPaperSecurityContext,
 } from "../candidate-scanner/CpmmPaperSecurityContext.js";
 import { RAYDIUM_CPMM_PROGRAM_ID } from "../candidate-scanner/RaydiumCpmmSwapDecoder.js";
+import { CPMM_MIN_SECRET_CHARS } from "../candidate-scanner/RaydiumCpmmTransactionSourceAdapter.js";
 import type { CpmmOwnerQueueTransition } from "../candidate-scanner/CpmmPoolConnectionOwner.js";
 import {
   CpmmWitnessedHistoryCollector,
@@ -197,8 +198,9 @@ export const CPMM_PROVIDER_PATHS = Object.freeze({
   BUNDLER: (mint: string) => `/tokens/${mint}/bundlers`,
 });
 /**
- * T3 §13 item 2: the Solana Tracker key is 1 to 256 characters, each printable ASCII without
- * whitespace (0x21 to 0x7E); anything else is `PROVIDER_CREDENTIAL_INVALID`.
+ * T3 §13 item 2: the Solana Tracker key is `CPMM_MIN_SECRET_CHARS` (the shared six-character
+ * secret minimum, the same bound the run and the sanitizer apply) to 256 characters, each
+ * printable ASCII without whitespace (0x21 to 0x7E); anything else is `PROVIDER_CREDENTIAL_INVALID`.
  */
 export const CPMM_PROVIDER_CREDENTIAL_MAX_CHARS = 256;
 const PROVIDER_KEY = /^[\x21-\x7E]+$/;
@@ -734,7 +736,7 @@ export async function runCpmmActiveWindowComposition(
       pc === null ||
       Object.keys(pc).length !== 1 ||
       typeof key !== "string" ||
-      key.length === 0 ||
+      key.length < CPMM_MIN_SECRET_CHARS ||
       key.length > CPMM_PROVIDER_CREDENTIAL_MAX_CHARS ||
       !PROVIDER_KEY.test(key)
     ) {

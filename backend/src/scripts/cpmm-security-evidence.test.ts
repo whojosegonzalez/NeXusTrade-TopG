@@ -3979,7 +3979,36 @@ describe("T3 schema 2: policy, provider metrics, capture ledger and storage with
       requirementCodes: null,
     });
     expect((v.retention.components as Doc).RUGCHECK.handling).toBe("WITHHELD_STORAGE_LIMIT");
+
+    // Schema 1 (no policy) keeps the Stage 4b rule: the same B02 body refuses the whole seal.
+    const v1Input = sealInput(evidenceOf({ rugCheck }), await runtime(evidenceOf({ rugCheck })), {
+      sessionLanes: lanes,
+    });
+    expect(sealCpmmSecurityEvidence(v1Input)).toEqual({
+      ok: false,
+      code: "SEAL_REFUSED:FILE_LIMIT",
+    });
+    expect(existsSync(path.join(v1Input.projectRoot, "data"))).toBe(false);
   }, 120_000);
+
+  it("T3-B02 (verify): WITHHELD_STORAGE_LIMIT is refused in schema 1 and on RPC components", async () => {
+    const withheld = (d: Doc) => {
+      d.response = { state: "WITHHELD", originalBytes: 2, originalSha256: sha("{}") };
+      d.handling = "WITHHELD_STORAGE_LIMIT";
+    };
+    const v1 = (await sealed()).dir;
+    expect(readDoc(v1, F.manifest).evidenceSchemaVersion).toBe(1);
+    reseal(v1, { [F.exchanges.RUGCHECK]: withheld });
+    expect((await verifyCpmmSecurityEvidence(v1)).integrity.problems).toEqual([
+      "EXCHANGE_HANDLING_INVALID",
+    ]);
+    const { result } = await sealedV2();
+    const v2 = (result as { outDir: string }).outDir;
+    reseal(v2, { [F.exchanges.LP_BATCH]: withheld });
+    expect((await verifyCpmmSecurityEvidence(v2)).integrity.problems).toEqual([
+      "EXCHANGE_HANDLING_INVALID",
+    ]);
+  });
 
   it("T3-B03: a report with more than 4,096 44-character address strings is WITHHELD_SCAN_INCONCLUSIVE; the seal succeeds", async () => {
     const lanes = { ...LANES, RUGCHECK: { pacingMs: 5_000, maxResponseBytes: 4_194_304 } };

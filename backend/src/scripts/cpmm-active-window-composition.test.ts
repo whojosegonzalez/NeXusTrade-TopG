@@ -87,6 +87,7 @@ import {
 } from "./cpmm-pool-observation-run.js";
 import { loadCpmmWindowReconciliationEvidence } from "./cpmm-window-reconciliation.js";
 import { CPMM_WINDOW_SCOPED_FAILURES } from "../candidate-scanner/CpmmWindowPlacement.js";
+import { CPMM_MIN_SECRET_CHARS } from "../candidate-scanner/RaydiumCpmmTransactionSourceAdapter.js";
 import {
   syntheticMintAccountResponse,
   syntheticRugCheckReport,
@@ -4096,6 +4097,23 @@ describe("T3: V4 provider requirements in the composition (§14)", () => {
       }),
     );
     expect(atBound.r.outcome).not.toBe("SETUP_REFUSED");
+    // The shared six-character secret minimum (CPMM_MIN_SECRET_CHARS): five characters are
+    // refused at setup with nothing opened; six run the whole composition with the key sent once.
+    expect(CPMM_MIN_SECRET_CHARS).toBe(6);
+    expect(
+      await refusedSetup(
+        v4({ over: { providerCredentials: { solanaTrackerApiKey: "Ab3$k" } } as never }),
+      ),
+    ).toBe("PROVIDER_CREDENTIAL_INVALID");
+    const six = await compose(
+      v4({ over: { providerCredentials: { solanaTrackerApiKey: "Ab3$k9" } } as never }),
+    );
+    expect(six.r.outcome).toBe("DECIDED_PAPER_FLOW_ELIGIBLE");
+    expect(
+      six.h.providerCalls
+        .filter((c) => "x-api-key" in c.headers)
+        .map((c) => [c.url, c.headers["x-api-key"]]),
+    ).toEqual([[BUNDLER_URL, "Ab3$k9"]]);
   }, 300_000);
 
   it("T3-O01: the origins equal the reviewed constants; an altered URL is refused before the key is read", async () => {
@@ -4670,6 +4688,61 @@ describe("T3: V4 provider requirements in the composition (§14)", () => {
       ((await bundleOf(labelled.h, labelled.r)).verification.retention.components as Doc).RUGCHECK,
     ).toMatchObject({ response: "WITHHELD", handling: "WITHHELD_SANITIZER" });
   }, 300_000);
+
+  it("T3-C01 (origin only): an echoed reviewed origin is withheld by the https:// prefix of the RPC URL secret; the bare host is retained", async () => {
+    // Observed Stage 4b behaviour, unchanged by T3: the configured RPC URL is a whole-URL secret,
+    // and the sanitizer withholds any body holding a secret's first 8 characters ("https://").
+    // So any https URL in a provider body, the reviewed origins included, withholds that body
+    // (row 10); the key itself is absent here.
+    const origins = await compose(
+      v4(
+        {},
+        {},
+        {
+          rug: () => Response.json(rugReport({ echo: CPMM_RUGCHECK_ORIGIN })),
+          bundler: () =>
+            Response.json(
+              syntheticSolanaTrackerBundlersPayload({ echo: CPMM_SOLANA_TRACKER_ORIGIN }),
+            ),
+        },
+      ),
+    );
+    const bound = await bundleOf(origins.h, origins.r);
+    expect(bound.verification.integrity.status).toBe("VERIFIED");
+    for (const c of ["RUGCHECK", "BUNDLER"] as const) {
+      expect((bound.verification.retention.components as Doc)[c]).toMatchObject({
+        response: "WITHHELD",
+        handling: "WITHHELD_SANITIZER",
+      });
+    }
+    const q = (await verifyV3(origins.h, origins.r)).qualification!;
+    expect(q.status).toBe("NOT_QUALIFIED");
+    expect(q.reasons).toEqual(
+      expect.arrayContaining([
+        "MISSING_REQUIRED_EVIDENCE:RUGCHECK:BODY_WITHHELD",
+        "MISSING_REQUIRED_EVIDENCE:BUNDLER:BODY_WITHHELD",
+      ]),
+    );
+    expect(q.gate11Inputs).toBeNull();
+    for (const file of allFiles(origins.h.root)) {
+      const text = readFileSync(file, "utf8").toLowerCase();
+      expect(text.includes(TRACKER_KEY.toLowerCase()), file).toBe(false);
+    }
+    const rugHandling = async (echo: string) => {
+      const { h, r } = await compose(v4({}, {}, { rug: () => Response.json(rugReport({ echo })) }));
+      return ((await bundleOf(h, r)).verification.retention.components as Doc).RUGCHECK;
+    };
+    // The cause is the scheme prefix, not the origin: the bare host is retained, and an unrelated
+    // https URL is withheld the same way.
+    expect(await rugHandling(new URL(CPMM_RUGCHECK_ORIGIN).host)).toMatchObject({
+      response: "ORIGINAL",
+      handling: "RETAINED",
+    });
+    expect(await rugHandling("https://example.test/logo.png")).toMatchObject({
+      response: "WITHHELD",
+      handling: "WITHHELD_SANITIZER",
+    });
+  }, 600_000);
 
   it("T3-H01: V1 to V3 make no provider request and keep their versions and Q output", async () => {
     for (const over of [{}, { limits: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2 }]) {

@@ -28,7 +28,11 @@ from, or adds to, the contract's text.
 
 - **Constant.** `CPMM_PROVIDER_CREDENTIAL_MAX_CHARS = 256`
   (`cpmm-active-window-composition.ts`).
-- **Accepted key.** 1 to 256 characters of printable ASCII with no whitespace (`/^[\x21-\x7E]+$/`).
+- **Accepted key.** 6 to 256 characters of printable ASCII with no whitespace
+  (`/^[\x21-\x7E]+$/`). The lower bound is the shared secret minimum `CPMM_MIN_SECRET_CHARS = 6`
+  (`RaydiumCpmmTransactionSourceAdapter.ts`). It is the same bound the run applies to every secret
+  (`SECRETS_INVALID`) and the sanitizer's derivation applies to supplied secrets. Review fix
+  (§7.1): `62c0702` accepted 1 to 5 characters at setup, which the run would then refuse.
 - **Refusal.** Anything else is `PROVIDER_CREDENTIAL_INVALID`. The refusal comes before any
   session is opened or any dispatch is made, and the value is never echoed.
 
@@ -117,10 +121,10 @@ Unchanged from Q.
 | D01/T02, D02/D03/D04                       | composition; Stage 4a and 4b (D01/D02, D04 at seal)                 |
 | L01, T01                                   | composition                                                         |
 | B01, B03, B04                              | composition; B03 also at Stage 4b                                   |
-| B02                                        | Stage 4b only (see §4.6)                                            |
+| B02                                        | Stage 4b only (see §4.6); schema 1 still refuses with `FILE_LIMIT`  |
 | V01, V02, V04                              | composition                                                         |
 | V03                                        | Stage 4a and Stage 4b                                               |
-| C01                                        | composition                                                         |
+| C01                                        | composition; an origin-only case (§4.9)                             |
 | H01                                        | composition; Stage 4b schema 1 unchanged; legacy replay (§5)        |
 | CLI                                        | `cpmm-active-window.test.ts` `T3 CLI: --profile v4` (4 tests)       |
 
@@ -166,6 +170,10 @@ Provider stops are exercised both before capture (S01, S02, S05) and after it (S
 
 6. **B02 is tested at Stage 4b only.** No body under 4 MiB rendered over 8 MiB is driven through
    the composition, so the storage withholding is exercised directly on the sealer.
+   `WITHHELD_STORAGE_LIMIT` exists only for provider components in security evidence schema 2.
+   A schema 1 bundle keeps the Stage 4b rule, so the same B02 body refuses the seal with
+   `SEAL_REFUSED:FILE_LIMIT`. The verifier refuses `WITHHELD_STORAGE_LIMIT` in schema 1, or on an
+   RPC component, with `EXCHANGE_HANDLING_INVALID`. Review fix (§7.2).
 7. **Existing assertions changed.** Each is a consequence of the contract:
    - `cpmm-security-evidence.test.ts` SV02: a schema 1 manifest relabelled `evidenceSchemaVersion`
      2 now fails `SECURITY_POLICY_UNRECOGNIZED`, because schema 2 is recognized and carries no
@@ -183,8 +191,21 @@ Provider stops are exercised both before capture (S01, S02, S05) and after it (S
    asserts the order and `d >= R` rather than a fixed offset.
 9. **Sanitizer interaction (T3-C01).** A provider body that contains the first 8 characters of a
    configured secret (case-insensitive) is `WITHHELD_SANITIZER`, and therefore row 10. This is the
-   existing Stage 4b rule. Echoed keys and origins are redacted or withheld; the key appears in no
-   file, ledger or CLI output.
+   existing Stage 4b rule, unchanged by T3. Echoed keys are redacted or withheld; the key appears in
+   no file, ledger or CLI output.
+
+   **Origin-only echoes (observed).** The configured RPC URL is a whole-URL secret, and its first 8
+   characters are `https://`. So any provider body that holds any `https://` URL is withheld whole,
+   whether that URL is a reviewed origin or unrelated. Both providers are then row 10
+   (`MISSING_REQUIRED_EVIDENCE:<C>:BODY_WITHHELD`), and Q is `NOT_QUALIFIED` with `gate11Inputs`
+   `null`. A bare host (`api.rugcheck.xyz`) and an `http://` URL are retained. The origin-only C01
+   case pins this.
+
+   This is a limitation for live capture, not a contract change. Real RugCheck reports commonly
+   carry https links (token metadata URIs, images, market links). Under this rule they would be
+   withheld, and a V4 run could not reach `QUALIFIED`. Measure it before any live capture, or
+   decide it in a separate contract revision. It is not changed here, because the sanitizer is
+   shared with V1 to V3 evidence.
 
 ## 5. Legacy replay
 
@@ -204,5 +225,29 @@ which passes unchanged.
 
 ## 6. Pins
 
-The latest-change pins in `cpmm-active-window.ts` are refreshed in a separate commit after this
+The latest-change pins in `cpmm-active-window.ts` are refreshed in a separate commit after each
 implementation commit. CL12 and the pin check run after that refresh.
+
+## 7. Review fixes (after `fdf4656`)
+
+1. **Key minimum.** The Solana Tracker key uses the shared six-character minimum
+   (`CPMM_MIN_SECRET_CHARS`). T3-P02 tests the boundaries:
+   - five characters are `PROVIDER_CREDENTIAL_INVALID` at setup, with nothing opened or
+     dispatched;
+   - six characters complete the run (`DECIDED_PAPER_FLOW_ELIGIBLE`), with the key sent once, on
+     the bundlers request only.
+2. **Storage withholding scope.** `WITHHELD_STORAGE_LIMIT` is limited to security evidence schema
+   2 at seal and at verify. T3-B02 seals the same body as schema 1 and gets
+   `SEAL_REFUSED:FILE_LIMIT` with nothing written. `T3-B02 (verify)` shows that a schema 1 bundle,
+   or an RPC component carrying that handling, fails `EXCHANGE_HANDLING_INVALID`.
+3. **Cutoff-slot reasons.** Q row 12 (`EVIDENCE_BEFORE_CUTOFF:<C>`) and the slot code classes
+   apply only to `LP_BATCH` and `MINT_ACCOUNT`. Before the fix, a provider component read the mint
+   slot, so a stale mint slot also produced `EVIDENCE_BEFORE_CUTOFF:RUGCHECK` and `:BUNDLER`. The
+   regression `T3 row 12` shows:
+   - a stale mint slot gives exactly `EVIDENCE_BEFORE_CUTOFF:MINT_ACCOUNT`;
+   - a stale LP slot gives exactly `EVIDENCE_BEFORE_CUTOFF:LP_BATCH`;
+   - both stale give one reason each.
+
+   This test fails on the classifier at `fdf4656`.
+
+4. **Origin-only C01.** See §4.9.
