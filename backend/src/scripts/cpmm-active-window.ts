@@ -96,7 +96,7 @@ export const CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_VERSIONS: Readonly<Record<stri
     historyCollector: "cfa8683",
     requestSession: "bebe191",
     acquisitionEvidence: "e3d875d",
-    sanitizer: "573738f",
+    sanitizer: "5868764",
     historyEvidence: "8e6d940",
   });
 export const CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_SOURCES: Readonly<Record<string, string>> =
@@ -111,9 +111,9 @@ export const CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_SOURCES: Readonly<Record<strin
 export const CPMM_ACTIVE_WINDOW_COMPOSITION_COMPONENT_VERSIONS: Readonly<Record<string, string>> =
   Object.freeze({
     runCore: "62c0702",
-    composition: "5bdec30",
+    composition: "5868764",
     observationEvidence: "ab68600",
-    resultEvidence: "5bdec30",
+    resultEvidence: "5868764",
     reconciliation: "7ab75c3",
     windowPlacement: "7ab75c3",
     paperFlowPolicy: "3570706",
@@ -141,8 +141,8 @@ export const CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_VERSIONS: Readonly<Record<str
     mintParser: "26f0ddd",
     poolStateAdapter: "52809e6",
     requestSession: "bebe191",
-    sanitizer: "573738f",
-    securityEvidence: "5bdec30",
+    sanitizer: "5868764",
+    securityEvidence: "5868764",
   });
 export const CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_SOURCES: Readonly<Record<string, string>> =
   Object.freeze({

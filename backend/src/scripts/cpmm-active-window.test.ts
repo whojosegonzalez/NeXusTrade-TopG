@@ -2358,7 +2358,7 @@ describe("Step 7 CPMM active-window composition CLI (CL01–CL18)", () => {
       decoder: "0d3e6de",
       session: "bebe191",
       recorder: "5de691f",
-      sanitizer: "573738f",
+      sanitizer: "5868764",
     });
     expect(CPMM_OBSERVATION_PROFILE_LIMITS.owner.observationMs).toBe(60_000);
     expect(CPMM_EXTENDED_OBSERVATION_PROFILE_LIMITS.session.lifetimeMs).toBe(350_000);
