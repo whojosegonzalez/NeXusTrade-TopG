@@ -32,7 +32,10 @@ import {
 } from "./cpmm-pool-observation-evidence.js";
 import {
   CPMM_SECURITY_PURPOSES,
+  checkCpmmCaptureLedgerTransition,
+  projectCpmmSecurityCaptureEntry,
   verifyCpmmSecurityEvidenceForBinding,
+  type CpmmSecurityCaptureEntry,
   type CpmmSecurityComponentStatus,
   type CpmmSecurityLedgerProjection,
 } from "./cpmm-security-evidence.js";
@@ -45,6 +48,8 @@ import { deriveEvidenceSecrets, sanitizeEvidenceBytes } from "./evidence-credent
 import {
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3,
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4_LABEL,
   isCpmmActiveWindowDecisionState,
 } from "./cpmm-active-window-composition.js";
 
@@ -115,7 +120,7 @@ export type CpmmActiveWindowSecurityRole =
     }
   | { readonly role: "SECURITY"; readonly status: "ABSENT"; readonly reason: string };
 const SECURITY_ABSENCE =
-  /^(RUN_STOPPED_BEFORE_SECURITY|DECISION_NOT_CAPTURED|(SECURITY_CALL_UNRESOLVED|OBSERVER_EVIDENCE_MISSING|OBSERVER_EVIDENCE_MISMATCH):(LP_BATCH|MINT_ACCOUNT)|SEAL_REFUSED:[A-Za-z0-9_:./-]{1,200})$/;
+  /^(RUN_STOPPED_BEFORE_SECURITY|DECISION_NOT_CAPTURED|(SECURITY_CALL_UNRESOLVED|OBSERVER_EVIDENCE_MISSING|OBSERVER_EVIDENCE_MISMATCH):(LP_BATCH|MINT_ACCOUNT|RUGCHECK|BUNDLER)|SEAL_REFUSED:[A-Za-z0-9_:./-]{1,200})$/;
 
 export type CpmmActiveWindowOutcome =
   | "SETUP_REFUSED"
@@ -493,7 +498,8 @@ export function checkCpmmActiveWindowDocuments(docs: {
     const m = docs.manifest;
     const bad = (file: string, field: string) => schema.add(`SCHEMA_INVALID:${file}:${field}`);
     // The manifest.
-    const v3 = own(m, "version") === 3;
+    // T3: version 4 (V4 profile) has exactly the version 3 keys.
+    const v3 = own(m, "version") === 3 || own(m, "version") === 4;
     const scoped = own(m, "version") === 2 || v3;
     if (
       !exactKeys(
@@ -1494,6 +1500,8 @@ export interface SealCpmmActiveWindowResultInput {
    * version 3 and the lifecycle must carry a `security` record whose `role` equals it.
    */
   readonly security?: CpmmActiveWindowSecurityRole;
+  /** T3: the V4 profile; requires `security`. The manifest is then version 4. */
+  readonly securityProfile?: "V4";
 }
 
 export type SealCpmmActiveWindowResult =
@@ -1584,9 +1592,22 @@ export function sealCpmmActiveWindowResult(
     if (input.security !== undefined && input.windowSemantics === undefined) {
       return { ok: false, code: "SECURITY_REQUIRES_WINDOW_SEMANTICS", outDir: null };
     }
+    if (
+      input.securityProfile !== undefined &&
+      (input.securityProfile !== "V4" || input.security === undefined)
+    ) {
+      return { ok: false, code: "SECURITY_PROFILE_INVALID", outDir: null };
+    }
     const manifest = json({
       kind: "CPMM_ACTIVE_WINDOW_RESULT",
-      version: input.security !== undefined ? 3 : input.windowSemantics === undefined ? 1 : 2,
+      version:
+        input.security !== undefined
+          ? input.securityProfile === "V4"
+            ? 4
+            : 3
+          : input.windowSemantics === undefined
+            ? 1
+            : 2,
       ...(input.windowSemantics === undefined ? {} : { windowSemantics: input.windowSemantics }),
       ...(input.security === undefined ? {} : { security: input.security }),
       runId: input.runId,
@@ -1753,7 +1774,7 @@ export function verifyCpmmActiveWindowResult(
 /** What the asynchronous verifier takes from the one synchronous pass (never re-read). */
 interface CoreCapture {
   /** The manifest's version, once its kind and version are recognized (before any other file). */
-  manifestVersion?: 1 | 2 | 3;
+  manifestVersion?: 1 | 2 | 3 | 4;
   manifest?: unknown;
   lifecycle?: unknown;
   observationSessionLedger?: CpmmObservationSessionLedger | null;
@@ -1805,7 +1826,7 @@ function verifyResultCore(
     const version = own(manifest, "version");
     if (
       own(manifest, "kind") !== "CPMM_ACTIVE_WINDOW_RESULT" ||
-      (version !== 1 && version !== 2 && version !== 3)
+      (version !== 1 && version !== 2 && version !== 3 && version !== 4)
     ) {
       codes.add("MANIFEST_INVALID");
       return done("INTEGRITY_FAILED", manifestSha256, outcome, null);
@@ -1899,7 +1920,9 @@ function verifyResultCore(
       dirs,
       decisionState: state,
       analysisSecrets: secrets,
-      ...(version === 2 || version === 3 ? { windowSemantics: CPMM_WINDOW_SCOPED_FAILURES } : {}),
+      ...(version === 2 || version === 3 || version === 4
+        ? { windowSemantics: CPMM_WINDOW_SCOPED_FAILURES }
+        : {}),
     });
     if (capture !== null) {
       capture.manifest = manifest;
@@ -1922,7 +1945,7 @@ function verifyResultCore(
     const runSucceeded = get(lifecycle, "run", "status") === "SUCCEEDED";
     const observation = section.roles.find((r) => r.role === "OBSERVATION");
     if (
-      (version === 2 || version === 3) &&
+      (version === 2 || version === 3 || version === 4) &&
       runSucceeded &&
       observation?.integrity === "VERIFIED" &&
       observation.recorded.class !== "REPLAYABLE"
@@ -1983,7 +2006,7 @@ function verifyResultCore(
           ? "CLAIMS_INCONSISTENT"
           : all.length > 0
             ? "RECOMPUTATION_MISMATCH"
-            : version === 3
+            : version === 3 || version === 4
               ? "SECURITY_ROLE_REQUIRES_ASYNC_VERIFICATION"
               : "VERIFIED";
     if (section.decisionStateChecks?.status === "INCONSISTENT") {
@@ -2204,12 +2227,12 @@ export async function verifyCpmmActiveWindowResultWithSecurity(
   const freeze = (
     v: CpmmActiveWindowResultSecurityVerification,
   ): CpmmActiveWindowResultSecurityVerification => Object.freeze(v);
-  if (capture.manifestVersion !== 3) {
+  if (capture.manifestVersion !== 3 && capture.manifestVersion !== 4) {
     return freeze({ ...base, security: null, qualification: null });
   }
-  // A recognized version 3 manifest whose result files failed integrity before the documents
-  // were read: no security bundle is read (security stays null); Q reports the failure (row 3).
-  if (own(capture.manifest, "version") !== 3) {
+  // A recognized version 3 (or 4) manifest whose result files failed integrity before the
+  // documents were read: no security bundle is read (security stays null); Q reports the failure.
+  if (own(capture.manifest, "version") !== capture.manifestVersion) {
     let qualification: CpmmCombinedQualification;
     try {
       qualification = classifyCpmmCombinedQualification(
@@ -2271,6 +2294,68 @@ export async function verifyCpmmActiveWindowResultWithSecurity(
   });
 }
 
+/** T3 (V4): the security purposes and the one lane each may use. */
+const V4_SECURITY_PURPOSE_LANES: ReadonlyMap<string, string> = new Map([
+  [CPMM_SECURITY_PURPOSES.LP_BATCH, "SOLANA_RPC"],
+  [CPMM_SECURITY_PURPOSES.MINT_ACCOUNT, "SOLANA_RPC"],
+  [CPMM_SECURITY_PURPOSES.RUGCHECK, "RUGCHECK"],
+  [CPMM_SECURITY_PURPOSES.BUNDLER, "SOLANA_TRACKER"],
+]);
+
+/**
+ * T3 §7.2 verification 2 and 3: `CAPTURE_LEDGER_MISMATCH:<seq>` when the sealed capture ledger and
+ * the decision state's `SECURITY` entries differ (either side missing a seq, or any field), and
+ * `CAPTURE_LEDGER_TRANSITION:<seq>` when a final sealed entry is neither equal to its capture
+ * entry nor a legitimate transition from pending. A `SECURITY` entry dispatched before `D` that
+ * the capture ledger lacks is a mismatch.
+ */
+function captureLedgerFindings(decisionState: unknown, bound: CpmmSecurityBinding): string[] {
+  const findings = new Set<string>();
+  try {
+    const sealed = bound.schema?.captureLedger ?? null;
+    const D = bound.plan?.decisionTimeMs;
+    const entries = own(decisionState, "sessionEntries");
+    if (sealed === null || !isInt(D) || !Array.isArray(entries))
+      return ["CAPTURE_LEDGER_UNAVAILABLE"];
+    const atD = new Map<number, CpmmSecurityCaptureEntry>();
+    for (const e of entries) {
+      if (own(e, "owner") !== "SECURITY") continue;
+      const projected = projectCpmmSecurityCaptureEntry(e as CpmmSecurityCaptureEntry);
+      atD.set(projected.seq, projected);
+    }
+    const sealedBySeq = new Map(sealed.map((e) => [e.seq, e]));
+    for (const seq of new Set([...atD.keys(), ...sealedBySeq.keys()])) {
+      const a = atD.get(seq);
+      const b = sealedBySeq.get(seq);
+      if (a === undefined || b === undefined || canonicalJson(a) !== canonicalJson(b)) {
+        findings.add(`CAPTURE_LEDGER_MISMATCH:${seq}`);
+      }
+    }
+    const finals = new Map((bound.ledger?.entries ?? []).map((e) => [e.seq, e]));
+    for (const capture of sealed) {
+      const final = finals.get(capture.seq);
+      if (
+        final === undefined ||
+        checkCpmmCaptureLedgerTransition(
+          capture,
+          final as unknown as CpmmSecurityCaptureEntry,
+          D,
+        ) !== null
+      ) {
+        findings.add(`CAPTURE_LEDGER_TRANSITION:${capture.seq}`);
+      }
+    }
+    for (const final of finals.values()) {
+      if (final.owner === "SECURITY" && final.dispatchedAtMs < D && !sealedBySeq.has(final.seq)) {
+        findings.add(`CAPTURE_LEDGER_MISMATCH:${final.seq}`);
+      }
+    }
+  } catch {
+    findings.add("CAPTURE_LEDGER_UNREADABLE");
+  }
+  return [...findings].sort();
+}
+
 /** The only security purposes a V3 run dispatches (Stage 4c §4). */
 const V3_SECURITY_PURPOSES: ReadonlySet<string> = new Set([
   CPMM_SECURITY_PURPOSES.LP_BATCH,
@@ -2287,13 +2372,23 @@ async function checkSecurityRole(
   }
   const r = role as CpmmActiveWindowSecurityRole;
   // The enforced profile, for every version 3 result whatever the role's status: the explicit
-  // label and the complete frozen V3 limits (Stage 4c §6).
+  // label and the complete frozen V3 limits (Stage 4c §6). T3: version 4 binds V4 the same way.
+  const v4 = capture.manifestVersion === 4;
   const profile = own(capture.lifecycle, "profile");
   const limits = own(profile, "limits");
-  const label = PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL;
+  const label = v4
+    ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4_LABEL
+    : PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL;
   const profileFindings: string[] = [];
   if (own(profile, "label") !== label) profileFindings.push("PROFILE_LABEL");
-  if (canonicalJson(limits) !== canonicalJson(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3)) {
+  if (
+    canonicalJson(limits) !==
+    canonicalJson(
+      v4
+        ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4
+        : PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3,
+    )
+  ) {
     profileFindings.push("PROFILE_LIMITS");
   }
   if (r.status === "ABSENT") {
@@ -2322,6 +2417,13 @@ async function checkSecurityRole(
   // 1-2. The bundle bytes read, and their integrity.
   if (bound.manifestSha256 !== r.manifestSha256) findings.add("SOURCE_BINDING_MISMATCH");
   if (v.integrity.status !== "VERIFIED") findings.add("STAGE4B_INTEGRITY_FAILED");
+  // T3 §11: the recognized policy, and the pairing manifest 4 with schema 2, manifest 3 with 1.
+  if (v.integrity.problems.includes("SECURITY_POLICY_UNRECOGNIZED")) {
+    findings.add("SECURITY_POLICY_UNRECOGNIZED");
+  }
+  if (bound.schema !== null && bound.schema.evidenceSchemaVersion !== (v4 ? 2 : 1)) {
+    findings.add("SECURITY_SCHEMA_VERSION_MISMATCH");
+  }
   if (v.transport.contradictions.length > 0) findings.add("STAGE4B_TRANSPORT_CONTRADICTED");
   if (v.recomputation.status === "MISMATCH") findings.add("STAGE4B_RECOMPUTATION_MISMATCH");
   // 3. The role's own profile record: its label and the digest of the recorded limits (the label
@@ -2348,15 +2450,33 @@ async function checkSecurityRole(
       if (ceiling === 0 && used > 0) findings.add(`DISABLED_LANE:${lane}`);
     }
     // Every SECURITY entry is an LP batch or a mint-account request on SOLANA_RPC, at most one
-    // of each (V3 makes no other security request).
+    // of each (V3 makes no other security request). T3 (V4): plus at most one RugCheck report on
+    // RUGCHECK and one bundlers request on SOLANA_TRACKER; nothing else uses a provider lane.
     const owned = ledger.entries.filter((e) => e.owner === "SECURITY");
     for (const e of owned) {
-      if (!V3_SECURITY_PURPOSES.has(e.purpose)) findings.add(`SECURITY_ENTRY_PURPOSE:${e.seq}`);
-      if (e.lane !== "SOLANA_RPC") findings.add(`SECURITY_ENTRY_LANE:${e.seq}`);
+      const lane = v4 ? V4_SECURITY_PURPOSE_LANES.get(e.purpose) : undefined;
+      if (v4 ? lane === undefined : !V3_SECURITY_PURPOSES.has(e.purpose)) {
+        findings.add(`SECURITY_ENTRY_PURPOSE:${e.seq}`);
+      }
+      if (e.lane !== (v4 ? (lane ?? "SOLANA_RPC") : "SOLANA_RPC")) {
+        findings.add(`SECURITY_ENTRY_LANE:${e.seq}`);
+      }
     }
-    if (owned.length > 2 || new Set(owned.map((e) => e.purpose)).size !== owned.length) {
+    if (owned.length > (v4 ? 4 : 2) || new Set(owned.map((e) => e.purpose)).size !== owned.length) {
       findings.add("SECURITY_ENTRIES");
     }
+    if (v4) {
+      for (const e of ledger.entries) {
+        if ((e.lane === "RUGCHECK" || e.lane === "SOLANA_TRACKER") && e.owner !== "SECURITY") {
+          findings.add(`PROVIDER_LANE_OWNER:${e.seq}`);
+        }
+      }
+    }
+  }
+  // T3 §7.2 (V4): the sealed capture ledger equals the decision state's ledger at D, and every
+  // final entry is equal to it or a legitimate transition from pending.
+  if (v4 && bound.schema !== null && bound.schema.evidenceSchemaVersion === 2) {
+    for (const f of captureLedgerFindings(capture.decisionState, bound)) findings.add(f);
   }
   // 6. Ledger agreement with the observation's verified interval.
   const agreement = checkCpmmSecurityLedgerAgreement(
@@ -2383,14 +2503,41 @@ export function cpmmActiveWindowRelativeDir(projectRoot: string, dir: string): s
 
 type CpmmSecurityBinding = Awaited<ReturnType<typeof verifyCpmmSecurityEvidenceForBinding>>;
 
-export type CpmmQualificationPart = "LP" | "MINT_AUTHORITY" | "FREEZE_AUTHORITY" | "TOKEN_PROGRAM";
-export type CpmmQualificationComponent = "LP_BATCH" | "MINT_ACCOUNT";
+export type CpmmQualificationPart =
+  | "LP"
+  | "MINT_AUTHORITY"
+  | "FREEZE_AUTHORITY"
+  | "TOKEN_PROGRAM"
+  /** T3 (version 4 only). */
+  | "RUGCHECK"
+  | "BUNDLER";
+export type CpmmQualificationComponent = "LP_BATCH" | "MINT_ACCOUNT" | "RUGCHECK" | "BUNDLER";
+
+/**
+ * T3 §3.3: the five Gate 11 values recomputed from the sealed evidence at `D`, on `QUALIFIED`
+ * only. Report-only: nothing calls Gate 11, no threshold is applied, nothing is admitted.
+ */
+export interface CpmmGate11Inputs {
+  readonly source: "RECOMPUTED_FROM_SEALED_EVIDENCE_AT_D";
+  readonly decisionTimeMs: number;
+  readonly candidateMint: string;
+  readonly rugScore: number;
+  readonly hasDangerRisk: boolean;
+  readonly top10HolderPct: number;
+  readonly holdersCount: number;
+  readonly bundlerPct: number;
+  readonly bundlerProvenance: "PROVIDER_REPORTED_UNVERIFIED";
+  readonly bundlerMetric: "INITIAL_LAUNCH_ALLOCATION_PROXY";
+  readonly requireVerifiedHolders: true;
+  readonly thresholdsApplied: false;
+  readonly strategyGateAdmitted: false;
+}
 
 /** Q §4: the typed inputs, from the result and Stage 4b verification of the same call. */
 export interface CpmmQualificationProjection {
   readonly version: 1;
   readonly result: {
-    readonly manifestVersion: 1 | 2 | 3 | null;
+    readonly manifestVersion: 1 | 2 | 3 | 4 | null;
     readonly status: CpmmActiveWindowResultStatus;
     readonly codes: readonly string[];
     readonly manifestSha256: string | null;
@@ -2422,44 +2569,62 @@ export interface CpmmQualificationProjection {
       readonly status: "ESTABLISHED" | "NOT_ESTABLISHED";
       readonly reasons: readonly string[];
       readonly lpAndAuthoritiesSatisfied: boolean;
+      /** RUGCHECK and BUNDLER only for version 4. */
       readonly parts: Readonly<
         Record<
-          CpmmQualificationPart,
-          {
-            readonly status: string;
-            readonly code: string | null;
-            readonly ok: boolean;
-            readonly basis: "FULL" | "METADATA";
-          } | null
-        >
+          Exclude<CpmmQualificationPart, "RUGCHECK" | "BUNDLER">,
+          CpmmQualificationPartView | null
+        > &
+          Partial<Record<"RUGCHECK" | "BUNDLER", CpmmQualificationPartView | null>>
       >;
       readonly contextSlots: { readonly lp: number | null; readonly mint: number | null };
+      /** T3 (version 4 only): the recomputed requirement outcome. */
+      readonly securityRequirementsComplete?: boolean;
+      readonly requirementCodes?: readonly string[] | null;
     } | null;
+    /** T3 (version 4 only): the recomputed provider values, `null` where absent. */
+    readonly providerValues?: {
+      readonly rugScore: number | null;
+      readonly hasDangerRisk: boolean | null;
+      readonly top10HolderPct: number | null;
+      readonly holdersCount: number | null;
+      readonly bundlerPct: number | null;
+    } | null;
+    /** RUGCHECK and BUNDLER only for version 4. */
     readonly components: Readonly<
-      Record<
-        CpmmQualificationComponent,
-        {
-          readonly presence: "EXCHANGE" | "ABSENT";
-          readonly absentReason: "DECLINED" | "NOT_REQUESTED" | null;
-          readonly response: string | null;
-          readonly recomputation: CpmmSecurityComponentStatus | null;
-          readonly basis: "FULL" | "METADATA" | "PARTIAL" | null;
-          readonly request: {
-            readonly seq: number;
-            readonly requestedIdentity: string;
-            readonly jsonRpcId: number | string | null;
-            readonly dispatchedAtMs: number;
-            readonly completedAtMs: number | null;
-            readonly httpStatus: number | null;
-            readonly bodyComplete: boolean;
-            readonly error: string | null;
-          } | null;
-        }
-      >
+      Record<"LP_BATCH" | "MINT_ACCOUNT", CpmmQualificationComponentView> &
+        Partial<Record<"RUGCHECK" | "BUNDLER", CpmmQualificationComponentView>>
     > | null;
     readonly ownedTimingUndetermined: boolean;
   } | null;
 }
+
+export interface CpmmQualificationPartView {
+  readonly status: string;
+  readonly code: string | null;
+  readonly ok: boolean;
+  readonly basis: "FULL" | "METADATA";
+}
+
+export type CpmmQualificationComponentView = {
+  readonly presence: "EXCHANGE" | "ABSENT";
+  readonly absentReason: "DECLINED" | "NOT_REQUESTED" | null;
+  readonly response: string | null;
+  readonly recomputation: CpmmSecurityComponentStatus | null;
+  readonly basis: "FULL" | "METADATA" | "PARTIAL" | null;
+  readonly request: {
+    readonly seq: number;
+    readonly requestedIdentity: string;
+    readonly jsonRpcId: number | string | null;
+    readonly dispatchedAtMs: number;
+    readonly completedAtMs: number | null;
+    readonly httpStatus: number | null;
+    readonly bodyComplete: boolean;
+    readonly error: string | null;
+    /** T3 (version 4 only): complete in the capture ledger read at D (§7.2). */
+    readonly completedAtCapture?: boolean;
+  } | null;
+};
 
 export type CpmmQualificationStatus =
   | "NOT_EVALUABLE"
@@ -2483,6 +2648,8 @@ export interface CpmmCombinedQualification {
   readonly primaryClass: CpmmQualificationClass | null;
   readonly reasons: readonly string[];
   readonly projection: CpmmQualificationProjection | null;
+  /** T3 §3.3 (version 4 reports only): non-null only on `QUALIFIED`. */
+  readonly gate11Inputs?: CpmmGate11Inputs | null;
   readonly provenance: {
     readonly eligibilityBasis: "VERIFIED_AFTER_CAPTURE";
     readonly answerAtDecisionTime: "NOT_AVAILABLE";
@@ -2518,6 +2685,27 @@ const ENVELOPE_UNUSABLE = [
   "JSON_RPC_CONTRADICTORY_ERROR_AND_RESULT",
   "JSON_RPC_RESULT_MISSING",
   "FUTURE_DATED_EVIDENCE",
+] as const;
+/** T3 §2.4 row 9 for both providers. */
+const PROVIDER_LATE = [
+  "COMPLETED_AFTER_DECISION",
+  "COMPLETION_TIME_MISSING",
+  "STALE_RETRIEVAL_EVIDENCE",
+  "RETRIEVAL_TIMES_INVALID",
+  "REQUEST_NOT_OK",
+  "RESPONSE_INCOMPLETE",
+] as const;
+/** T3 §2.4 row 13 for both providers (the wrapper and accepted-context refusals included). */
+const PROVIDER_UNUSABLE = [
+  "RESPONSE_NOT_JSON",
+  "FUTURE_DATED_EVIDENCE",
+  "RETRIEVAL_TIME_MISMATCH",
+  "REQUEST_IDENTITY_MISMATCH",
+  "INVALID_RETRIEVAL_TIME",
+  "EVIDENCE_NOT_COPYABLE",
+  "ACCEPTED_CONTEXT_THREW",
+  "ACCEPTED_CONTEXT_INCONSISTENT",
+  "ACCEPTED_CONTEXT_NOT_COPYABLE",
 ] as const;
 const classes = (
   entries: readonly (readonly [readonly string[], CpmmQualificationCodeClass])[],
@@ -2613,7 +2801,31 @@ export const CPMM_QUALIFICATION_CODE_CLASSES = Object.freeze({
       "REQUIREMENT",
     ],
   ]),
+  // T3 §2.4: no provider code is a requirement failure.
+  RUGCHECK: classes([
+    [["EVIDENCE_MISSING", "NOT_EVALUATED"], "MISSING"],
+    [PROVIDER_LATE, "LATE"],
+    [
+      [
+        ...PROVIDER_UNUSABLE,
+        "PAYLOAD_MINT_MISSING",
+        "PAYLOAD_MINT_MISMATCH",
+        "VALIDATION_REJECTED",
+      ],
+      "UNUSABLE",
+    ],
+  ]),
+  BUNDLER: classes([
+    [["EVIDENCE_MISSING", "NOT_EVALUATED"], "MISSING"],
+    [PROVIDER_LATE, "LATE"],
+    [PROVIDER_UNUSABLE, "UNUSABLE"],
+  ]),
 });
+/** T3 §2.4: provider codes with a detail after the colon; all unusable. */
+export const CPMM_QUALIFICATION_PROVIDER_CODE_PREFIXES: readonly string[] = Object.freeze([
+  "PARSE_FAILED:",
+  "ADAPTER_REJECTED:",
+]);
 
 /** Q §6.4: LP codes that carry a detail after the colon (an account position, a field, a parser category); all unusable. */
 export const CPMM_QUALIFICATION_LP_CODE_PREFIXES: readonly string[] = Object.freeze([
@@ -2641,6 +2853,12 @@ export function cpmmQualificationCodeClass(
   if (
     component === "LP_BATCH" &&
     CPMM_QUALIFICATION_LP_CODE_PREFIXES.some((prefix) => code.startsWith(prefix))
+  ) {
+    return "UNUSABLE";
+  }
+  if (
+    (component === "RUGCHECK" || component === "BUNDLER") &&
+    CPMM_QUALIFICATION_PROVIDER_CODE_PREFIXES.some((prefix) => code.startsWith(prefix))
   ) {
     return "UNUSABLE";
   }
@@ -2680,9 +2898,22 @@ const Q_PARTS: readonly (readonly [CpmmQualificationPart, string, "satisfied" | 
   ["TOKEN_PROGRAM", "tokenProgram", "passed"],
 ];
 const Q_COMPONENTS: readonly CpmmQualificationComponent[] = ["LP_BATCH", "MINT_ACCOUNT"];
+/** T3 (version 4): the provider parts and components, after the V3 ones. */
+const Q_PROVIDER_PARTS: readonly (readonly [CpmmQualificationPart, string, "available"])[] = [
+  ["RUGCHECK", "rugCheck", "available"],
+  ["BUNDLER", "bundler", "available"],
+];
+const Q_COMPONENTS_V4: readonly CpmmQualificationComponent[] = [
+  "LP_BATCH",
+  "MINT_ACCOUNT",
+  "RUGCHECK",
+  "BUNDLER",
+];
 const PARTS_OF: Readonly<Record<CpmmQualificationComponent, readonly CpmmQualificationPart[]>> = {
   LP_BATCH: ["LP"],
   MINT_ACCOUNT: ["MINT_AUTHORITY", "FREEZE_AUTHORITY", "TOKEN_PROGRAM"],
+  RUGCHECK: ["RUGCHECK"],
+  BUNDLER: ["BUNDLER"],
 };
 
 /** Q §4: the projection, from this call's return values and capture only (no read). */
@@ -2716,10 +2947,34 @@ function buildCpmmQualificationProjection(
   const recomputation = v?.recomputation.components ?? null;
   const owned = (c: CpmmQualificationComponent) =>
     bound?.ledger?.entries.find((e) => e.ownership === "OWNED" && e.component === c) ?? null;
+  // T3: version 4 adds the provider parts and components, capture-ledger completion and the
+  // recomputed provider values; versions 1 to 3 build exactly the projection they built before.
+  const v4 = version === 4;
+  const qParts = v4 ? [...Q_PARTS, ...Q_PROVIDER_PARTS] : Q_PARTS;
+  const qComponents = v4 ? Q_COMPONENTS_V4 : Q_COMPONENTS;
+  const captureLedger = v4 ? (bound?.schema?.captureLedger ?? null) : null;
+  const decisionAt = bound?.plan?.decisionTimeMs ?? null;
+  const completedAtCapture = (seq: number): boolean => {
+    const c = captureLedger?.find((e) => e.seq === seq);
+    return (
+      c !== undefined &&
+      c.completedAtMs !== null &&
+      decisionAt !== null &&
+      c.completedAtMs <= decisionAt
+    );
+  };
+  const recomputedClaim = v4 ? (v?.recomputation.recomputed ?? null) : null;
+  const metric = (part: string, key: string): unknown =>
+    key === "bundlerPct"
+      ? own(own(recomputedClaim, part), key)
+      : own(own(own(recomputedClaim, part), "metrics"), key);
+  const finiteOrNull = (x: unknown): number | null =>
+    typeof x === "number" && Number.isFinite(x) ? x : null;
   const projection: CpmmQualificationProjection = {
     version: 1,
     result: {
-      manifestVersion: version === 1 || version === 2 || version === 3 ? version : null,
+      manifestVersion:
+        version === 1 || version === 2 || version === 3 || version === 4 ? version : null,
       status: final.status,
       codes: [...final.codes],
       manifestSha256: final.manifestSha256,
@@ -2754,7 +3009,7 @@ function buildCpmmQualificationProjection(
                     reasons: [...scoped.reasons],
                     lpAndAuthoritiesSatisfied: scoped.lpAndAuthoritiesSatisfied,
                     parts: Object.fromEntries(
-                      Q_PARTS.map(([name, key, okKey]) => {
+                      qParts.map(([name, key, okKey]) => {
                         const part = own(scoped, key);
                         return [
                           name,
@@ -2775,12 +3030,36 @@ function buildCpmmQualificationProjection(
                       lp: scoped.slots.lpContextSlot,
                       mint: scoped.slots.mintContextSlot,
                     },
+                    ...(v4
+                      ? {
+                          securityRequirementsComplete: scoped.securityRequirementsComplete,
+                          requirementCodes:
+                            scoped.requirementCodes === undefined ||
+                            scoped.requirementCodes === null
+                              ? null
+                              : [...scoped.requirementCodes],
+                        }
+                      : {}),
                   },
+            ...(v4
+              ? {
+                  providerValues:
+                    recomputedClaim === null
+                      ? null
+                      : {
+                          rugScore: finiteOrNull(metric("rugCheck", "rugScore")),
+                          hasDangerRisk: boolOrNull(metric("rugCheck", "hasDangerRisk")),
+                          top10HolderPct: finiteOrNull(metric("rugCheck", "top10HolderPct")),
+                          holdersCount: finiteOrNull(metric("rugCheck", "holdersCount")),
+                          bundlerPct: finiteOrNull(metric("bundler", "bundlerPct")),
+                        },
+                }
+              : {}),
             components:
               retention === null
                 ? null
                 : (Object.fromEntries(
-                    Q_COMPONENTS.map((c) => {
+                    qComponents.map((c) => {
                       const kept = own(retention, c);
                       const rc = recomputation?.[c] ?? null;
                       const entry = owned(c);
@@ -2806,6 +3085,9 @@ function buildCpmmQualificationProjection(
                                   httpStatus: entry.httpStatus,
                                   bodyComplete: entry.bodyComplete,
                                   error: entry.error,
+                                  ...(v4
+                                    ? { completedAtCapture: completedAtCapture(entry.seq) }
+                                    : {}),
                                 },
                         },
                       ];
@@ -2825,6 +3107,7 @@ function qualificationReport(
   primaryClass: CpmmQualificationClass | null,
   reasons: Iterable<string>,
   projection: CpmmQualificationProjection | null,
+  gate11Inputs: CpmmGate11Inputs | null = null,
 ): CpmmCombinedQualification {
   return deepFreezeQ({
     kind: "CPMM_COMBINED_PAPER_QUALIFICATION" as const,
@@ -2833,6 +3116,10 @@ function qualificationReport(
     primaryClass,
     reasons: [...new Set(reasons)].sort(),
     projection,
+    // T3 §3.3: version 4 reports carry the field, null unless QUALIFIED; versions 1-3 never do.
+    ...(projection?.result.manifestVersion === 4
+      ? { gate11Inputs: status === "QUALIFIED" ? gate11Inputs : null }
+      : {}),
     provenance: { ...Q_PROVENANCE },
     flags: { ...CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS },
   });
@@ -2851,7 +3138,9 @@ const SCOPE_REASONS_COVERED: ReadonlySet<string> = new Set([
 
 /**
  * Q §6: the outcome and precedence table, over the projection alone. Pure; never throws on a
- * projection built by this module. `QUALIFIED` is unreachable while T3 is open.
+ * projection built by this module. Version 3: `QUALIFIED` is unreachable (row 15 is the best).
+ * Version 4 (T3 §2.5): the provider components join rows 5 to 14, row 15 does not apply and
+ * row 16 is `QUALIFIED` with `gate11Inputs`.
  */
 export function classifyCpmmCombinedQualification(
   p: CpmmQualificationProjection,
@@ -2862,8 +3151,12 @@ export function classifyCpmmCombinedQualification(
     cls: CpmmQualificationClass | null,
     reasons: Iterable<string>,
   ) => qualificationReport(status, cls, reasons, p);
-  // Rows 1-3: verification.
-  if (res.manifestVersion !== 3) return report("NOT_EVALUABLE", "VERIFICATION", ["PROFILE_NOT_V3"]);
+  // Rows 1-3: verification. T3 §2.5: row 1 accepts versions 3 and 4.
+  if (res.manifestVersion !== 3 && res.manifestVersion !== 4) {
+    return report("NOT_EVALUABLE", "VERIFICATION", ["PROFILE_NOT_V3"]);
+  }
+  const v4 = res.manifestVersion === 4;
+  const qComponents = v4 ? Q_COMPONENTS_V4 : Q_COMPONENTS;
   if (res.status === "ANALYSIS_UNAVAILABLE") {
     return report("NOT_EVALUABLE", "VERIFICATION", ["ANALYSIS_UNAVAILABLE"]);
   }
@@ -2915,10 +3208,19 @@ export function classifyCpmmCombinedQualification(
     if (mintRequest !== null && mintRequest.requestedIdentity !== target.candidateMint) {
       contradictions.push("TARGET_MISMATCH:MINT_REQUEST");
     }
+    // T3: both provider requests name the candidate mint.
+    if (v4) {
+      for (const c of ["RUGCHECK", "BUNDLER"] as const) {
+        const req = components[c]?.request ?? null;
+        if (req !== null && req.requestedIdentity !== target.candidateMint) {
+          contradictions.push(`TARGET_MISMATCH:${c}_REQUEST`);
+        }
+      }
+    }
     if (plan.decisionTimeMs !== D) contradictions.push("DECISION_TIME_MISMATCH");
     if (plan.minimumContextSlot !== en.cutoff.slot) contradictions.push("SLOT_FLOOR_MISMATCH");
-    for (const c of Q_COMPONENTS) {
-      const req = components[c].request;
+    for (const c of qComponents) {
+      const req = components[c]?.request ?? null;
       if (req !== null && (req.dispatchedAtMs < en.decidedAtMs || req.dispatchedAtMs > D!)) {
         contradictions.push(`SECURITY_DISPATCH_OUTSIDE_DECISION:${c}`);
       }
@@ -2943,9 +3245,13 @@ export function classifyCpmmCombinedQualification(
     const components = sec.components!;
     const scoped = sec.scoped!;
     const cutoff = res.enumeration!.cutoff.slot;
-    for (const c of Q_COMPONENTS) {
+    for (const c of qComponents) {
       const comp = components[c];
       const before = evidence.length;
+      if (comp === undefined) {
+        evidence.push(`MISSING_REQUIRED_EVIDENCE:${c}:NOT_PROJECTED`);
+        continue;
+      }
       // Row 8: absent.
       if (comp.presence === "ABSENT") {
         evidence.push(`MISSING_REQUIRED_EVIDENCE:${c}:${comp.absentReason ?? "NOT_REQUESTED"}`);
@@ -2954,15 +3260,24 @@ export function classifyCpmmCombinedQualification(
         const req = comp.request;
         if (req === null) evidence.push(`MISSING_REQUIRED_EVIDENCE:${c}:NO_LEDGER_ENTRY`);
         else {
-          if (req.completedAtMs === null || req.completedAtMs > D!) {
+          // T3 §7.2 (version 4): completion is decided by the capture ledger read at D.
+          if (
+            req.completedAtMs === null ||
+            req.completedAtMs > D! ||
+            (v4 && req.completedAtCapture !== true)
+          ) {
             evidence.push(`MISSING_REQUIRED_EVIDENCE:${c}:NOT_COMPLETE_BY_D`);
           }
           if (req.error !== null)
             evidence.push(`MISSING_REQUIRED_EVIDENCE:${c}:ERROR:${req.error}`);
           if (!req.bodyComplete) evidence.push(`MISSING_REQUIRED_EVIDENCE:${c}:BODY_NOT_READ`);
         }
-        // Row 10: a body the bundle does not hold.
-        if (comp.basis === "PARTIAL") {
+        // Row 10: a body the bundle does not hold. T3 §2.4 (version 4): a withheld provider body is
+        // row 10 whatever the recomputation basis (a streamed overflow is decided from metadata).
+        if (
+          comp.basis === "PARTIAL" ||
+          (v4 && (c === "RUGCHECK" || c === "BUNDLER") && comp.response === "WITHHELD")
+        ) {
           evidence.push(
             comp.response === "WITHHELD" || comp.response === "REDACTED"
               ? `MISSING_REQUIRED_EVIDENCE:${c}:BODY_WITHHELD`
@@ -2981,7 +3296,7 @@ export function classifyCpmmCombinedQualification(
       const negatives: string[] = [];
       for (const name of PARTS_OF[c]) {
         const part = scoped.parts[name];
-        if (part === null) continue;
+        if (part === null || part === undefined) continue;
         const perPart = c === "MINT_ACCOUNT" && part.status !== "UNAVAILABLE";
         const key = perPart ? name : c;
         if (part.code === null) {
@@ -3012,6 +3327,16 @@ export function classifyCpmmCombinedQualification(
           evidence.push(`EVIDENCE_UNUSABLE:${key}:UNCLASSIFIED:${part.code}`);
         }
       }
+      // T3 §2.4 row 13: a provider required field that is absent (the requirement codes are only
+      // present when both providers reproduced; an unavailable provider is reported by its part).
+      if (v4 && (c === "RUGCHECK" || c === "BUNDLER")) {
+        for (const code of scoped.requirementCodes ?? []) {
+          const m = /^REQUIRED_FIELD_MISSING:(RUGCHECK|BUNDLER):(.+)$/.exec(code);
+          if (m !== null && m[1] === c) {
+            evidence.push(`EVIDENCE_UNUSABLE:${c}:REQUIRED_FIELD_MISSING:${m[2]}`);
+          }
+        }
+      }
       // Row 14: an established negative, only for a reproduced component with no row 8-13 reason.
       if (evidence.length === before && comp.recomputation === "REPRODUCED") {
         requirement.push(...negatives);
@@ -3025,6 +3350,17 @@ export function classifyCpmmCombinedQualification(
         evidence.push(`MISSING_REQUIRED_EVIDENCE:SCOPE:${reason}`);
       }
     }
+    // Row 13 (version 4): a requirement code no component explains.
+    if (v4) {
+      for (const code of scoped.requirementCodes ?? []) {
+        if (
+          !/^REQUIRED_FIELD_MISSING:(RUGCHECK|BUNDLER):/.test(code) &&
+          !/^REQUIRED_COMPONENT_UNAVAILABLE:(RUGCHECK|BUNDLER)$/.test(code)
+        ) {
+          evidence.push(`EVIDENCE_UNUSABLE:SCOPE:UNCLASSIFIED:${code}`);
+        }
+      }
+    }
   }
   if (flow.length + evidence.length + requirement.length > 0) {
     const primary: CpmmQualificationClass =
@@ -3035,9 +3371,62 @@ export function classifyCpmmCombinedQualification(
           : "REQUIREMENT_FAILED";
     return report("NOT_QUALIFIED", primary, [...flow, ...evidence, ...requirement]);
   }
-  // Rows 15-16: the best outcome needs the binding context; T3 keeps it below QUALIFIED.
+  // Rows 15-16: the best outcome needs the binding context.
   const scoped = sec.scoped!;
-  const allOk = Q_PARTS.every(([name]) => scoped.parts[name]?.ok === true);
+  const allOk = (v4 ? [...Q_PARTS, ...Q_PROVIDER_PARTS] : Q_PARTS).every(
+    ([name]) => scoped.parts[name]?.ok === true,
+  );
+  if (v4) {
+    // T3 §2.5 row 16: no row 15; QUALIFIED with the recomputed Gate 11 inputs (§3.3).
+    const values = sec.providerValues ?? null;
+    const gate11 =
+      values !== null &&
+      res.target !== null &&
+      D !== null &&
+      values.rugScore !== null &&
+      values.hasDangerRisk !== null &&
+      values.top10HolderPct !== null &&
+      values.holdersCount !== null &&
+      values.bundlerPct !== null
+        ? {
+            source: "RECOMPUTED_FROM_SEALED_EVIDENCE_AT_D" as const,
+            decisionTimeMs: D,
+            candidateMint: res.target.candidateMint,
+            rugScore: values.rugScore,
+            hasDangerRisk: values.hasDangerRisk,
+            top10HolderPct: values.top10HolderPct,
+            holdersCount: values.holdersCount,
+            bundlerPct: values.bundlerPct,
+            bundlerProvenance: "PROVIDER_REPORTED_UNVERIFIED" as const,
+            bundlerMetric: "INITIAL_LAUNCH_ALLOCATION_PROXY" as const,
+            requireVerifiedHolders: true as const,
+            thresholdsApplied: false as const,
+            strategyGateAdmitted: false as const,
+          }
+        : null;
+    if (
+      sec.role === "PRESENT" &&
+      scoped.status === "ESTABLISHED" &&
+      sec.contextAvailable &&
+      scoped.lpAndAuthoritiesSatisfied &&
+      scoped.securityRequirementsComplete === true &&
+      allOk &&
+      gate11 !== null
+    ) {
+      return qualificationReport("QUALIFIED", null, [], p, gate11);
+    }
+    return report("NOT_QUALIFIED", "EVIDENCE_MISSING", [
+      ...(scoped.status !== "ESTABLISHED"
+        ? ["MISSING_REQUIRED_EVIDENCE:SCOPE:NOT_ESTABLISHED"]
+        : []),
+      ...(sec.contextAvailable ? [] : ["MISSING_REQUIRED_EVIDENCE:SCOPE:CONTEXT_UNAVAILABLE"]),
+      ...(scoped.lpAndAuthoritiesSatisfied && allOk && scoped.securityRequirementsComplete === true
+        ? []
+        : ["MISSING_REQUIRED_EVIDENCE:SCOPE:NOT_SATISFIED"]),
+      ...(gate11 === null ? ["MISSING_REQUIRED_EVIDENCE:SCOPE:GATE11_INPUTS_INCOMPLETE"] : []),
+      ...(sec.role === "PRESENT" ? [] : ["MISSING_REQUIRED_EVIDENCE:SECURITY_ROLE:NOT_PRESENT"]),
+    ]);
+  }
   if (
     sec.role === "PRESENT" &&
     scoped.status === "ESTABLISHED" &&

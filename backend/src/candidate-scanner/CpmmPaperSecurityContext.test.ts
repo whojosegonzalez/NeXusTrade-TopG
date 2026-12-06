@@ -30,9 +30,13 @@ import {
 } from "./PaperCandidateSecurityContext.js";
 import type * as AcceptedContextModule from "./PaperCandidateSecurityContext.js";
 import {
+  CPMM_T3_REQUIREMENT_POLICY_V1,
   evaluateCpmmPaperSecurityContext,
   findCpmmPaperSecurityEvidenceExpiredAt,
+  isCpmmT3RequirementPolicy,
   type CpmmPaperSecurityAggregate,
+  type CpmmPaperSecurityPolicyAggregate,
+  type CpmmPaperSecurityUndecidedAggregate,
   type CpmmPaperSecurityParams,
   type CpmmPaperSecurityResult,
 } from "./CpmmPaperSecurityContext.js";
@@ -727,10 +731,13 @@ describe("SC09 RugCheck and bundler do not count", () => {
 });
 
 describe("SC10 aggregate scope", () => {
-  it("type level: securityRequirementsComplete is the literal false", () => {
+  it("type level: securityRequirementsComplete is the literal false without a policy (T3: boolean only with the V4 policy)", () => {
     expectTypeOf<
-      CpmmPaperSecurityAggregate["securityRequirementsComplete"]
+      CpmmPaperSecurityUndecidedAggregate["securityRequirementsComplete"]
     >().toEqualTypeOf<false>();
+    expectTypeOf<
+      CpmmPaperSecurityPolicyAggregate["securityRequirementsComplete"]
+    >().toEqualTypeOf<boolean>();
     expectTypeOf<
       CpmmPaperSecurityAggregate["scope"]
     >().toEqualTypeOf<"LP_AND_MINT_AUTHORITIES_ONLY">();
@@ -1089,5 +1096,202 @@ describe("ownership and immutability of returned metadata (review blocker on 4a3
     expect(input).toEqual(before);
     const callerObjects = reachable(input).filter(([, object]) => Object.isFrozen(object));
     expect(callerObjects.map(([path]) => path)).toEqual([]);
+  });
+});
+
+describe("T3 requirement policy (V4 only; cpmm-t3-provider-requirements-step7-contract.md)", () => {
+  const POLICY = CPMM_T3_REQUIREMENT_POLICY_V1;
+  const captured = (e: MutableEvidence): MutableEvidence => {
+    const out: MutableEvidence = { ...e, lpCompletedAtCapture: true };
+    for (const k of ["mintAccount", "rugCheck", "bundler"] as const) {
+      const c = e[k] as { evidence: unknown; timing: object } | undefined;
+      if (c !== undefined && c !== null)
+        out[k] = { ...c, timing: { ...c.timing, completedAtCapture: true } };
+    }
+    return out;
+  };
+  const withPolicy = (e: MutableEvidence = validEvidence()) =>
+    evaluate(captured(e), { requirementPolicy: structuredClone(POLICY) });
+
+  it("T3-POLICY: all four RugCheck fields and bundlerPct give a complete requirement; values unchanged", async () => {
+    const result = await withPolicy();
+    expect(result.status).toBe("EVALUATED");
+    expect(result.aggregate).toEqual({
+      scope: "LP_AND_MINT_AUTHORITIES_ONLY",
+      lpAndAuthoritiesSatisfied: true,
+      rugCheckRequirement: "REQUIRED",
+      bundlerRequirement: "REQUIRED",
+      securityRequirementsComplete: true,
+      outstanding: [],
+      policy: POLICY,
+      requirementCodes: [],
+    });
+    expect(result.rugCheck.metrics).toMatchObject({
+      rugScore: 150,
+      hasDangerRisk: false,
+      top10HolderPct: 0.09,
+      holdersCount: 450,
+    });
+    expect(result.bundler.bundlerPct).toBe(0.02);
+    expect(result.evidenceBoundary.strategyGateAdmitted).toBe(false);
+  });
+
+  it("T3-POLICY: without a policy the aggregate and every part are byte-identical to today, completedAtCapture ignored", async () => {
+    const reference = await evaluate();
+    const pendingEverywhere = validEvidence();
+    const ignored = await evaluate({
+      ...pendingEverywhere,
+      lpCompletedAtCapture: false,
+      mintAccount: {
+        ...(pendingEverywhere.mintAccount as object),
+        timing: { ...T_MINT, completedAtCapture: false },
+      },
+    });
+    expect(JSON.stringify(ignored)).toBe(JSON.stringify(reference));
+  });
+
+  it("T3-Q02: each missing RugCheck field is reported; the part stays AVAILABLE", async () => {
+    const report = syntheticRugCheckReport({ mint: CANDIDATE }) as Record<string, unknown>;
+    const { totalHolders: _h, ...noHolders } = report;
+    const { topHolders: _t, ...noTop } = report;
+    void _h;
+    void _t;
+    for (const [payload, codes] of [
+      [noHolders, ["REQUIRED_FIELD_MISSING:RUGCHECK:holdersCount"]],
+      [noTop, ["REQUIRED_FIELD_MISSING:RUGCHECK:top10HolderPct"]],
+      [
+        { ...noHolders, topHolders: [] },
+        [
+          "REQUIRED_FIELD_MISSING:RUGCHECK:holdersCount",
+          "REQUIRED_FIELD_MISSING:RUGCHECK:top10HolderPct",
+        ],
+      ],
+    ] as const) {
+      const result = await withPolicy(
+        validEvidence({ rugCheck: providerEvidence(T_RUGCHECK, payload) }),
+      );
+      expect(result.rugCheck.status).toBe("AVAILABLE");
+      expect(result.aggregate).toMatchObject({
+        securityRequirementsComplete: false,
+        requirementCodes: codes,
+        lpAndAuthoritiesSatisfied: true,
+      });
+    }
+  });
+
+  it("T3-POLICY: an unavailable provider is a requirement code; LP and authorities unchanged", async () => {
+    const result = await withPolicy(validEvidence({ bundler: undefined, rugCheck: null }));
+    expect(result.aggregate).toMatchObject({
+      lpAndAuthoritiesSatisfied: true,
+      securityRequirementsComplete: false,
+      requirementCodes: [
+        "REQUIRED_COMPONENT_UNAVAILABLE:RUGCHECK",
+        "REQUIRED_COMPONENT_UNAVAILABLE:BUNDLER",
+      ],
+    });
+    expect(result.rugCheck.code).toBe("EVIDENCE_MISSING");
+  });
+
+  it("T3-D02 (Stage 4a): a component pending at capture is COMPLETED_AFTER_DECISION even at completedAtMs = D", async () => {
+    const atD = { dispatchedAtMs: D - 1_000, completedAtMs: D };
+    const e = captured(
+      validEvidence({
+        rugCheck: providerEvidence(atD, syntheticRugCheckReport({ mint: CANDIDATE })),
+      }),
+    );
+    const complete = await evaluate(e, { requirementPolicy: POLICY });
+    expect(complete.rugCheck.status).toBe("AVAILABLE");
+    for (const completedAtCapture of [false, undefined, "true", 1]) {
+      const rc = e.rugCheck as { evidence: unknown; timing: Record<string, unknown> };
+      const timing = { ...atD } as Record<string, unknown>;
+      if (completedAtCapture !== undefined) timing.completedAtCapture = completedAtCapture;
+      const result = await evaluate(
+        { ...e, rugCheck: { evidence: rc.evidence, timing } },
+        { requirementPolicy: POLICY },
+      );
+      expect(result.rugCheck).toMatchObject({
+        status: "COMPLETED_AFTER_DECISION",
+        available: false,
+      });
+      expect(result.aggregate).toMatchObject({
+        requirementCodes: ["REQUIRED_COMPONENT_UNAVAILABLE:RUGCHECK"],
+        securityRequirementsComplete: false,
+      });
+    }
+    const lpPending = await evaluate(
+      { ...e, lpCompletedAtCapture: false },
+      { requirementPolicy: POLICY },
+    );
+    expect(lpPending.lp).toMatchObject({
+      status: "REFUSED",
+      code: "COMPLETED_AFTER_DECISION",
+      satisfied: false,
+      result: null,
+    });
+    expect(lpPending.aggregate.lpAndAuthoritiesSatisfied).toBe(false);
+    const mint = e.mintAccount as { evidence: unknown; timing: object };
+    const mintPending = await evaluate(
+      { ...e, mintAccount: { evidence: mint.evidence, timing: { ...T_MINT } } },
+      { requirementPolicy: POLICY },
+    );
+    expect(mintPending.mintAuthority).toMatchObject({
+      code: "COMPLETED_AFTER_DECISION",
+      passed: false,
+    });
+  });
+
+  it("T3-V03 (Stage 4a): an unrecognized policy evaluates nothing", async () => {
+    const variants: unknown[] = [
+      null,
+      {},
+      { ...POLICY, id: "CPMM_T3_REQUIREMENT_POLICY_V2" },
+      { ...POLICY, rugCheckFields: ["holdersCount", "hasDangerRisk", "rugScore"] },
+      { ...POLICY, extra: true },
+      { ...POLICY, bundler: "OPTIONAL" },
+      {
+        ...POLICY,
+        rugCheckFields: ["hasDangerRisk", "holdersCount", "rugScore", "top10HolderPct"],
+      },
+    ];
+    for (const requirementPolicy of variants) {
+      expect(isCpmmT3RequirementPolicy(requirementPolicy)).toBe(false);
+      const result = await evaluate(captured(validEvidence()), { requirementPolicy });
+      expect(result.status).toBe("REQUIREMENT_POLICY_UNRECOGNIZED");
+      expect(result.aggregate.securityRequirementsComplete).toBe(false);
+      expect(result.lp.satisfied).toBe(false);
+    }
+    const reordered = Object.fromEntries(Object.entries(POLICY).reverse());
+    expect(isCpmmT3RequirementPolicy(reordered)).toBe(true);
+    expect(isCpmmT3RequirementPolicy(JSON.parse(JSON.stringify(POLICY)))).toBe(true);
+  });
+
+  it("T3-Q03 (Stage 4a): Gate 11-failing values are still complete; no threshold is applied", async () => {
+    const result = await withPolicy(
+      validEvidence({
+        rugCheck: providerEvidence(
+          T_RUGCHECK,
+          syntheticRugCheckReport({
+            mint: CANDIDATE,
+            score: 900,
+            risks: [{ name: "SYNTHETIC danger", level: "danger" }],
+            topHolders: Array.from({ length: 10 }, (_, i) => ({
+              address: `SYNTHETIC_${i}`,
+              pct: 9,
+            })),
+          }),
+        ),
+        bundler: providerEvidence(
+          T_BUNDLER,
+          syntheticSolanaTrackerBundlersPayload({ initialPercentage: 95 }),
+        ),
+      }),
+    );
+    expect(result.rugCheck.metrics).toMatchObject({
+      rugScore: 900,
+      hasDangerRisk: true,
+      top10HolderPct: 0.9,
+    });
+    expect(result.bundler.bundlerPct).toBe(0.95);
+    expect(result.aggregate.securityRequirementsComplete).toBe(true);
   });
 });

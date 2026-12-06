@@ -79,8 +79,17 @@ import {
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2,
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3,
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4_LABEL,
+  CPMM_RUGCHECK_ORIGIN,
+  CPMM_SOLANA_TRACKER_ORIGIN,
 } from "./cpmm-active-window-composition.js";
-import { syntheticMintAccountResponse } from "../candidate-scanner/fixtures/SyntheticPaperSecurityEvidenceFixture.js";
+import {
+  syntheticMintAccountResponse,
+  syntheticRugCheckReport,
+  syntheticSolanaTrackerBundlersPayload,
+} from "../candidate-scanner/fixtures/SyntheticPaperSecurityEvidenceFixture.js";
+import { CPMM_LP_MINT_SEED_PINNED } from "./cpmm-security-evidence.js";
 import {
   CPMM_EVIDENCE_FILES,
   verifyCpmmObservationEvidence,
@@ -527,6 +536,8 @@ interface Scenario {
   clock?: (h: Harness) => () => number;
   /** Stage 4c: answers a request before the scripted methods (undefined falls through). */
   rpc?: (req: RpcRequest) => Response | undefined;
+  /** T3: answers a GET provider request; undefined is refused. */
+  provider?: (url: string) => Response | undefined;
 }
 type Harness = ReturnType<typeof harness>;
 function harness(s: Scenario) {
@@ -534,12 +545,14 @@ function harness(s: Scenario) {
   let nextTimer = 0;
   const queue = new Map<number, { at: number; fn: () => void }>();
   const calls: (RpcRequest & { at: number })[] = [];
+  const providerCalls: { url: string; headers: Record<string, string> }[] = [];
   const instances: FakeClient[] = [];
   const lines: string[] = [];
   const used = { loadEnvironment: 0, fetch: 0, ws: 0 };
   const h = {
     state,
     calls,
+    providerCalls,
     instances,
     lines,
     used,
@@ -589,6 +602,15 @@ function harness(s: Scenario) {
   const bySig = new Map(arrivals.map((a) => [signatureOf(a.n), a]));
   const fetchFn = (async (_url: unknown, init?: RequestInit) => {
     used.fetch++;
+    if (init?.method === "GET") {
+      providerCalls.push({
+        url: String(_url),
+        headers: { ...(init.headers as Record<string, string> | undefined) },
+      });
+      const answer = s.provider?.(String(_url));
+      if (answer !== undefined) return answer;
+      throw new Error("UNSCRIPTED_PROVIDER_REQUEST");
+    }
     const req = JSON.parse(String(init?.body)) as RpcRequest;
     calls.push({ ...req, at: state.now });
     const reply = (text: string) => new Response(text, { status: 200 });
@@ -723,7 +745,7 @@ const ARGS = (runId = "aw-1") => [
 async function live(
   s: Scenario = {},
   over: Partial<CpmmActiveWindowCliDeps> = {},
-  profile?: "v2" | "v3",
+  profile?: "v2" | "v3" | "v4",
 ) {
   const h = harness(s);
   const flags = profile === undefined ? [] : ["--profile", profile];
@@ -1724,8 +1746,8 @@ describe("Step 7 CPMM active-window composition CLI (CL01–CL18)", () => {
       });
     }
     expect(readdirSync(h.root)).toEqual([]);
-    await expect(runCpmmActiveWindowCli([...ARGS(), "--profile", "v4"], deps)).rejects.toThrow(
-      "--profile must be v1, v2 or v3",
+    await expect(runCpmmActiveWindowCli([...ARGS(), "--profile", "v5"], deps)).rejects.toThrow(
+      "--profile must be v1, v2, v3 or v4",
     );
     await expect(
       runCpmmActiveWindowCli(["--verify", "unused", "--profile", "v2"], deps),
@@ -1835,7 +1857,10 @@ describe("Step 7 CPMM active-window composition CLI (CL01–CL18)", () => {
     const cases: [string[], string][] = [
       [[SECRET], INVALID],
       [[`--${SECRET}`], INVALID],
-      [["--profile", "extended", ...ARGS()], "[CLI_INVALID_ARG] --profile must be v1, v2 or v3"],
+      [
+        ["--profile", "extended", ...ARGS()],
+        "[CLI_INVALID_ARG] --profile must be v1, v2, v3 or v4",
+      ],
       [["--help", "--live"], "[CLI_INVALID_ARG] --help cannot be combined with other options"],
       [["--help", "--help"], "[CLI_INVALID_ARG] --help may be given only once"],
       [
@@ -2914,8 +2939,8 @@ describe("Stage 4c CLI: --profile v3 and --security-dir (real CLI, synthetic tra
       runCpmmActiveWindowCli(["--verify", "x", "--profile", "v3"], harness({}).deps()),
     ).rejects.toThrow("--profile cannot be combined with --verify");
     await expect(
-      runCpmmActiveWindowCli([...ARGS(), "--profile", "v4"], harness({}).deps()),
-    ).rejects.toThrow("--profile must be v1, v2 or v3");
+      runCpmmActiveWindowCli([...ARGS(), "--profile", "v5"], harness({}).deps()),
+    ).rejects.toThrow("--profile must be v1, v2, v3 or v4");
     const existing = harness({});
     mkdirSync(path.join(existing.root, "data", "research", "cpmm-security", "aw-1-security"), {
       recursive: true,
@@ -3043,5 +3068,281 @@ describe("Stage 4c CLI: --profile v3 and --security-dir (real CLI, synthetic tra
       true,
     );
     rmSync(copy, { recursive: true, force: true });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// T3: the V4 profile in the CLI (T3-CLI)
+// ---------------------------------------------------------------------------------------------
+
+/** Built at runtime: a synthetic Solana Tracker key, never a real one. */
+const CLI_TRACKER_KEY = ["cli", "tracker", "key", "5555555555"].join("-");
+const ENV4 = Object.freeze({ ...ENV, SOLANA_TRACKER_API_KEY: CLI_TRACKER_KEY });
+let CLI_LP_MINT = "";
+/** [SYNTHETIC] the LP batch the V3/V4 evaluation accepts: pool (derived LP mint), vaults, LP mint. */
+const qualifiedSecurityRpc = (req: RpcRequest): Response | undefined => {
+  const keys = req.params[0];
+  if (req.method === "getMultipleAccounts" && Array.isArray(keys) && keys.length === 4) {
+    const pool = createAuthoritativeRaydiumCpmmBuffer({
+      authBump: CANONICAL_CPMM_AUTH_BUMP,
+      token0MintBase58: CANDIDATE,
+      token1MintBase58: WSOL_MINT,
+      mint0Decimals: 6,
+      mint1Decimals: 9,
+      status: 0,
+      creatorFeeOn: 0,
+      enableCreatorFee: false,
+      lpMintBase58: CLI_LP_MINT,
+      lpMintDecimals: 9,
+      lpSupply: 1_000_100n,
+    });
+    const lpMint = Buffer.alloc(82);
+    lpMint.set([1, 0, 0, 0], 0);
+    lpMint.set(new PublicKey(RAYDIUM_CPMM_AUTHORITY).toBytes(), 4);
+    lpMint.writeBigUInt64LE(50_000n, 36);
+    lpMint[44] = 9;
+    lpMint[45] = 1;
+    const account = (data: Buffer, owner: string) => ({
+      data: [data.toString("base64"), "base64"],
+      executable: false,
+      lamports: 2_039_280,
+      owner,
+      space: data.length,
+    });
+    return Response.json({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: {
+        context: { slot: S_C + 10 },
+        value: [
+          account(pool, RAYDIUM_CPMM_PROGRAM_ID),
+          account(ACCOUNTS[1]!.data, SPL_TOKEN_PROGRAM_ID),
+          account(ACCOUNTS[2]!.data, SPL_TOKEN_PROGRAM_ID),
+          account(lpMint, SPL_TOKEN_PROGRAM_ID),
+        ],
+      },
+    });
+  }
+  return securityRpc(req);
+};
+/** [SYNTHETIC] both providers answer; the report carries no label sharing a credential prefix. */
+const providers =
+  (o: { rug?: () => Response } = {}) =>
+  (url: string): Response | undefined => {
+    if (url === `${CPMM_RUGCHECK_ORIGIN}/v1/tokens/${CANDIDATE}/report`) {
+      return (
+        o.rug?.() ??
+        Response.json(
+          syntheticRugCheckReport({
+            mint: CANDIDATE,
+            risks: [{ name: "informational risk", level: "info" }],
+            topHolders: [
+              { address: "HOLDER_A", pct: 4 },
+              { address: "HOLDER_B", pct: 3 },
+              { address: "HOLDER_C", pct: 2 },
+            ],
+          }),
+        )
+      );
+    }
+    if (url === `${CPMM_SOLANA_TRACKER_ORIGIN}/tokens/${CANDIDATE}/bundlers`) {
+      return Response.json(syntheticSolanaTrackerBundlersPayload());
+    }
+    return undefined;
+  };
+
+describe("T3 CLI: --profile v4 (real CLI, synthetic transports, injected fetch)", () => {
+  beforeAll(async () => {
+    const [pda] = await PublicKey.findProgramAddress(
+      [Buffer.from(CPMM_LP_MINT_SEED_PINNED), new PublicKey(FIXTURE_CPMM_POOL_ADDRESS).toBytes()],
+      new PublicKey(RAYDIUM_CPMM_PROGRAM_ID),
+    );
+    CLI_LP_MINT = pda.toBase58();
+  });
+  const plan = async (profile: "v3" | "v4") => {
+    const h = harness({});
+    const r = await runCpmmActiveWindowCli([...ARGS(), "--profile", profile], h.deps());
+    expect(r.exitCode).toBe(X.OK);
+    expect(h.used).toEqual({ loadEnvironment: 0, fetch: 0, ws: 0 });
+    expect(readdirSync(h.root)).toEqual([]);
+    return { p: JSON.parse(h.lines.at(-1)!) as Doc, lines: h.lines };
+  };
+  const noKeyAnywhere = (h: Harness, extra: readonly string[]) => {
+    for (const line of [...h.lines, ...extra]) expect(line.includes(CLI_TRACKER_KEY)).toBe(false);
+    const walk = (dir: string): string[] =>
+      readdirSync(dir, { withFileTypes: true }).flatMap((d) =>
+        d.isDirectory() ? walk(path.join(dir, d.name)) : [path.join(dir, d.name)],
+      );
+    for (const file of walk(h.root)) {
+      expect(readFileSync(file, "utf8").includes(CLI_TRACKER_KEY), file).toBe(false);
+    }
+  };
+
+  it("T3-CLI plan: the v4 dry run shows the four lanes and 34 attempts; the v3 plan is unchanged", async () => {
+    const { p: p4, lines } = await plan("v4");
+    expect(lines.some((l) => l.includes(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4_LABEL))).toBe(
+      true,
+    );
+    expect(p4.profile.label).toBe(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4_LABEL);
+    expect(p4.profile.limits).toEqual(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4);
+    expect(p4.sessionBudget.attempts).toMatchObject({
+      ceiling: 34,
+      security: 2,
+      transactionsMax: 22,
+      otherLaneAttempts: 2,
+      lanes: {
+        SOLANA_RPC: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4.session.lanes.SOLANA_RPC,
+        RUGCHECK: { maxAttempts: 1, pacingMs: 5_000, maxResponseBytes: 4_194_304 },
+        SOLANA_TRACKER: { maxAttempts: 1, pacingMs: 5_000, maxResponseBytes: 1_048_576 },
+        DEXSCREENER: { maxAttempts: 0 },
+      },
+    });
+    // CL13 holds for v4 too: the plan names the reviewed origins, never prints a URL or host.
+    expect(p4.endpoints.rugCheck).toContain("CPMM_RUGCHECK_ORIGIN");
+    expect(p4.endpoints.solanaTracker).toContain("CPMM_SOLANA_TRACKER_ORIGIN");
+    expect(p4.endpoints.solanaTracker).toContain("SOLANA_TRACKER_API_KEY");
+    for (const origin of [CPMM_RUGCHECK_ORIGIN, CPMM_SOLANA_TRACKER_ORIGIN, "https://"])
+      expect(JSON.stringify(p4)).not.toContain(origin);
+    expect(JSON.stringify(p4.profile.changes)).toContain("32 -> 34");
+    expect(p4.outputs.security).toBe("data/research/cpmm-security/aw-1-security");
+    expect(p4.componentVersions.security).toEqual(CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_VERSIONS);
+    expect(p4.evidenceVersions).toMatchObject({ linkedObservationSchema: 5, decisionState: 2 });
+    const { p: p3 } = await plan("v3");
+    expect(p3.sessionBudget.attempts.otherLaneAttempts).toBe(0);
+    expect(p3.sessionBudget.attempts).not.toHaveProperty("lanes");
+    expect(p3.endpoints).not.toHaveProperty("rugCheck");
+    expect(JSON.stringify(p3.profile.changes)).not.toContain("RUGCHECK");
+    expect(CPMM_ACTIVE_WINDOW_CLI_USAGE).toContain("--profile v1|v2|v3|v4");
+  });
+
+  it("T3-CLI live: v4 needs SOLANA_TRACKER_API_KEY from the configuration; nothing is reached without it", async () => {
+    const h = harness({ ...ACTIVE, rpc: qualifiedSecurityRpc, provider: providers() });
+    await expect(
+      runCpmmActiveWindowCli([...ARGS(), "--profile", "v4", "--live"], h.deps()),
+    ).rejects.toThrow("[MISSING_CONFIGURATION] SOLANA_TRACKER_API_KEY is required");
+    expect(h.used).toEqual({ loadEnvironment: 1, fetch: 0, ws: 0 });
+    // A configured key of the wrong form is refused by the composition's setup (SETUP_REFUSED).
+    const bad = await live(
+      { ...ACTIVE, rpc: qualifiedSecurityRpc, provider: providers() },
+      { env: { ...ENV, SOLANA_TRACKER_API_KEY: "has space" } },
+      "v4",
+    );
+    expect(reportOf(bad.r)).toMatchObject({
+      outcome: "SETUP_REFUSED",
+      firstFailure: { code: "PROVIDER_CREDENTIAL_INVALID" },
+    });
+    expect(bad.h.calls).toHaveLength(0);
+    expect(bad.h.providerCalls).toHaveLength(0);
+    for (const line of bad.h.lines) expect(line.includes("has space")).toBe(false);
+  });
+
+  it("T3-CLI verify: a QUALIFIED v4 result prints the Gate 11 line; exit codes as V3; the key is nowhere", async () => {
+    const { h, r } = await live(
+      { ...ACTIVE, rpc: qualifiedSecurityRpc, provider: providers() },
+      { env: ENV4 },
+      "v4",
+    );
+    expect(r.exitCode).toBe(X.OK);
+    expect(reportOf(r)).toMatchObject({
+      outcome: "DECIDED_PAPER_FLOW_ELIGIBLE",
+      security: {
+        status: "PRESENT",
+        profileLabel: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4_LABEL,
+      },
+    });
+    expect(h.providerCalls.find((c) => c.url.includes("/bundlers"))!.headers).toEqual({
+      Accept: "application/json",
+      "x-api-key": CLI_TRACKER_KEY,
+    });
+    const withAnalysis = verifyDeps(h);
+    const full = await runCpmmActiveWindowCli(
+      [...verifyArgs(h, r), "--analysis-credentials"],
+      withAnalysis.deps,
+    );
+    expect(full.exitCode).toBe(X.OK);
+    const rep = reportOf(full);
+    expect(rep.qualification).toMatchObject({
+      status: "QUALIFIED",
+      primaryClass: null,
+      reasons: [],
+      gate11Inputs: {
+        source: "RECOMPUTED_FROM_SEALED_EVIDENCE_AT_D",
+        candidateMint: CANDIDATE,
+        hasDangerRisk: false,
+        top10HolderPct: 0.09,
+        holdersCount: 450,
+        bundlerPct: 0.02,
+        thresholdsApplied: false,
+        strategyGateAdmitted: false,
+      },
+    });
+    expect(Object.values(rep.flags as Doc).every((x) => x === false)).toBe(true);
+    const gate = withAnalysis.lines.filter((l) => l.startsWith("[VERIFY] Gate 11 inputs:"));
+    expect(gate).toHaveLength(1);
+    expect(gate[0]).toContain("holdersCount 450");
+    expect(gate[0]).toContain("no threshold applied; not admitted");
+    expect(withAnalysis.used).toEqual({ loadEnvironment: 1, fetch: 0, ws: 0 });
+    // Without analysis credentials: limited (2), NOT_EVALUABLE, no Gate 11 line.
+    const limited = verifyDeps(h);
+    const lim = await runCpmmActiveWindowCli(verifyArgs(h, r), limited.deps);
+    expect(lim.exitCode).toBe(X.EVIDENCE_LIMITED);
+    expect(reportOf(lim).qualification).toMatchObject({
+      status: "NOT_EVALUABLE",
+      gate11Inputs: null,
+    });
+    expect(limited.lines.some((l) => l.startsWith("[VERIFY] Gate 11 inputs:"))).toBe(false);
+    noKeyAnywhere(h, [...withAnalysis.lines, ...limited.lines]);
+  });
+
+  it("T3-CLI not qualified and no decision: no Gate 11 line; stop diagnostics from recorded fields only", async () => {
+    // The LP batch answered with a JSON-RPC error: NOT_QUALIFIED, gate11Inputs null.
+    const nq = await live(
+      { ...ACTIVE, rpc: securityRpc, provider: providers() },
+      { env: ENV4 },
+      "v4",
+    );
+    expect(nq.r.exitCode).toBe(X.OK);
+    const v = verifyDeps(nq.h);
+    const verified = await runCpmmActiveWindowCli(
+      [...verifyArgs(nq.h, nq.r), "--analysis-credentials"],
+      v.deps,
+    );
+    expect(verified.exitCode).toBe(X.OK);
+    expect(reportOf(verified).qualification).toMatchObject({
+      status: "NOT_QUALIFIED",
+      reasons: ["EVIDENCE_UNUSABLE:LP_BATCH:JSON_RPC_ERROR"],
+      gate11Inputs: null,
+    });
+    expect(v.lines.some((l) => l.startsWith("[VERIFY] Gate 11 inputs:"))).toBe(false);
+    // A RugCheck 429 before capture: no decision; exit as any pre-decision outcome.
+    const stopped = await live(
+      {
+        ...ACTIVE,
+        rpc: qualifiedSecurityRpc,
+        provider: providers({ rug: () => new Response("slow down", { status: 429 }) }),
+      },
+      { env: ENV4 },
+      "v4",
+    );
+    expect(stopped.r.exitCode).toBe(X.PARTIAL_OR_RUN_FAILED);
+    const rep = reportOf(stopped.r);
+    expect(rep.runtime.decisionCaptured).toBe(false);
+    expect(rep.runtime.run).toMatchObject({
+      status: "FAILED",
+      firstFailure: { stage: "OBSERVATION", code: "SESSION_STOPPED" },
+      sessionStopReason: "HTTP_429_RECEIVED",
+    });
+    expect(rep.security).toMatchObject({ status: "ABSENT", reason: "DECISION_NOT_CAPTURED" });
+    expect(rep.verifiedAfterCapture).toMatchObject({ decisionTimeMs: null });
+    expect(stopped.h.lines.some((l) => l.includes("session stop: HTTP_429_RECEIVED"))).toBe(true);
+    // No Stage 4a code, metric or Q provider reason is produced or inferred.
+    for (const line of stopped.h.lines) {
+      expect(
+        /COMPLETED_AFTER_DECISION|REQUIRED_FIELD_MISSING|MISSING_REQUIRED_EVIDENCE|rugScore|bundlerPct/.test(
+          line,
+        ),
+      ).toBe(false);
+    }
+    noKeyAnywhere(stopped.h, []);
   });
 });

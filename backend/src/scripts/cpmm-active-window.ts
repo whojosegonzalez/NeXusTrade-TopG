@@ -51,6 +51,8 @@ import {
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2_LABEL,
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3,
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4_LABEL,
   CPMM_ACTIVE_WINDOW_SECURITY_CONSTANTS,
   checkCpmmActiveWindowProfile,
   runCpmmActiveWindowComposition,
@@ -155,8 +157,8 @@ export const CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_SOURCES: Readonly<Record<stri
   });
 
 export const CPMM_ACTIVE_WINDOW_CLI_USAGE = [
-  "Usage: cpmm-active-window --help [--profile v1|v2|v3]",
-  "     | cpmm-active-window --pool <address> --mint <address> --run-id <id> [--profile v1|v2|v3] [--live]",
+  "Usage: cpmm-active-window --help [--profile v1|v2|v3|v4]",
+  "     | cpmm-active-window --pool <address> --mint <address> --run-id <id> [--profile v1|v2|v3|v4] [--live]",
   "     | cpmm-active-window --verify <result-dir> [--acquisition-dir <dir>] [--bootstrap-dir <dir>]",
   "                          [--enumeration-dir <dir>] [--observation-dir <dir>] [--security-dir <dir>]",
   "                          [--analysis-credentials]",
@@ -167,12 +169,15 @@ export const CPMM_ACTIVE_WINDOW_CLI_USAGE = [
   "                       Without --live: dry run (plan and complete limits only; nothing written).",
   "  --profile v1|v2|v3   Default v1 (unqueued); v2 opts into the bounded queue; v3 is v2 plus the",
   "                       LP batch and mint account (two attempts) and a sealed security bundle.",
-  "                       Linked observation schema / decision state: v1 4/1, v2 5/2, v3 5/2.",
+  "                       v4 is v3 plus one RugCheck report and one Solana Tracker bundlers request",
+  "                       (34 attempts) and the T3 requirement policy (security evidence schema 2).",
+  "                       Linked observation schema / decision state: v1 4/1, v2 5/2, v3 5/2, v4 5/2.",
   "  --live               One composition under the proposed profile. Requires explicit",
-  "                       SOLANA_RPC_URL (https) and SOLANA_WS_URL (wss). Not operator approval.",
+  "                       SOLANA_RPC_URL (https) and SOLANA_WS_URL (wss); v4 also needs",
+  "                       SOLANA_TRACKER_API_KEY (never printed). Not operator approval.",
   "  --verify <dir>       Verify a sealed result bundle read-only against the source directories",
   "                       given (each present role needs its directory; nothing written).",
-  "                       A v3 result's security role needs --security-dir.",
+  "                       A v3 or v4 result's security role needs --security-dir.",
   "  --analysis-credentials  With --verify only: read SOLANA_RPC_URL from the configuration so the",
   "                       transaction analysis can be reproduced. No request is made.",
   "Exit codes: 0 verified decided result (eligible or policy-refused) or informational,",
@@ -211,7 +216,7 @@ export interface CpmmActiveWindowCliResult {
 // Plan
 // ---------------------------------------------------------------------------------------------
 
-type Profile = "v1" | "v2" | "v3";
+type Profile = "v1" | "v2" | "v3" | "v4";
 const PROFILES = {
   v1: {
     label: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_LABEL,
@@ -231,7 +236,20 @@ const PROFILES = {
     observationSchema: CPMM_QUEUE_CAPABLE_EVIDENCE_SCHEMA_VERSION,
     decisionState: 2,
   },
+  v4: {
+    label: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4_LABEL,
+    limits: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4,
+    observationSchema: CPMM_QUEUE_CAPABLE_EVIDENCE_SCHEMA_VERSION,
+    decisionState: 2,
+  },
 } as const;
+/** Profiles with security retrieval (V3 and V4); V4 adds the provider lanes (T3 §4). */
+const withSecurity = (p: Profile | undefined) => p === "v3" || p === "v4";
+
+/** T3 §4.3: the configuration name the V4 entry point reads the Solana Tracker key from. */
+export const CPMM_ACTIVE_WINDOW_PROVIDER_KEY_ERRORS = Object.freeze({
+  missing: "[MISSING_CONFIGURATION] SOLANA_TRACKER_API_KEY is required for --profile v4 --live",
+});
 
 export function buildCpmmActiveWindowPlan(input: {
   readonly mode: "HELP" | "DRY_RUN" | "LIVE";
@@ -241,7 +259,8 @@ export function buildCpmmActiveWindowPlan(input: {
   readonly profile?: Profile;
 }) {
   const selected = PROFILES[input.profile ?? "v1"];
-  const v3 = input.profile === "v3";
+  const v3 = withSecurity(input.profile);
+  const v4 = input.profile === "v4";
   const L = selected.limits;
   const C = CPMM_ACTIVE_WINDOW_CONSTANTS;
   const H = CPMM_RUN_COMPOSITION_LIMITS;
@@ -279,6 +298,13 @@ export function buildCpmmActiveWindowPlan(input: {
               `security: LP batch then mint account after the enumeration, cancelled at D; settle wait ${CPMM_ACTIVE_WINDOW_SECURITY_CONSTANTS.settleMs} ms; sealed and verified as of D`,
             ]
           : []),
+        ...(v4
+          ? [
+              "session.maxHttpAttempts 32 -> 34: RUGCHECK 1 attempt (5000 ms, 4194304 bytes) and SOLANA_TRACKER 1 attempt (5000 ms, 1048576 bytes); DEXSCREENER 0",
+              "providers: one RugCheck report and one Solana Tracker bundlers request, dispatched with the LP batch and mint account, never retried",
+              "requirement policy CPMM_T3_REQUIREMENT_POLICY_V1 (security evidence schema 2); Gate 11 inputs reported on QUALIFIED only, never applied",
+            ]
+          : []),
       ],
     },
     evidenceVersions: {
@@ -293,6 +319,14 @@ export function buildCpmmActiveWindowPlan(input: {
       rpc: "SOLANA_RPC_URL: required for --live, explicitly configured, https (configuration; never printed)",
       stream:
         "SOLANA_WS_URL: required for --live, explicitly configured, wss; never derived (configuration; never printed)",
+      ...(v4
+        ? {
+            rugCheck:
+              "RugCheck token report for the target mint: the reviewed fixed origin CPMM_RUGCHECK_ORIGIN (not configurable; no credential)",
+            solanaTracker:
+              "Solana Tracker bundlers for the target mint: the reviewed fixed origin CPMM_SOLANA_TRACKER_ORIGIN (not configurable); SOLANA_TRACKER_API_KEY: required for --live (configuration; never printed or recorded)",
+          }
+        : {}),
     },
     sessionBudget: {
       description:
@@ -316,7 +350,19 @@ export function buildCpmmActiveWindowPlan(input: {
         sharedBudgetReset: false,
         retries: 0,
         lane: "SOLANA_RPC",
-        otherLaneAttempts: 0,
+        otherLaneAttempts: v4
+          ? L.session.lanes.RUGCHECK.maxAttempts + L.session.lanes.SOLANA_TRACKER.maxAttempts
+          : 0,
+        ...(v4
+          ? {
+              lanes: {
+                SOLANA_RPC: { ...L.session.lanes.SOLANA_RPC },
+                RUGCHECK: { ...L.session.lanes.RUGCHECK },
+                SOLANA_TRACKER: { ...L.session.lanes.SOLANA_TRACKER },
+                DEXSCREENER: { ...L.session.lanes.DEXSCREENER },
+              },
+            }
+          : {}),
         pacingMs: L.session.lanes.SOLANA_RPC.pacingMs,
         perRequestTimeoutMs: L.session.requestTimeoutMs,
       },
@@ -460,8 +506,8 @@ function parseCli(rawArgs: readonly string[]): Parsed {
     if (v === "") throw cliError(`--${k} needs a value`);
   }
   const profile = values.profile ?? "v1";
-  if (profile !== "v1" && profile !== "v2" && profile !== "v3") {
-    throw cliError("--profile must be v1, v2 or v3");
+  if (profile !== "v1" && profile !== "v2" && profile !== "v3" && profile !== "v4") {
+    throw cliError("--profile must be v1, v2, v3 or v4");
   }
   if (values.help === true) {
     if ([...seen].some((k) => k !== "help" && k !== "profile"))
@@ -665,7 +711,8 @@ export function cpmmActiveWindowVerifyReport(
               (security.stage4b?.scoped as Record<string, unknown> | undefined) ?? NOT_AVAILABLE,
           },
         }),
-    // Q: version 3 results only; computed on verification, never sealed, never QUALIFIED.
+    // Q: version 3 and 4 results only; computed on verification, never sealed. Version 4 (T3
+    // §3.3) adds gate11Inputs, null unless QUALIFIED; version 3 output is unchanged.
     ...(qualification === null
       ? {}
       : {
@@ -673,6 +720,12 @@ export function cpmmActiveWindowVerifyReport(
             status: qualification.status,
             primaryClass: qualification.primaryClass,
             reasons: [...qualification.reasons],
+            ...(qualification.gate11Inputs === undefined
+              ? {}
+              : {
+                  gate11Inputs:
+                    qualification.gate11Inputs === null ? null : { ...qualification.gate11Inputs },
+                }),
           },
         }),
     eligibilityBasis: "VERIFIED_AFTER_CAPTURE",
@@ -861,6 +914,12 @@ async function runVerify(
     log(
       `[VERIFY] Qualification: ${v.qualification.status}; class: ${v.qualification.primaryClass ?? "none"}; reasons: ${v.qualification.reasons.length ? v.qualification.reasons.join(", ") : "none"} (computed on verification; never sealed)`,
     );
+    const g = v.qualification.gate11Inputs;
+    if (v.qualification.status === "QUALIFIED" && g !== undefined && g !== null) {
+      log(
+        `[VERIFY] Gate 11 inputs: rugScore ${g.rugScore}; hasDangerRisk ${g.hasDangerRisk}; top10HolderPct ${g.top10HolderPct}; holdersCount ${g.holdersCount}; bundlerPct ${g.bundlerPct} (${g.bundlerProvenance}, ${g.bundlerMetric}); D ${g.decisionTimeMs}; recomputed from sealed evidence; no threshold applied; not admitted`,
+      );
+    }
   }
   log(
     `[VERIFY] RUNTIME OBSERVATION: ${NOT_EXPOSED_BY_VERIFIER} (lifecycle, absence reasons, run status)`,
@@ -896,10 +955,20 @@ async function runLive(
 ): Promise<CpmmActiveWindowCliResult> {
   const D = CPMM_OBSERVATION_DEPENDENCY_ERRORS;
   const profile = PROFILES[parsed.profile];
-  const securityRetrieval = parsed.profile === "v3";
-  const profileCodes = checkCpmmActiveWindowProfile(profile.limits, securityRetrieval);
+  const securityRetrieval = withSecurity(parsed.profile);
+  const providers = parsed.profile === "v4";
+  const profileCodes = checkCpmmActiveWindowProfile(profile.limits, securityRetrieval, providers);
   if (profileCodes.length > 0) throw refusal(`[PROFILE_REFUSED] ${profileCodes.join(", ")}`);
   const env = await readConfiguration(deps);
+  // T3 §4.3: V4 only; the composition validates the key's form after the origins are checked.
+  let solanaTrackerApiKey: string | null = null;
+  if (providers) {
+    const key = env.SOLANA_TRACKER_API_KEY;
+    if (typeof key !== "string" || key === "") {
+      throw refusal(CPMM_ACTIVE_WINDOW_PROVIDER_KEY_ERRORS.missing);
+    }
+    solanaTrackerApiKey = key;
+  }
   const { resolveSolanaEndpoints, SOLANA_ENDPOINT_ERRORS } =
     await import("./paper-single-candidate-diagnostic.js");
   const endpoints = resolveSolanaEndpoints(env);
@@ -983,6 +1052,7 @@ async function runLive(
               },
             }
           : {}),
+        ...(solanaTrackerApiKey === null ? {} : { providerCredentials: { solanaTrackerApiKey } }),
       });
     }
   } finally {
@@ -1071,7 +1141,7 @@ export async function runCpmmActiveWindowCli(
     enumeration: [...CPMM_HISTORY_EVIDENCE_ROOT_SEGMENTS, `${runId}-enumeration`].join("/"),
     observation: [...CPMM_EVIDENCE_ROOT_SEGMENTS, runId].join("/"),
     result: [...CPMM_ACTIVE_WINDOW_RESULT_ROOT_SEGMENTS, runId].join("/"),
-    ...(profile === "v3"
+    ...(withSecurity(profile)
       ? { security: [...CPMM_SECURITY_EVIDENCE_ROOT_SEGMENTS, `${runId}-security`].join("/") }
       : {}),
   });

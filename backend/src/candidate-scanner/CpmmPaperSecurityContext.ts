@@ -12,8 +12,12 @@
  *   A part that fails the timing and causality rules (§6.2) is withheld and reported with its code.
  *   Parts that pass are copied and given to the accepted `evaluatePaperCandidateSecurityContext`
  *   (no `lp`); no validation is reimplemented. Its `lp` field is discarded.
- * - Aggregate scope is LP and mint authorities only. `securityRequirementsComplete` is literal
- *   `false`: whether RugCheck and the bundler proxy are required for CPMM is undecided (T3).
+ * - Aggregate scope is LP and mint authorities only. Without a requirement policy (V3)
+ *   `securityRequirementsComplete` is literal `false` and both provider requirements `UNDECIDED`.
+ *   With `CPMM_T3_REQUIREMENT_POLICY_V1` (V4, `cpmm-t3-provider-requirements-step7-contract.md`)
+ *   both providers are required with their Gate 11 fields, completion is bound to the capture
+ *   ledger (`completedAtCapture`), and the aggregate reports `requirementCodes`. Thresholds are
+ *   never applied here.
  *
  * Ownership: the accepted context returns nested objects it does not freeze. Its result is copied
  * (`structuredClone`) and deep-frozen before use, so every value this module returns, and the
@@ -58,6 +62,64 @@ export interface CpmmComponentTiming {
   readonly dispatchedAtMs: number;
   /** Response completion; must be at or before `D`. */
   readonly completedAtMs: number;
+  /**
+   * T3 §7.2 (requirement policy only): `true` when the capture ledger read at `D` already showed
+   * this request complete. Anything else is `COMPLETED_AFTER_DECISION`, whatever `completedAtMs`
+   * says. Ignored without a requirement policy.
+   */
+  readonly completedAtCapture?: boolean;
+}
+
+/**
+ * T3 §11.2: the one recognized requirement policy. Given to Stage 4a by the V4 composition only;
+ * recognized by canonical JSON (sorted keys, arrays in the listed order), never by reference.
+ */
+export const CPMM_T3_REQUIREMENT_POLICY_V1 = Object.freeze({
+  id: "CPMM_T3_REQUIREMENT_POLICY_V1",
+  rugCheck: "REQUIRED",
+  bundler: "REQUIRED",
+  rugCheckFields: Object.freeze(["holdersCount", "hasDangerRisk", "rugScore", "top10HolderPct"]),
+  bundlerFields: Object.freeze(["bundlerPct"]),
+  thresholds: "STRATEGY_INTEGRATION",
+} as const);
+export type CpmmT3RequirementPolicy = typeof CPMM_T3_REQUIREMENT_POLICY_V1;
+
+function canonicalPolicyJson(value: unknown, depth = 0): string | null {
+  if (depth > 4) return null;
+  if (value === null || typeof value === "string" || typeof value === "boolean") {
+    return JSON.stringify(value);
+  }
+  if (typeof value === "number") return Number.isFinite(value) ? JSON.stringify(value) : null;
+  if (Array.isArray(value)) {
+    const parts: string[] = [];
+    for (const item of value) {
+      const part = canonicalPolicyJson(item, depth + 1);
+      if (part === null) return null;
+      parts.push(part);
+    }
+    return `[${parts.join(",")}]`;
+  }
+  const proto: unknown = typeof value === "object" ? Object.getPrototypeOf(value) : undefined;
+  if (typeof value === "object" && (proto === Object.prototype || proto === null)) {
+    const parts: string[] = [];
+    for (const key of Object.keys(value).sort()) {
+      const part = canonicalPolicyJson((value as Record<string, unknown>)[key], depth + 1);
+      if (part === null) return null;
+      parts.push(`${JSON.stringify(key)}:${part}`);
+    }
+    return `{${parts.join(",")}}`;
+  }
+  return null;
+}
+const POLICY_JSON = canonicalPolicyJson(CPMM_T3_REQUIREMENT_POLICY_V1);
+
+/** True only for a value whose canonical JSON equals `CPMM_T3_REQUIREMENT_POLICY_V1`'s. */
+export function isCpmmT3RequirementPolicy(value: unknown): boolean {
+  try {
+    return canonicalPolicyJson(value) === POLICY_JSON;
+  } catch {
+    return false;
+  }
 }
 
 export interface CpmmTimedEvidence<T> {
@@ -68,6 +130,11 @@ export interface CpmmTimedEvidence<T> {
 export interface CpmmPaperSecurityEvidence {
   /** Raw LP batch only; evaluated here at this context's target, `D` and slot floor. */
   readonly lp?: CpmmLpRawEvidence | null;
+  /**
+   * T3 §7.2 (requirement policy only): the LP batch's `completedAtCapture`, kept beside the raw LP
+   * evidence because the LP evaluator's input is not a timing wrapper. Ignored without a policy.
+   */
+  readonly lpCompletedAtCapture?: boolean;
   readonly mintAccount?: CpmmTimedEvidence<PaperMintAccountEvidence> | null;
   readonly rugCheck?: CpmmTimedEvidence<PaperProviderResponseEvidence> | null;
   readonly bundler?: CpmmTimedEvidence<PaperProviderResponseEvidence> | null;
@@ -79,9 +146,18 @@ export interface CpmmPaperSecurityParams {
   readonly decisionTimeMs: number;
   readonly minimumContextSlot: number;
   readonly evidence: CpmmPaperSecurityEvidence;
+  /**
+   * T3: when supplied it must be `CPMM_T3_REQUIREMENT_POLICY_V1` (canonical JSON), otherwise
+   * nothing is evaluated (`REQUIREMENT_POLICY_UNRECOGNIZED`). Omitted: today's behavior, byte for
+   * byte.
+   */
+  readonly requirementPolicy?: unknown;
 }
 
-export type CpmmPaperSecurityStatus = "EVALUATED" | CpmmEvaluationInputCode;
+export type CpmmPaperSecurityStatus =
+  | "EVALUATED"
+  | CpmmEvaluationInputCode
+  | "REQUIREMENT_POLICY_UNRECOGNIZED";
 
 /** Wrapper refusals for a token-level component (§6.2), in rule order after presence. */
 export type CpmmComponentTimingCode =
@@ -162,7 +238,8 @@ export type CpmmContextFailureCode =
   | "ACCEPTED_CONTEXT_INCONSISTENT"
   | "ACCEPTED_CONTEXT_NOT_COPYABLE";
 
-export interface CpmmPaperSecurityAggregate {
+/** Without a requirement policy (V3): literal `UNDECIDED` and `false`, exactly as before T3. */
+export interface CpmmPaperSecurityUndecidedAggregate {
   readonly scope: typeof CPMM_PAPER_SECURITY_SCOPE;
   /** LP QUALIFIED, mint SPL Token, both authorities DISABLED, all fresh and causal at `D`. Nothing more. */
   readonly lpAndAuthoritiesSatisfied: boolean;
@@ -174,6 +251,24 @@ export interface CpmmPaperSecurityAggregate {
     "BUNDLER_REQUIREMENT_UNDECIDED",
   ];
 }
+
+/** With `CPMM_T3_REQUIREMENT_POLICY_V1` (V4): evidence requirements only, never thresholds. */
+export interface CpmmPaperSecurityPolicyAggregate {
+  readonly scope: typeof CPMM_PAPER_SECURITY_SCOPE;
+  readonly lpAndAuthoritiesSatisfied: boolean;
+  readonly rugCheckRequirement: "REQUIRED";
+  readonly bundlerRequirement: "REQUIRED";
+  /** `lpAndAuthoritiesSatisfied && requirementCodes.length === 0`. */
+  readonly securityRequirementsComplete: boolean;
+  readonly outstanding: readonly [];
+  readonly policy: CpmmT3RequirementPolicy;
+  /** `REQUIRED_COMPONENT_UNAVAILABLE:<component>` or `REQUIRED_FIELD_MISSING:<component>:<field>`. */
+  readonly requirementCodes: readonly string[];
+}
+
+export type CpmmPaperSecurityAggregate =
+  | CpmmPaperSecurityUndecidedAggregate
+  | CpmmPaperSecurityPolicyAggregate;
 
 export interface CpmmPaperSecurityResult {
   readonly status: CpmmPaperSecurityStatus;
@@ -230,7 +325,11 @@ type TimedOutcome<T> =
  * §6.2 for one token-level component. Reads each caller field once and returns an owned deep copy
  * of the evidence, so nothing the caller changes later reaches the accepted context.
  */
-function checkTimedComponent<T>(component: unknown, decisionTimeMs: number): TimedOutcome<T> {
+function checkTimedComponent<T>(
+  component: unknown,
+  decisionTimeMs: number,
+  captureBound = false,
+): TimedOutcome<T> {
   if (!isPlainObject(component)) return { ok: false, code: "EVIDENCE_MISSING" };
   const evidence: unknown = component.evidence;
   const timing: unknown = component.timing;
@@ -238,6 +337,7 @@ function checkTimedComponent<T>(component: unknown, decisionTimeMs: number): Tim
   if (!isPlainObject(timing)) return { ok: false, code: "COMPLETION_TIME_MISSING" };
   const dispatchedAtMs: unknown = timing.dispatchedAtMs;
   const completedAtMs: unknown = timing.completedAtMs;
+  const completedAtCapture: unknown = timing.completedAtCapture;
   if (completedAtMs === undefined || completedAtMs === null) {
     return { ok: false, code: "COMPLETION_TIME_MISSING" };
   }
@@ -258,6 +358,10 @@ function checkTimedComponent<T>(component: unknown, decisionTimeMs: number): Tim
   const retrievalAgeMs = decisionTimeMs - dispatchedAtMs;
   if (retrievalAgeMs < 0) return { ok: false, code: "FUTURE_DATED_EVIDENCE" };
   if (completedAtMs > decisionTimeMs) return { ok: false, code: "COMPLETED_AFTER_DECISION" };
+  // T3 §7.2: pending in the capture ledger is not complete by D, even at completedAtMs === D.
+  if (captureBound && completedAtCapture !== true) {
+    return { ok: false, code: "COMPLETED_AFTER_DECISION" };
+  }
   if (retrievalAgeMs > PAPER_SECURITY_CONTEXT_POLICY.maxEvidenceAgeMs) {
     return { ok: false, code: "STALE_RETRIEVAL_EVIDENCE" };
   }
@@ -432,7 +536,7 @@ function bundlerPart(
   });
 }
 
-function aggregate(lpAndAuthoritiesSatisfied: boolean): CpmmPaperSecurityAggregate {
+function aggregate(lpAndAuthoritiesSatisfied: boolean): CpmmPaperSecurityUndecidedAggregate {
   return Object.freeze({
     scope: CPMM_PAPER_SECURITY_SCOPE,
     lpAndAuthoritiesSatisfied,
@@ -440,6 +544,61 @@ function aggregate(lpAndAuthoritiesSatisfied: boolean): CpmmPaperSecurityAggrega
     bundlerRequirement: "UNDECIDED",
     securityRequirementsComplete: false,
     outstanding: OUTSTANDING,
+  });
+}
+
+const isFiniteNumber = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+/** T3 §2.1 and §2.2: the forms Gate 11's final path accepts. */
+const REQUIRED_FORMS: Readonly<Record<string, (v: unknown) => boolean>> = Object.freeze({
+  rugScore: (v) => isFiniteNumber(v) && v >= 0,
+  hasDangerRisk: (v) => typeof v === "boolean",
+  top10HolderPct: (v) => isFiniteNumber(v) && v >= 0 && v <= 1,
+  holdersCount: (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0,
+  bundlerPct: (v) => isFiniteNumber(v) && v >= 0 && v <= 1,
+});
+
+/** T3 §2.3: the requirement codes, in policy order; empty when every requirement holds. */
+function requirementCodes(
+  rugCheck: CpmmRugCheckComponentResult,
+  bundler: CpmmBundlerComponentResult,
+): string[] {
+  const codes: string[] = [];
+  if (!rugCheck.available || rugCheck.metrics === null) {
+    codes.push("REQUIRED_COMPONENT_UNAVAILABLE:RUGCHECK");
+  } else {
+    const metrics = rugCheck.metrics as Readonly<Record<string, unknown>>;
+    for (const field of CPMM_T3_REQUIREMENT_POLICY_V1.rugCheckFields) {
+      if (!REQUIRED_FORMS[field]!(metrics[field])) {
+        codes.push(`REQUIRED_FIELD_MISSING:RUGCHECK:${field}`);
+      }
+    }
+  }
+  if (!bundler.available) {
+    codes.push("REQUIRED_COMPONENT_UNAVAILABLE:BUNDLER");
+  } else {
+    const values: Readonly<Record<string, unknown>> = { bundlerPct: bundler.bundlerPct };
+    for (const field of CPMM_T3_REQUIREMENT_POLICY_V1.bundlerFields) {
+      if (!REQUIRED_FORMS[field]!(values[field])) {
+        codes.push(`REQUIRED_FIELD_MISSING:BUNDLER:${field}`);
+      }
+    }
+  }
+  return codes;
+}
+
+function policyAggregate(
+  lpAndAuthoritiesSatisfied: boolean,
+  codes: readonly string[],
+): CpmmPaperSecurityPolicyAggregate {
+  return Object.freeze({
+    scope: CPMM_PAPER_SECURITY_SCOPE,
+    lpAndAuthoritiesSatisfied,
+    rugCheckRequirement: "REQUIRED",
+    bundlerRequirement: "REQUIRED",
+    securityRequirementsComplete: lpAndAuthoritiesSatisfied && codes.length === 0,
+    outstanding: Object.freeze([]) as readonly [],
+    policy: CPMM_T3_REQUIREMENT_POLICY_V1,
+    requirementCodes: Object.freeze([...codes]),
   });
 }
 
@@ -474,6 +633,10 @@ export async function evaluateCpmmPaperSecurityContext(
   const decisionTimeSupplied: unknown = p.decisionTimeMs;
   const minimumSlotSupplied: unknown = p.minimumContextSlot;
   const evidenceSupplied: unknown = p.evidence;
+  const policySupplied: unknown = p.requirementPolicy;
+  // T3: an absent policy keeps today's behavior; a present one must be the recognized constant.
+  const withPolicy = policySupplied !== undefined;
+  const policyRecognized = withPolicy && isCpmmT3RequirementPolicy(policySupplied);
   const targetRecord = isPlainObject(targetSupplied) ? targetSupplied : {};
   const inputs = checkCpmmEvaluationInputs(
     executionContext,
@@ -490,15 +653,27 @@ export async function evaluateCpmmPaperSecurityContext(
     evidenceBoundary: Object.freeze({ strategyGateAdmitted: false as const }),
   };
 
-  if (!inputs.ok) {
+  if (!inputs.ok || (withPolicy && !policyRecognized)) {
+    const rugCheckRefused = rugCheckPart(
+      { ok: false, code: "EVIDENCE_MISSING" },
+      null,
+      "NOT_EVALUATED",
+    );
+    const bundlerRefused = bundlerPart(
+      { ok: false, code: "EVIDENCE_MISSING" },
+      null,
+      "NOT_EVALUATED",
+    );
     const result: CpmmPaperSecurityResult = deepFreeze({
-      status: inputs.code,
+      status: !inputs.ok ? inputs.code : "REQUIREMENT_POLICY_UNRECOGNIZED",
       ...base,
       lp: lpComponent(null, "NOT_EVALUATED", null),
       ...unavailableMintParts("NOT_EVALUATED"),
-      rugCheck: rugCheckPart({ ok: false, code: "EVIDENCE_MISSING" }, null, "NOT_EVALUATED"),
-      bundler: bundlerPart({ ok: false, code: "EVIDENCE_MISSING" }, null, "NOT_EVALUATED"),
-      aggregate: aggregate(false),
+      rugCheck: rugCheckRefused,
+      bundler: bundlerRefused,
+      aggregate: policyRecognized
+        ? policyAggregate(false, requirementCodes(rugCheckRefused, bundlerRefused))
+        : aggregate(false),
     });
     genuineContexts.set(result, { lpResult: null, accepted: null });
     return result;
@@ -514,11 +689,15 @@ export async function evaluateCpmmPaperSecurityContext(
   const mintSupplied: unknown = evidence.mintAccount;
   const rugCheckSupplied: unknown = evidence.rugCheck;
   const bundlerSupplied: unknown = evidence.bundler;
+  const lpCompletedAtCapture: unknown = evidence.lpCompletedAtCapture;
+  // T3 §7.2: with the policy, an LP batch pending in the capture ledger is not complete by D and
+  // is not evaluated.
+  const lpPendingAtCapture = policyRecognized && lpCompletedAtCapture !== true;
 
   // LP: the evaluator snapshots its input synchronously when called, before any await here.
   const lpClass = classifyLpInput(lpSupplied);
   const lpPromise: Promise<CpmmLpEvidenceResult> | null =
-    lpClass === "RAW"
+    lpClass === "RAW" && !lpPendingAtCapture
       ? evaluateRaydiumCpmmLpEvidence({
           executionContext: "PAPER_SIMULATION",
           target,
@@ -529,14 +708,20 @@ export async function evaluateCpmmPaperSecurityContext(
       : null;
 
   // Token-level parts: §6.2 and owned copies, before any await.
-  const mint = checkTimedComponent<PaperMintAccountEvidence>(mintSupplied, decisionTimeMs);
+  const mint = checkTimedComponent<PaperMintAccountEvidence>(
+    mintSupplied,
+    decisionTimeMs,
+    policyRecognized,
+  );
   const rugCheck = checkTimedComponent<PaperProviderResponseEvidence>(
     rugCheckSupplied,
     decisionTimeMs,
+    policyRecognized,
   );
   const bundler = checkTimedComponent<PaperProviderResponseEvidence>(
     bundlerSupplied,
     decisionTimeMs,
+    policyRecognized,
   );
   const acceptedEvidence: PaperCandidateSecurityEvidence = {
     ...(mint.ok ? { mintAccount: mint.evidence } : {}),
@@ -573,11 +758,11 @@ export async function evaluateCpmmPaperSecurityContext(
     accepted = ownedAccepted;
   }
 
-  const lp = lpComponent(lpResult, lpClass === "RAW" ? null : lpClass, {
-    target,
-    decisionTimeMs,
-    minimumContextSlot,
-  });
+  const lp = lpComponent(
+    lpResult,
+    lpClass !== "RAW" ? lpClass : lpPendingAtCapture ? "COMPLETED_AFTER_DECISION" : null,
+    { target, decisionTimeMs, minimumContextSlot },
+  );
   const mintResult =
     !mint.ok || accepted === null
       ? unavailableMintParts(!mint.ok ? mint.code : (contextFailure ?? "NOT_EVALUATED"))
@@ -589,14 +774,18 @@ export async function evaluateCpmmPaperSecurityContext(
     mintResult.mintAuthority.passed &&
     mintResult.freezeAuthority.passed;
 
+  const rugCheckResult = rugCheckPart(rugCheck, accepted?.rugCheck ?? null, contextFailure);
+  const bundlerResult = bundlerPart(bundler, accepted?.bundler ?? null, contextFailure);
   const result: CpmmPaperSecurityResult = deepFreeze({
     status: "EVALUATED",
     ...base,
     lp,
     ...mintResult,
-    rugCheck: rugCheckPart(rugCheck, accepted?.rugCheck ?? null, contextFailure),
-    bundler: bundlerPart(bundler, accepted?.bundler ?? null, contextFailure),
-    aggregate: aggregate(lpAndAuthoritiesSatisfied),
+    rugCheck: rugCheckResult,
+    bundler: bundlerResult,
+    aggregate: policyRecognized
+      ? policyAggregate(lpAndAuthoritiesSatisfied, requirementCodes(rugCheckResult, bundlerResult))
+      : aggregate(lpAndAuthoritiesSatisfied),
   });
   genuineContexts.set(result, { lpResult: lp.result, accepted });
   return result;

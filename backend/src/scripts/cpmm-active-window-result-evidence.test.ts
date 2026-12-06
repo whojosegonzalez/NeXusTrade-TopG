@@ -49,6 +49,7 @@ import {
   checkCpmmSecurityLedgerAgreement,
   CPMM_QUALIFICATION_CODE_CLASSES,
   CPMM_QUALIFICATION_LP_CODE_PREFIXES,
+  CPMM_QUALIFICATION_PROVIDER_CODE_PREFIXES,
   classifyCpmmCombinedQualification,
   cpmmQualificationCodeClass,
   type CpmmQualificationProjection,
@@ -1752,6 +1753,57 @@ describe("Q: combined qualification classifier (rows 1-16) and code table (Q17)"
       Object.keys(CPMM_QUALIFICATION_CODE_CLASSES.MINT_ACCOUNT).sort(),
     );
 
+    // T3 §2.4: both provider status unions, the timing and context codes; no provider code is a
+    // requirement failure, and the templated bundler codes are unusable by prefix.
+    const rugStatus = /export interface PaperRugCheckResult \{\s*readonly status:([^;]*);/.exec(
+      mintText,
+    );
+    const bundlerStatus = /export interface PaperBundlerResult \{\s*readonly status:([^;]*);/.exec(
+      mintText,
+    );
+    expect(rugStatus).not.toBeNull();
+    expect(bundlerStatus).not.toBeNull();
+    const literals = (text: string) => all(text, /"([A-Z0-9_]+)"/g);
+    const unavailable = union(mintText, "PaperTokenEvidenceUnavailableReason");
+    const shared = [
+      ...union(ctxText, "CpmmComponentTimingCode"),
+      ...union(ctxText, "CpmmContextFailureCode"),
+      ...unavailable,
+    ];
+    const rugExpected = new Set([
+      ...shared,
+      ...literals(rugStatus![1]!).filter((x) => x !== "AVAILABLE"),
+    ]);
+    const bundlerExpected = new Set([
+      ...shared,
+      ...literals(bundlerStatus![1]!).filter(
+        (x) =>
+          x !== "QUALIFIED_PAPER_PROXY" &&
+          x !== "FUTURE_DATED_EVIDENCE" &&
+          x !== "STALE_RETRIEVAL_EVIDENCE",
+      ),
+    ]);
+    expect(rugExpected).toContain("VALIDATION_REJECTED");
+    expect([...rugExpected].sort()).toEqual(
+      Object.keys(CPMM_QUALIFICATION_CODE_CLASSES.RUGCHECK).sort(),
+    );
+    expect([...bundlerExpected].sort()).toEqual(
+      Object.keys(CPMM_QUALIFICATION_CODE_CLASSES.BUNDLER).sort(),
+    );
+    expect(all(bundlerStatus![1]!, /`([A-Z_]+:)\$\{/g).sort()).toEqual(
+      [...CPMM_QUALIFICATION_PROVIDER_CODE_PREFIXES].sort(),
+    );
+    for (const c of ["RUGCHECK", "BUNDLER"] as const) {
+      expect(Object.values(CPMM_QUALIFICATION_CODE_CLASSES[c])).not.toContain("REQUIREMENT");
+      expect(cpmmQualificationCodeClass(c, "COMPLETED_AFTER_DECISION")).toBe("LATE");
+      expect(cpmmQualificationCodeClass(c, "EVIDENCE_MISSING")).toBe("MISSING");
+      expect(cpmmQualificationCodeClass(c, "RESPONSE_NOT_JSON")).toBe("UNUSABLE");
+      expect(cpmmQualificationCodeClass(c, "PARSE_FAILED:X")).toBe("UNUSABLE");
+      expect(cpmmQualificationCodeClass(c, "ADAPTER_REJECTED:X")).toBe("UNUSABLE");
+      expect(cpmmQualificationCodeClass(c, "NOT_A_CODE")).toBeNull();
+    }
+    expect(cpmmQualificationCodeClass("MINT_ACCOUNT", "PARSE_FAILED:X")).toBeNull();
+
     // The classes the review fixed.
     expect(cpmmQualificationCodeClass("MINT_ACCOUNT", "MINT_AUTHORITY_ACTIVE")).toBe("REQUIREMENT");
     expect(cpmmQualificationCodeClass("MINT_ACCOUNT", "FREEZE_AUTHORITY_OMITTED")).toBe("MISSING");
@@ -1767,5 +1819,340 @@ describe("Q: combined qualification classifier (rows 1-16) and code table (Q17)"
     expect(cpmmQualificationCodeClass("MINT_ACCOUNT", "LP_BINDING_MISMATCH:target")).toBeNull();
     expect(cpmmQualificationCodeClass("LP_BATCH", "NOT_A_CODE")).toBeNull();
     expect(Object.isFrozen(CPMM_QUALIFICATION_CODE_CLASSES.LP_BATCH)).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// T3 (V4): the classifier over version 4 projection fixtures (§2.4, §2.5, §3.3; T3-Q01-Q04)
+// ---------------------------------------------------------------------------------------------
+
+describe("T3: version 4 classifier (rows 1-14 and 16, gate11Inputs, provider codes)", () => {
+  const POOL = "POOL1111111111111111111111111111111111111111";
+  const MINT = "MINT1111111111111111111111111111111111111111";
+  const D = 1_000_000;
+  const DECIDED = 990_000;
+  const CUT = 5_000;
+  type Mutable<T> = { -readonly [K in keyof T]: Mutable<T[K]> };
+  type Fixture = Mutable<CpmmQualificationProjection>;
+  const request = (seq: number, identity: string) => ({
+    seq,
+    requestedIdentity: identity,
+    jsonRpcId: seq <= 2 ? seq : null,
+    dispatchedAtMs: DECIDED + 1_000 * seq,
+    completedAtMs: DECIDED + 1_000 * seq + 100,
+    httpStatus: 200,
+    bodyComplete: true,
+    error: null as string | null,
+    completedAtCapture: true,
+  });
+  const part = (status: string, ok = true) => ({
+    status,
+    code: null as string | null,
+    ok,
+    basis: "FULL" as "FULL" | "METADATA",
+  });
+  const exchange = (seq: number, identity: string) => ({
+    presence: "EXCHANGE" as "EXCHANGE" | "ABSENT",
+    absentReason: null as "DECLINED" | "NOT_REQUESTED" | null,
+    response: "ORIGINAL" as string | null,
+    recomputation: "REPRODUCED" as string | null,
+    basis: "FULL" as "FULL" | "METADATA" | "PARTIAL" | null,
+    request: request(seq, identity) as ReturnType<typeof request> | null,
+  });
+  const VALUES = {
+    rugScore: 150,
+    hasDangerRisk: false,
+    top10HolderPct: 0.09,
+    holdersCount: 450,
+    bundlerPct: 0.02,
+  };
+  /** A genuine-shaped version 4 projection: every part ok, requirements complete. */
+  const base = (): Fixture =>
+    ({
+      version: 1,
+      result: {
+        manifestVersion: 4,
+        status: "VERIFIED",
+        codes: [],
+        manifestSha256: "a".repeat(64),
+        outcome: "DECIDED_PAPER_FLOW_ELIGIBLE",
+        paperOnlyFlowEligible: true,
+        paperFlowEligibleAsOfDecision: true,
+        refusals: [],
+        target: { poolAddress: POOL, candidateMint: MINT },
+        decisionTimeMs: D,
+        enumeration: { decidedAtMs: DECIDED, cutoff: { slot: CUT, retrievedAtMs: DECIDED - 500 } },
+      },
+      security: {
+        role: "PRESENT",
+        absenceReason: null,
+        check: "VERIFIED",
+        recordedManifestSha256: "b".repeat(64),
+        readManifestSha256: "b".repeat(64),
+        integrity: "VERIFIED",
+        plan: {
+          target: { poolAddress: POOL, candidateMint: MINT },
+          decisionTimeMs: D,
+          minimumContextSlot: CUT,
+        },
+        contextAvailable: true,
+        scoped: {
+          status: "ESTABLISHED",
+          reasons: [],
+          lpAndAuthoritiesSatisfied: true,
+          parts: {
+            LP: part("QUALIFIED"),
+            MINT_AUTHORITY: part("DISABLED"),
+            FREEZE_AUTHORITY: part("DISABLED"),
+            TOKEN_PROGRAM: part("SPL_TOKEN"),
+            RUGCHECK: part("AVAILABLE"),
+            BUNDLER: part("QUALIFIED_PAPER_PROXY"),
+          },
+          contextSlots: { lp: CUT + 10, mint: CUT + 20 },
+          securityRequirementsComplete: true,
+          requirementCodes: [],
+        },
+        providerValues: { ...VALUES },
+        components: {
+          LP_BATCH: exchange(1, POOL),
+          MINT_ACCOUNT: exchange(2, MINT),
+          RUGCHECK: exchange(3, MINT),
+          BUNDLER: exchange(4, MINT),
+        },
+        ownedTimingUndetermined: false,
+      },
+    }) as unknown as Fixture;
+  const scoped = (p: Fixture) => p.security!.scoped!;
+  type Comp = ReturnType<typeof exchange>;
+  const comps = (p: Fixture) =>
+    p.security!.components! as unknown as Record<
+      "LP_BATCH" | "MINT_ACCOUNT" | "RUGCHECK" | "BUNDLER",
+      Comp
+    >;
+  const run = (edit: (p: Fixture) => void = () => undefined) => {
+    const p = base();
+    edit(p);
+    return classifyCpmmCombinedQualification(p as CpmmQualificationProjection);
+  };
+  const brief = (edit?: (p: Fixture) => void) => {
+    const out = run(edit);
+    return { status: out.status, primaryClass: out.primaryClass, reasons: [...out.reasons] };
+  };
+  const failProvider = (p: Fixture, c: "RUGCHECK" | "BUNDLER", code: string) => {
+    (scoped(p).parts as Record<string, unknown>)[c] = {
+      status: code,
+      code,
+      ok: false,
+      basis: "FULL",
+    };
+    scoped(p).securityRequirementsComplete = false;
+    scoped(p).requirementCodes = [`REQUIRED_COMPONENT_UNAVAILABLE:${c}`];
+  };
+
+  it("T3-Q01 row 16: QUALIFIED with the exact gate11Inputs; flags false; no reason", () => {
+    const out = run();
+    expect(out.status).toBe("QUALIFIED");
+    expect(out.primaryClass).toBeNull();
+    expect(out.reasons).toEqual([]);
+    expect(out.gate11Inputs).toEqual({
+      source: "RECOMPUTED_FROM_SEALED_EVIDENCE_AT_D",
+      decisionTimeMs: D,
+      candidateMint: MINT,
+      ...VALUES,
+      bundlerProvenance: "PROVIDER_REPORTED_UNVERIFIED",
+      bundlerMetric: "INITIAL_LAUNCH_ALLOCATION_PROXY",
+      requireVerifiedHolders: true,
+      thresholdsApplied: false,
+      strategyGateAdmitted: false,
+    });
+    expect(Object.keys(out.gate11Inputs!)).not.toContain("currentHoldingPct");
+    expect(out.flags).toEqual(CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS);
+    expect(Object.values(out.flags).every((f) => f === false)).toBe(true);
+    expect(Object.isFrozen(out.gate11Inputs)).toBe(true);
+  });
+
+  it("T3-Q03: Gate 11-failing values are still QUALIFIED and exposed unchanged (no threshold)", () => {
+    const failing = {
+      rugScore: 900,
+      hasDangerRisk: true,
+      top10HolderPct: 0.9,
+      holdersCount: 3,
+      bundlerPct: 0.95,
+    };
+    const out = run((p) => (p.security!.providerValues = { ...failing }));
+    expect(out.status).toBe("QUALIFIED");
+    expect(out.gate11Inputs).toMatchObject({ ...failing, thresholdsApplied: false });
+  });
+
+  it("§2.5: row 1 accepts 3 and 4; row 15 never applies to version 4; gate11Inputs only on version 4", () => {
+    expect(brief((p) => ((p.result as { manifestVersion: unknown }).manifestVersion = 5))).toEqual({
+      status: "NOT_EVALUABLE",
+      primaryClass: "VERIFICATION",
+      reasons: ["PROFILE_NOT_V3"],
+    });
+    // Version 3 with the same shape stays REQUIREMENTS_UNDECIDED and carries no gate11Inputs key.
+    const v3 = run((p) => (p.result.manifestVersion = 3));
+    expect(v3.status).toBe("REQUIREMENTS_UNDECIDED");
+    expect("gate11Inputs" in v3).toBe(false);
+    // A version 4 result that is not QUALIFIED carries gate11Inputs: null.
+    const notQ = run((p) => (p.result.paperOnlyFlowEligible = false));
+    expect(notQ.status).toBe("NOT_QUALIFIED");
+    expect(notQ.gate11Inputs).toBeNull();
+    const notEval = run((p) => ((p.result as { status: unknown }).status = "MISMATCH"));
+    expect(notEval.status).toBe("NOT_EVALUABLE");
+    expect(notEval.gate11Inputs).toBeNull();
+    // Requirements not complete with nothing else explaining it: never QUALIFIED.
+    expect(brief((p) => (scoped(p).securityRequirementsComplete = false))).toEqual({
+      status: "NOT_QUALIFIED",
+      primaryClass: "EVIDENCE_MISSING",
+      reasons: ["MISSING_REQUIRED_EVIDENCE:SCOPE:NOT_SATISFIED"],
+    });
+    expect(brief((p) => (p.security!.providerValues!.bundlerPct = null)).reasons).toEqual([
+      "MISSING_REQUIRED_EVIDENCE:SCOPE:GATE11_INPUTS_INCOMPLETE",
+    ]);
+  });
+
+  it("row 5: provider request identities and dispatch times are cross-checked", () => {
+    expect(brief((p) => (comps(p).RUGCHECK.request!.requestedIdentity = POOL))).toEqual({
+      status: "CONTRADICTED",
+      primaryClass: "CROSS_BUNDLE",
+      reasons: ["TARGET_MISMATCH:RUGCHECK_REQUEST"],
+    });
+    expect(brief((p) => (comps(p).BUNDLER.request!.dispatchedAtMs = D + 1)).reasons).toEqual([
+      "SECURITY_DISPATCH_OUTSIDE_DECISION:BUNDLER",
+    ]);
+  });
+
+  it("row 9 (§7.2): pending in the capture ledger is NOT_COMPLETE_BY_D, even with completedAtMs = D", () => {
+    for (const c of ["LP_BATCH", "MINT_ACCOUNT", "RUGCHECK", "BUNDLER"] as const) {
+      const out = brief((p) => {
+        comps(p)[c].request!.completedAtMs = D;
+        comps(p)[c].request!.completedAtCapture = false;
+      });
+      expect(out.status).toBe("NOT_QUALIFIED");
+      expect(out.reasons).toEqual([`MISSING_REQUIRED_EVIDENCE:${c}:NOT_COMPLETE_BY_D`]);
+    }
+    // Complete in the capture ledger at D: usable.
+    expect(run((p) => (comps(p).BUNDLER.request!.completedAtMs = D)).status).toBe("QUALIFIED");
+  });
+
+  it("T3-Q04: every provider code in §2.4 has its row and reason; none is REQUIREMENT_FAILED", () => {
+    const expected: Record<string, (c: string, code: string) => string> = {
+      MISSING: (c, code) => `MISSING_REQUIRED_EVIDENCE:${c}:${code}`,
+      LATE: (c, code) => `MISSING_REQUIRED_EVIDENCE:${c}:${code}`,
+      UNUSABLE: (c, code) => `EVIDENCE_UNUSABLE:${c}:${code}`,
+    };
+    for (const c of ["RUGCHECK", "BUNDLER"] as const) {
+      const codes = [
+        ...Object.keys(CPMM_QUALIFICATION_CODE_CLASSES[c]),
+        "PARSE_FAILED:SYNTHETIC",
+        "ADAPTER_REJECTED:SYNTHETIC",
+      ];
+      for (const code of codes) {
+        const cls = cpmmQualificationCodeClass(c, code)!;
+        const out = brief((p) => failProvider(p, c, code));
+        expect(out.status, `${c} ${code}`).toBe("NOT_QUALIFIED");
+        expect(out.reasons, `${c} ${code}`).toEqual([expected[cls]!(c, code)]);
+        expect(out.reasons.some((x) => x.startsWith("REQUIREMENT_FAILED"))).toBe(false);
+      }
+      expect(brief((p) => failProvider(p, c, "SYNTHETIC_NEW_CODE")).reasons).toEqual([
+        `EVIDENCE_UNUSABLE:${c}:UNCLASSIFIED:SYNTHETIC_NEW_CODE`,
+      ]);
+    }
+  });
+
+  it("rows 8, 10 and 13: absent, withheld and a missing required field", () => {
+    expect(
+      brief((p) => {
+        Object.assign(comps(p).BUNDLER, {
+          presence: "ABSENT",
+          absentReason: "DECLINED",
+          response: null,
+          recomputation: "NOT_EVALUATED",
+          basis: "PARTIAL",
+          request: null,
+        });
+        failProvider(p, "BUNDLER", "EVIDENCE_MISSING");
+      }).reasons,
+    ).toEqual(["MISSING_REQUIRED_EVIDENCE:BUNDLER:DECLINED"]);
+    expect(
+      brief((p) => {
+        Object.assign(comps(p).RUGCHECK, {
+          response: "WITHHELD",
+          recomputation: "NOT_EVALUATED",
+          basis: "PARTIAL",
+        });
+        (scoped(p).parts as Record<string, unknown>).RUGCHECK = null;
+        scoped(p).securityRequirementsComplete = false;
+        scoped(p).requirementCodes = null;
+      }).reasons,
+    ).toEqual(["MISSING_REQUIRED_EVIDENCE:RUGCHECK:BODY_WITHHELD"]);
+    // A streamed overflow: withheld whole, decided from metadata; rows 9 and 10 both apply.
+    expect(
+      brief((p) => {
+        Object.assign(comps(p).RUGCHECK, { response: "WITHHELD", basis: "METADATA" });
+        Object.assign(comps(p).RUGCHECK.request!, {
+          bodyComplete: false,
+          error: "RESPONSE_TOO_LARGE",
+        });
+        failProvider(p, "RUGCHECK", "RESPONSE_INCOMPLETE");
+      }).reasons,
+    ).toEqual([
+      "MISSING_REQUIRED_EVIDENCE:RUGCHECK:BODY_NOT_READ",
+      "MISSING_REQUIRED_EVIDENCE:RUGCHECK:BODY_WITHHELD",
+      "MISSING_REQUIRED_EVIDENCE:RUGCHECK:ERROR:RESPONSE_TOO_LARGE",
+      "MISSING_REQUIRED_EVIDENCE:RUGCHECK:RESPONSE_INCOMPLETE",
+    ]);
+    // Version 3 keeps its row 10 condition (a PARTIAL basis only).
+    expect(
+      brief((p) => {
+        p.result.manifestVersion = 3;
+        Object.assign(comps(p).MINT_ACCOUNT, { response: "WITHHELD", basis: "METADATA" });
+      }).reasons,
+    ).not.toContain("MISSING_REQUIRED_EVIDENCE:MINT_ACCOUNT:BODY_WITHHELD");
+    for (const field of ["holdersCount", "top10HolderPct"]) {
+      const out = run((p) => {
+        scoped(p).securityRequirementsComplete = false;
+        scoped(p).requirementCodes = [`REQUIRED_FIELD_MISSING:RUGCHECK:${field}`];
+        (p.security!.providerValues as Record<string, unknown>)[field] = null;
+      });
+      expect(out.status).toBe("NOT_QUALIFIED");
+      expect(out.primaryClass).toBe("EVIDENCE_MISSING");
+      expect(out.reasons).toEqual([`EVIDENCE_UNUSABLE:RUGCHECK:REQUIRED_FIELD_MISSING:${field}`]);
+      expect(out.gate11Inputs).toBeNull();
+    }
+    expect(
+      brief((p) => {
+        scoped(p).securityRequirementsComplete = false;
+        scoped(p).requirementCodes = ["SYNTHETIC_UNKNOWN_REQUIREMENT"];
+      }).reasons,
+    ).toEqual(["EVIDENCE_UNUSABLE:SCOPE:UNCLASSIFIED:SYNTHETIC_UNKNOWN_REQUIREMENT"]);
+  });
+
+  it("§5.2: a stop after capture is row 6 plus row 9 for the provider", () => {
+    const out = brief((p) => {
+      p.result.outcome = "DECIDED_REFUSED";
+      p.result.paperOnlyFlowEligible = false;
+      p.result.paperFlowEligibleAsOfDecision = false;
+      p.result.refusals = ["RUN_NOT_SUCCEEDED"];
+      const req = comps(p).RUGCHECK.request!;
+      req.completedAtMs = D;
+      req.completedAtCapture = false;
+      req.error = "HTTP_429_RECEIVED";
+      req.httpStatus = 429;
+      req.bodyComplete = false;
+      failProvider(p, "RUGCHECK", "COMPLETED_AFTER_DECISION");
+    });
+    expect(out.primaryClass).toBe("FLOW_NOT_ELIGIBLE");
+    expect(out.reasons).toEqual(
+      [
+        "FLOW_NOT_ELIGIBLE",
+        "RUN_NOT_SUCCEEDED",
+        "MISSING_REQUIRED_EVIDENCE:RUGCHECK:NOT_COMPLETE_BY_D",
+        "MISSING_REQUIRED_EVIDENCE:RUGCHECK:ERROR:HTTP_429_RECEIVED",
+        "MISSING_REQUIRED_EVIDENCE:RUGCHECK:BODY_NOT_READ",
+        "MISSING_REQUIRED_EVIDENCE:RUGCHECK:COMPLETED_AFTER_DECISION",
+      ].sort(),
+    );
   });
 });

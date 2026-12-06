@@ -70,6 +70,7 @@ import {
   CPMM_RUN_EVIDENCE_SCHEMA_VERSION,
   CPMM_RUN_STOP_FINISHED,
   CPMM_RUN_TRANSACTION_REQUEST,
+  CPMM_RUN_REVIEWED_PROVIDER_LANES,
   runCpmmPoolObservation,
   type CpmmObservationRunOptions,
   type CpmmObservationRunResult,
@@ -2376,5 +2377,130 @@ describe("CPMM observation run: opt-in bounded owner queue (Stage B)", () => {
         unprocessedRetained: 3,
       },
     });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// T3 (V4, §4.2): the reviewed provider lanes, through the real runner
+// ---------------------------------------------------------------------------------------------
+
+describe("CPMM observation run: T3 reviewed provider lanes (V4 composition opt-in only)", () => {
+  const R = CPMM_RUN_REVIEWED_PROVIDER_LANES;
+  /** The test profile with exactly the reviewed provider lanes and two more session attempts. */
+  const reviewed = () => {
+    const l = limits();
+    return {
+      ...l,
+      session: {
+        ...l.session,
+        maxHttpAttempts: LANES.SOLANA_RPC.maxAttempts + R.additionalHttpAttempts,
+        lanes: {
+          ...LANES,
+          RUGCHECK: { ...R.RUGCHECK },
+          SOLANA_TRACKER: { ...R.SOLANA_TRACKER },
+        },
+      },
+    };
+  };
+  const hooks = {
+    beforeObservation: async () => "OBSERVE" as const,
+    duringObservation: async () => undefined,
+    beforeObservationSeal: () => null,
+  };
+  const setupCode = async (over: Parameters<Harness["options"]>[0]) => {
+    const h = harness();
+    const before = listAll(h.root);
+    const r = await runCpmmPoolObservation(h.options(over));
+    expect(r.status).toBe("FAILED");
+    expect(r.firstFailure?.stage).toBe("SETUP");
+    expect(h.calls).toHaveLength(0);
+    expect(h.instances).toHaveLength(0);
+    expect(r.session.httpAttempts).toBe(0);
+    expect(listAll(h.root)).toEqual(before);
+    return r.firstFailure?.code;
+  };
+
+  it("T3-RUN1: the reviewed lanes run through the composition opt-in; the run is otherwise unchanged", async () => {
+    expect(R).toEqual({
+      id: "CPMM_T3_V4_REVIEWED_PROVIDER_LANES",
+      RUGCHECK: { maxAttempts: 1, pacingMs: 5_000, maxResponseBytes: 4_194_304 },
+      SOLANA_TRACKER: { maxAttempts: 1, pacingMs: 5_000, maxResponseBytes: 1_048_576 },
+      DEXSCREENER: { maxAttempts: 0 },
+      additionalHttpAttempts: 2,
+    });
+    expect(Object.isFrozen(R)).toBe(true);
+    const { h, r } = await cleanRun(
+      {},
+      { limits: reviewed(), composition: { ...hooks, providerLanes: R.id } },
+    );
+    expect(r.firstFailure).toBeNull();
+    expect(r.status).toBe("SUCCEEDED");
+    // The run itself still requests only on SOLANA_RPC; the lanes are only made available.
+    expect(h.calls.map((c) => c.method)).toEqual([
+      "getMultipleAccounts",
+      "getMultipleAccounts",
+      "getTransaction",
+    ]);
+    expect(r.observationEvidence.verification?.integrity).toEqual({ ok: true, problems: [] });
+    expectNoCredential(h.root, r);
+  });
+
+  it("T3-RUN2: the legacy refusal holds for ordinary runs and every composition without the opt-in", async () => {
+    // An ordinary observation (no composition), as V1 to V3 and every existing caller.
+    expect(await setupCode({ limits: reviewed() })).toBe("LIMITS_INVALID:OTHER_LANES_ENABLED");
+    // A composition that does not name the reviewed lanes (the V1 to V3 compositions).
+    expect(await setupCode({ limits: reviewed(), composition: { ...hooks } })).toBe(
+      "LIMITS_INVALID:OTHER_LANES_ENABLED",
+    );
+    // An unknown id is not an opt-in.
+    expect(
+      await setupCode({
+        limits: reviewed(),
+        composition: { ...hooks, providerLanes: "CPMM_T3_V4_OTHER" } as never,
+      }),
+    ).toBe("OPTIONS_INVALID:COMPOSITION");
+  });
+
+  it("T3-RUN3: the opt-in admits exactly the reviewed values", async () => {
+    const base = reviewed();
+    const lane = (name: "RUGCHECK" | "SOLANA_TRACKER" | "DEXSCREENER", over: object) => ({
+      ...base,
+      session: {
+        ...base.session,
+        lanes: { ...base.session.lanes, [name]: { ...base.session.lanes[name], ...over } },
+      },
+    });
+    const cases: [string, unknown][] = [
+      ["RugCheck two attempts", lane("RUGCHECK", { maxAttempts: 2 })],
+      ["RugCheck pacing", lane("RUGCHECK", { pacingMs: 1 })],
+      ["RugCheck bytes", lane("RUGCHECK", { maxResponseBytes: 4_194_305 })],
+      ["Solana Tracker disabled", lane("SOLANA_TRACKER", { maxAttempts: 0 })],
+      ["Solana Tracker bytes", lane("SOLANA_TRACKER", { maxResponseBytes: 4_194_304 })],
+      ["DexScreener enabled", lane("DEXSCREENER", { maxAttempts: 1 })],
+      [
+        "session total one short",
+        {
+          ...base,
+          session: { ...base.session, maxHttpAttempts: base.session.maxHttpAttempts - 1 },
+        },
+      ],
+      [
+        "session total one over",
+        {
+          ...base,
+          session: { ...base.session, maxHttpAttempts: base.session.maxHttpAttempts + 1 },
+        },
+      ],
+      ["the V1 to V3 lanes", limits()],
+    ];
+    for (const [label, l] of cases) {
+      expect(
+        await setupCode({
+          limits: l as never,
+          composition: { ...hooks, providerLanes: R.id },
+        }),
+        label,
+      ).toBe("LIMITS_INVALID:PROVIDER_LANES_NOT_REVIEWED");
+    }
   });
 });

@@ -87,7 +87,11 @@ import {
 } from "./cpmm-pool-observation-run.js";
 import { loadCpmmWindowReconciliationEvidence } from "./cpmm-window-reconciliation.js";
 import { CPMM_WINDOW_SCOPED_FAILURES } from "../candidate-scanner/CpmmWindowPlacement.js";
-import { syntheticMintAccountResponse } from "../candidate-scanner/fixtures/SyntheticPaperSecurityEvidenceFixture.js";
+import {
+  syntheticMintAccountResponse,
+  syntheticRugCheckReport,
+  syntheticSolanaTrackerBundlersPayload,
+} from "../candidate-scanner/fixtures/SyntheticPaperSecurityEvidenceFixture.js";
 import {
   CPMM_LP_MINT_SEED_PINNED,
   CPMM_SECURITY_EVIDENCE_FILES,
@@ -101,6 +105,11 @@ import {
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2_LABEL,
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3,
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4_LABEL,
+  CPMM_RUGCHECK_ORIGIN,
+  CPMM_SOLANA_TRACKER_ORIGIN,
+  CPMM_PROVIDER_CREDENTIAL_MAX_CHARS,
   checkCpmmActiveWindowProfile,
   isCpmmActiveWindowDecisionState,
   runCpmmActiveWindowComposition,
@@ -546,6 +555,8 @@ interface Scenario {
   over?: Partial<Record<keyof CpmmActiveWindowCompositionOptions, unknown>>;
   /** Stage 4c: answers a request before the scripted methods (undefined falls through). */
   rpc?: (req: RpcRequest, h: Harness) => Promise<Response> | Response | undefined;
+  /** T3: answers a GET provider request (RugCheck or Solana Tracker); undefined is refused. */
+  provider?: (url: string, h: Harness) => Promise<Response> | Response | undefined;
   runId?: string;
   root?: string;
 }
@@ -556,6 +567,9 @@ function harness(s: Scenario) {
   let nextTimer = 0;
   const queue = new Map<number, { at: number; fn: () => void }>();
   const calls: (RpcRequest & { at: number })[] = [];
+  /** T3: every GET (provider) request with its headers, and every RPC request's headers. */
+  const providerCalls: { url: string; headers: Record<string, string>; at: number }[] = [];
+  const rpcHeaders: Record<string, string>[] = [];
   const instances: FakeClient[] = [];
   const controller = new AbortController();
   let acquisitionCalls = 0;
@@ -563,6 +577,8 @@ function harness(s: Scenario) {
     state,
     queue,
     calls,
+    providerCalls,
+    rpcHeaders,
     instances,
     root: s.root ?? freshRoot(),
     controller,
@@ -613,6 +629,18 @@ function harness(s: Scenario) {
   const btOf = (a: Arrival) => Math.floor(chainMs(a) / 1000) - 1;
   const bySig = new Map(arrivals.map((a) => [signatureOf(a.n), a]));
   const fetchFn = (async (_url: unknown, init?: RequestInit) => {
+    if (init?.method === "GET") {
+      const url = String(_url);
+      providerCalls.push({
+        url,
+        headers: { ...(init.headers as Record<string, string> | undefined) },
+        at: state.now,
+      });
+      const answer = s.provider?.(url, h as Harness);
+      if (answer !== undefined) return answer;
+      throw new Error("UNSCRIPTED_PROVIDER_REQUEST");
+    }
+    rpcHeaders.push({ ...(init?.headers as Record<string, string> | undefined) });
     const req = JSON.parse(String(init?.body)) as RpcRequest;
     calls.push({ ...req, at: state.now });
     const reply = (text: string) => new Response(text, { status: 200 });
@@ -3813,5 +3841,852 @@ describe("Q: combined paper qualification on verification (Q01-Q16)", () => {
     const { out } = await rebound(h, r, dir);
     expect(out.status).not.toBe("VERIFIED");
     expect(brief(out)).toMatchObject({ status: "NOT_EVALUABLE", primaryClass: "VERIFICATION" });
+  }, 300_000);
+});
+
+// ---------------------------------------------------------------------------------------------
+// T3: V4 provider requirements in the composition (contract
+// docs/research-planning/cpmm-t3-provider-requirements-step7-contract.md revision 3, §14)
+// ---------------------------------------------------------------------------------------------
+
+/** Built at runtime: a synthetic Solana Tracker key, never a real one. */
+const TRACKER_KEY = ["synthetic", "tracker", "key", "9876543210"].join("-");
+const V4_OVER = {
+  limits: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4,
+  windowSemantics: CPMM_WINDOW_SCOPED_FAILURES,
+  securityRetrieval: { componentVersions: { ...SECURITY_VERSIONS } },
+  providerCredentials: { solanaTrackerApiKey: TRACKER_KEY },
+};
+const RUG_URL = `${CPMM_RUGCHECK_ORIGIN}/v1/tokens/${CANDIDATE}/report`;
+/**
+ * [SYNTHETIC] The accepted RugCheck fixture for the candidate, without the fixture's "SYNTHETIC"
+ * labels: those share their first 8 characters, case-folded, with the synthetic credentials, so
+ * the sanitizer (correctly) withholds a body that carries them (see T3-C01).
+ */
+const rugReport = (overrides: Record<string, unknown> = {}) =>
+  syntheticRugCheckReport({
+    mint: CANDIDATE,
+    risks: [{ name: "informational risk", level: "info" }],
+    topHolders: [
+      { address: "HOLDER_A", pct: 4 },
+      { address: "HOLDER_B", pct: 3 },
+      { address: "HOLDER_C", pct: 2 },
+    ],
+    ...overrides,
+  });
+const BUNDLER_URL = `${CPMM_SOLANA_TRACKER_ORIGIN}/tokens/${CANDIDATE}/bundlers`;
+interface ProviderScript {
+  rug?: (h: Harness) => Promise<Response> | Response;
+  bundler?: (h: Harness) => Promise<Response> | Response;
+}
+const providerFetch =
+  (o: ProviderScript = {}) =>
+  (url: string, h: Harness): Promise<Response> | Response | undefined => {
+    if (url === RUG_URL) {
+      return o.rug?.(h) ?? Response.json(rugReport());
+    }
+    if (url === BUNDLER_URL) {
+      return o.bundler?.(h) ?? Response.json(syntheticSolanaTrackerBundlersPayload());
+    }
+    return undefined;
+  };
+const v4 = (extra: Scenario = {}, script: SecurityScript = {}, providers: ProviderScript = {}) =>
+  ({
+    ...ACTIVE,
+    rpc: securityRpc(script),
+    provider: providerFetch(providers),
+    ...extra,
+    over: { ...V4_OVER, ...extra.over },
+  }) as Scenario;
+/** F for the default script: R is the cutoff's getBlockTime dispatch at a fixed virtual time. */
+const F_DEFAULT = T0 + 72_750 + CPMM_ACTIVE_WINDOW_CONSTANTS.maxDecisionAgeMs;
+/**
+ * Providers dispatch at the enumeration's decision (R + 2,500 by default), so their 10,000 ms
+ * timeout ends before F. A 3,000 ms page delay moves that dispatch to R + 5,500: a provider can
+ * then still be in flight at F (its timeout is F + 500).
+ */
+const PENDING_AT_F: Scenario = { pageDelayMs: 3_000 };
+/** Answers at `at` with a timer registered at dispatch: it runs before a poll due at `at`. */
+const answerAt = async (h: Harness, at: number, make: () => Response) => {
+  await h.delay(at - h.state.now);
+  return make();
+};
+/** Answers at `at` with a timer registered at `at - 1`: a poll due at `at` runs first. */
+const answerAfterPollAt = async (h: Harness, at: number, make: () => Response) => {
+  await h.delay(at - 1 - h.state.now);
+  await h.delay(1);
+  return make();
+};
+const status429 = () => new Response("slow down", { status: 429 });
+const allFiles = (dir: string): string[] =>
+  readdirSync(dir, { withFileTypes: true }).flatMap((d) =>
+    d.isDirectory() ? allFiles(path.join(dir, d.name)) : [path.join(dir, d.name)],
+  );
+
+describe("T3: V4 provider requirements in the composition (§14)", () => {
+  beforeAll(async () => {
+    const [pda] = await PublicKey.findProgramAddress(
+      [Buffer.from(CPMM_LP_MINT_SEED_PINNED), new PublicKey(FIXTURE_CPMM_POOL_ADDRESS).toBytes()],
+      new PublicKey(RAYDIUM_CPMM_PROGRAM_ID),
+    );
+    LP_MINT = pda.toBase58();
+  });
+  const S = CPMM_SECURITY_EVIDENCE_FILES;
+  const f = CPMM_ACTIVE_WINDOW_RESULT_FILES;
+  const R_OF = (r: CpmmActiveWindowCompositionResult) =>
+    r.decision.state!.enumeration.cutoff as unknown as { retrievedAtMs: number; slot: number };
+  const owned = (ledger: { entries: readonly object[] } | null, c: string) =>
+    (ledger?.entries as readonly Doc[] | undefined)?.find(
+      (e) => e.ownership === "OWNED" && e.purpose === (CPMM_SECURITY_PURPOSES as Doc)[c],
+    ) as Doc | undefined;
+  const bundleOf = async (h: Harness, r: CpmmActiveWindowCompositionResult) => {
+    const dir = securityDirOf(h, r);
+    if (dir === undefined) throw new Error("no security bundle");
+    return verifyCpmmSecurityEvidenceForBinding(dir);
+  };
+  const runQ = async (s: Scenario) => {
+    const x = await compose(s);
+    return { ...x, v: await verifyV3(x.h, x.r) };
+  };
+  const refusedSetup = async (s: Scenario) => {
+    const { h, r } = await compose(s);
+    expect(r.outcome).toBe("SETUP_REFUSED");
+    expect(h.calls).toHaveLength(0);
+    expect(h.providerCalls).toHaveLength(0);
+    expect(h.instances).toHaveLength(0);
+    return r.firstFailure?.code;
+  };
+  /** A copy of a security bundle with edited files, rehashed into its report and manifest. */
+  const resealFiles = (
+    h: Harness,
+    r: CpmmActiveWindowCompositionResult,
+    edit: (read: (rel: string) => Doc, write: (rel: string, d: unknown) => void) => void,
+  ) => {
+    const src = securityDirOf(h, r)!;
+    const dir = path.join(freshRoot(), path.basename(src));
+    cpSync(src, dir, { recursive: true });
+    const write = (rel: string, doc: unknown) =>
+      writeFileSync(path.join(dir, ...rel.split("/")), `${JSON.stringify(doc, null, 2)}\n`);
+    edit((rel) => readJson(dir, rel), write);
+    for (const rel of [S.report, S.manifest]) {
+      const doc = readJson(dir, rel);
+      doc.files = (doc.files as { path: string }[]).map((x) => {
+        const data = readFileSync(path.join(dir, ...x.path.split("/")));
+        return { path: x.path, bytes: data.length, sha256: sha(data) };
+      });
+      write(rel, doc);
+    }
+    return dir;
+  };
+  /** The result rebound to a resealed bundle (both role digests), verified through Q. */
+  const rebound = async (h: Harness, r: CpmmActiveWindowCompositionResult, securityDir: string) => {
+    const bound = await verifyCpmmSecurityEvidenceForBinding(securityDir);
+    const digest = bound.manifestSha256!;
+    const once = tamper(resultDir(r), f.manifest, (m) => (m.security.manifestSha256 = digest));
+    const twice = tamper(once, f.lifecycle, (l) => (l.security.role.manifestSha256 = digest));
+    return verifyCpmmActiveWindowResultWithSecurity(twice, {
+      sources: sourcesOf(h, r),
+      analysisSecrets: ANALYSIS,
+      securityDir,
+    });
+  };
+
+  let genuine: { h: Harness; r: CpmmActiveWindowCompositionResult };
+  beforeAll(async () => {
+    genuine = await compose(v4());
+  }, 300_000);
+
+  it("T3-P01: V4 is V3 plus the two reviewed provider lanes and 34 attempts; V1 to V3 unchanged", () => {
+    const V3 = PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3;
+    const V4 = PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4;
+    expect(V4).toEqual({
+      ...V3,
+      session: {
+        ...V3.session,
+        maxHttpAttempts: 34,
+        lanes: {
+          ...V3.session.lanes,
+          RUGCHECK: { maxAttempts: 1, pacingMs: 5_000, maxResponseBytes: 4_194_304 },
+          SOLANA_TRACKER: { maxAttempts: 1, pacingMs: 5_000, maxResponseBytes: 1_048_576 },
+        },
+      },
+    });
+    expect(V4.session.maxHttpAttempts).toBe(32 + 1 + 1);
+    expect(V4.session.lanes.SOLANA_RPC).toEqual(V3.session.lanes.SOLANA_RPC);
+    expect(V4.session.lanes.DEXSCREENER.maxAttempts).toBe(0);
+    expect(Object.isFrozen(V4.session.lanes.RUGCHECK)).toBe(true);
+    // V3 keeps its disabled provider lanes and 32 attempts.
+    expect(V3.session.maxHttpAttempts).toBe(32);
+    for (const lane of ["RUGCHECK", "SOLANA_TRACKER", "DEXSCREENER"] as const) {
+      expect(V3.session.lanes[lane].maxAttempts).toBe(0);
+    }
+    expect(checkCpmmActiveWindowProfile(V4, true, true)).toEqual([]);
+    expect(checkCpmmActiveWindowProfile(V3, true)).toEqual([]);
+    expect(checkCpmmActiveWindowProfile(V3, true, true)).toEqual([
+      "PROFILE_INSUFFICIENT:ALLOCATION",
+      "PROFILE_INSUFFICIENT:PROVIDER_LANES",
+    ]);
+    expect(checkCpmmActiveWindowProfile(V4, true)).toEqual(["PROFILE_INSUFFICIENT:ALLOCATION"]);
+    const lane = (over: Record<string, unknown>) => ({
+      ...V4,
+      session: {
+        ...V4.session,
+        lanes: { ...V4.session.lanes, RUGCHECK: { ...V4.session.lanes.RUGCHECK, ...over } },
+      },
+    });
+    expect(checkCpmmActiveWindowProfile(lane({ maxAttempts: 2 }), true, true)).toContain(
+      "PROFILE_INSUFFICIENT:PROVIDER_LANES",
+    );
+    expect(checkCpmmActiveWindowProfile(lane({ maxResponseBytes: 1 }), true, true)).toEqual([
+      "PROFILE_INSUFFICIENT:PROVIDER_LANES",
+    ]);
+    expect(checkCpmmActiveWindowProfile(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2)).toEqual([]);
+    expect(checkCpmmActiveWindowProfile(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1)).toEqual([]);
+  });
+
+  it("T3-P02: setup refusals open nothing and dispatch nothing", async () => {
+    const { providerCredentials: _pc, ...noKey } = V4_OVER;
+    void _pc;
+    expect(
+      await refusedSetup(
+        v4({
+          over: {
+            ...V3_OVER,
+            providerCredentials: { solanaTrackerApiKey: TRACKER_KEY },
+          } as never,
+        }),
+      ),
+    ).toBe("PROVIDER_CREDENTIAL_REQUIRES_PROFILE_V4");
+    expect(await refusedSetup({ ...ACTIVE, over: noKey })).toBe(
+      "PROFILE_V4_REQUIRES_PROVIDER_CREDENTIAL",
+    );
+    expect(
+      await refusedSetup({
+        ...ACTIVE,
+        over: { limits: V4_OVER.limits, windowSemantics: CPMM_WINDOW_SCOPED_FAILURES },
+      }),
+    ).toBe("PROFILE_V4_REQUIRES_SECURITY_RETRIEVAL");
+    for (const solanaTrackerApiKey of [
+      "",
+      "has space",
+      "tab\tkey",
+      "x".repeat(CPMM_PROVIDER_CREDENTIAL_MAX_CHARS + 1),
+      "non-ascii-é",
+      42,
+    ]) {
+      expect(
+        await refusedSetup(v4({ over: { providerCredentials: { solanaTrackerApiKey } } as never })),
+      ).toBe("PROVIDER_CREDENTIAL_INVALID");
+    }
+    expect(
+      await refusedSetup(
+        v4({
+          over: { providerCredentials: { solanaTrackerApiKey: TRACKER_KEY, extra: 1 } } as never,
+        }),
+      ),
+    ).toBe("PROVIDER_CREDENTIAL_INVALID");
+    // The bound itself is accepted.
+    const atBound = await compose(
+      v4({
+        over: {
+          providerCredentials: {
+            solanaTrackerApiKey: "k".repeat(CPMM_PROVIDER_CREDENTIAL_MAX_CHARS),
+          },
+        } as never,
+      }),
+    );
+    expect(atBound.r.outcome).not.toBe("SETUP_REFUSED");
+  }, 300_000);
+
+  it("T3-O01: the origins equal the reviewed constants; an altered URL is refused before the key is read", async () => {
+    const tool = readFileSync(
+      path.join(
+        path.dirname(fileURLToPath(import.meta.url)),
+        "..",
+        "candidate-scanner",
+        "SolanaTrackerBundlerCaptureTool.ts",
+      ),
+      "utf8",
+    );
+    const reviewed = /export const SOLANA_TRACKER_DATA_API_BASE_URL = "([^"]+)";/.exec(tool);
+    expect(reviewed?.[1]).toBe(CPMM_SOLANA_TRACKER_ORIGIN);
+    expect(CPMM_RUGCHECK_ORIGIN).toBe("https://api.rugcheck.xyz");
+    const alter: Record<string, (u: URL) => URL> = {
+      origin: (u) => new URL(u.pathname, "https://elsewhere.example.test"),
+      protocol: (u) => new URL(u.href.replace("https:", "http:")),
+      path: (u) => new URL(`${u.pathname}/x`, u.origin),
+      search: (u) => new URL(`${u.href}?k=v`),
+      hash: (u) => new URL(`${u.href}#h`),
+      userinfo: (u) => new URL(u.href.replace("https://", "https://user:pw@")),
+    };
+    for (const component of ["RUGCHECK", "BUNDLER"]) {
+      for (const [name, fn] of Object.entries(alter)) {
+        const code = await refusedSetup(
+          v4({
+            over: {
+              // An invalid key too: the origin check runs first, so the key is never examined.
+              providerCredentials: { solanaTrackerApiKey: "bad key" },
+              testSeams: {
+                providerRequestUrl: (c: string, u: URL) => (c === component ? fn(u) : u),
+              },
+            } as never,
+          }),
+        );
+        expect(code, `${component} ${name}`).toBe("PROVIDER_ORIGIN_MISMATCH");
+      }
+    }
+  }, 300_000);
+
+  it("T3-O02/R01: four SECURITY dispatches before the first poll; the key only on the one bundlers request", async () => {
+    const { h, r } = genuine;
+    expect(r.outcome, JSON.stringify(r.refusals)).toBe("DECIDED_PAPER_FLOW_ELIGIBLE");
+    expect(r.security).toMatchObject({
+      status: "PRESENT",
+      profileLabel: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4_LABEL,
+    });
+    // Exactly one request per provider, to the checked URL, with the reviewed headers.
+    expect(h.providerCalls.map((c) => c.url).sort()).toEqual([RUG_URL, BUNDLER_URL].sort());
+    const rug = h.providerCalls.find((c) => c.url === RUG_URL)!;
+    const bundler = h.providerCalls.find((c) => c.url === BUNDLER_URL)!;
+    expect(rug.headers).toEqual({ Accept: "application/json" });
+    expect(bundler.headers).toEqual({ Accept: "application/json", "x-api-key": TRACKER_KEY });
+    expect(
+      h.rpcHeaders.every((x) => !Object.keys(x).some((k) => k.toLowerCase() === "x-api-key")),
+    ).toBe(true);
+    // Dispatch: at or after R, with the LP batch and mint account, before the first readiness poll.
+    const { ledger, verification } = await bundleOf(h, r);
+    expect(verification.integrity.status).toBe("VERIFIED");
+    const R = R_OF(r).retrievedAtMs;
+    const entries = ["LP_BATCH", "MINT_ACCOUNT", "RUGCHECK", "BUNDLER"].map(
+      (c) => owned(ledger, c)!,
+    );
+    for (const e of entries) {
+      expect(e.owner).toBe("SECURITY");
+      expect(e.dispatchedAtMs).toBeGreaterThanOrEqual(R);
+    }
+    const [lp, , rc, bd] = entries as Doc[];
+    expect(rc!.lane).toBe("RUGCHECK");
+    expect(bd!.lane).toBe("SOLANA_TRACKER");
+    // Dispatched together right after the enumeration decided, not behind the 2,500 ms RPC pacing
+    // that delays the LP batch, and before the readiness wait (D waits for all four).
+    const decided = r.decision.state!.enumeration.decidedAtMs as number;
+    expect(rc!.dispatchedAtMs).toBe(decided);
+    expect(bd!.dispatchedAtMs).toBe(decided);
+    expect(rug.at).toBe(decided);
+    expect(bundler.at).toBe(decided);
+    expect(lp!.dispatchedAtMs).toBeGreaterThanOrEqual(rc!.dispatchedAtMs);
+    expect(lp!.seq).toBeGreaterThan(bd!.seq);
+    expect(r.decision.decisionTimeMs!).toBeGreaterThanOrEqual(
+      Math.max(...entries.map((e) => e.completedAtMs as number)),
+    );
+    // The SOLANA_RPC count equals V3's for the same script.
+    const v3run = await compose(v3());
+    expect(h.calls.length).toBe(v3run.h.calls.length);
+    expect(v3run.h.providerCalls).toHaveLength(0);
+    // The key: in no file the run wrote, so in no ledger, bundle or report.
+    for (const file of allFiles(h.root)) {
+      expect(readFileSync(file).includes(TRACKER_KEY), file).toBe(false);
+    }
+    const lc = lifecycleOf(r);
+    expect(lc.profile.label).toBe(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4_LABEL);
+    expect(Object.keys(lc.security.requests).sort()).toEqual(
+      ["BUNDLER", "LP_BATCH", "MINT_ACCOUNT", "RUGCHECK"].sort(),
+    );
+    expect(readJson(resultDir(r), f.manifest).version).toBe(4);
+  }, 300_000);
+
+  it("T3-Q01: a genuine V4 run is QUALIFIED with the recomputed Gate 11 inputs; flags false", async () => {
+    const { h, r } = genuine;
+    const v = await verifyV3(h, r);
+    expect(v).toMatchObject({
+      status: "VERIFIED",
+      codes: [],
+      outcome: "DECIDED_PAPER_FLOW_ELIGIBLE",
+    });
+    expect(v.security).toMatchObject({ status: "VERIFIED", findings: [] });
+    const x = v.qualification!;
+    expect(x.status).toBe("QUALIFIED");
+    expect(x.reasons).toEqual([]);
+    expect(x.gate11Inputs).toEqual({
+      source: "RECOMPUTED_FROM_SEALED_EVIDENCE_AT_D",
+      decisionTimeMs: r.decision.decisionTimeMs,
+      candidateMint: CANDIDATE,
+      rugScore: x.projection!.security!.providerValues!.rugScore,
+      hasDangerRisk: false,
+      top10HolderPct: 0.09,
+      holdersCount: 450,
+      bundlerPct: 0.02,
+      bundlerProvenance: "PROVIDER_REPORTED_UNVERIFIED",
+      bundlerMetric: "INITIAL_LAUNCH_ALLOCATION_PROXY",
+      requireVerifiedHolders: true,
+      thresholdsApplied: false,
+      strategyGateAdmitted: false,
+    });
+    expect(typeof x.gate11Inputs!.rugScore).toBe("number");
+    expect(Object.values(x.flags).every((flag) => flag === false)).toBe(true);
+    expect(Object.values(r.nonCertifications).every((flag) => flag === false)).toBe(true);
+    const bound = await bundleOf(h, r);
+    expect(bound.schema).toMatchObject({ evidenceSchemaVersion: 2 });
+    expect(bound.schema!.captureLedger!.map((e) => e.purpose).sort()).toEqual(
+      Object.values(CPMM_SECURITY_PURPOSES).slice().sort(),
+    );
+    expect(bound.verification.scoped).toMatchObject({
+      rugCheckRequirement: "REQUIRED",
+      bundlerRequirement: "REQUIRED",
+      securityRequirementsComplete: true,
+      requirementCodes: [],
+    });
+    // The composition's own after-seal verification carries the same report.
+    expect((r.resultBundle!.verification as typeof v).qualification).toEqual(x);
+  }, 300_000);
+
+  it("T3-Q02/Q03: a missing required field is EVIDENCE_UNUSABLE; Gate 11-failing values stay QUALIFIED", async () => {
+    const missing = await runQ(
+      v4(
+        {},
+        {},
+        {
+          rug: () => {
+            const report = rugReport();
+            delete report.totalHolders;
+            return Response.json(report);
+          },
+        },
+      ),
+    );
+    expect(missing.v.qualification).toMatchObject({
+      status: "NOT_QUALIFIED",
+      primaryClass: "EVIDENCE_MISSING",
+      reasons: ["EVIDENCE_UNUSABLE:RUGCHECK:REQUIRED_FIELD_MISSING:holdersCount"],
+      gate11Inputs: null,
+    });
+    const failing = await runQ(
+      v4(
+        {},
+        {},
+        {
+          rug: () =>
+            Response.json(
+              rugReport({
+                score: 900,
+                score_normalised: 90,
+                risks: [{ name: "danger risk", level: "danger" }],
+                topHolders: [
+                  { address: "HOLDER_A", pct: 60 },
+                  { address: "HOLDER_B", pct: 30 },
+                ],
+              }),
+            ),
+          bundler: () =>
+            Response.json(syntheticSolanaTrackerBundlersPayload({ initialPercentage: 95 })),
+        },
+      ),
+    );
+    expect(failing.v.qualification!.status).toBe("QUALIFIED");
+    expect(failing.v.qualification!.gate11Inputs).toMatchObject({
+      hasDangerRisk: true,
+      top10HolderPct: 0.9,
+      bundlerPct: 0.95,
+      thresholdsApplied: false,
+      strategyGateAdmitted: false,
+    });
+  }, 300_000);
+
+  it("T3-R02/R03: an unusable enumeration dispatches no provider call; a second dispatch is refused by its ceiling", async () => {
+    const unusable = await compose(v4({ slotStatus: 503 }));
+    expect(unusable.r.decision.captured).toBe(false);
+    expect(unusable.h.providerCalls).toHaveLength(0);
+    const second = await compose(
+      v4({ over: { testSeams: { secondProviderDispatch: () => true } } as never }),
+    );
+    expect(second.h.providerCalls).toHaveLength(2);
+    expect(lifecycleOf(second.r).security.observerFailures.slice().sort()).toEqual([
+      "SECOND_DISPATCH_REFUSED:RUGCHECK_ATTEMPT_CEILING_REACHED",
+      "SECOND_DISPATCH_REFUSED:SOLANA_TRACKER_ATTEMPT_CEILING_REACHED",
+    ]);
+  }, 300_000);
+
+  it("T3-S01/S06: a RugCheck 429 before capture: no decision, no bundle; diagnostics from recorded fields only", async () => {
+    const { h, r } = await compose(v4({}, {}, { rug: () => status429() }));
+    expect(r.decision.captured).toBe(false);
+    expect(["DECISION_NOT_CAPTURED", "OBSERVATION_ENDED_BEFORE_DECISION"]).toContain(r.outcome);
+    expect(r.run!.status).toBe("FAILED");
+    expect(r.run!.firstFailure).toMatchObject({ stage: "OBSERVATION", code: "SESSION_STOPPED" });
+    expect(r.run!.session.stopReason).toBe("HTTP_429_RECEIVED");
+    expect(r.security).toEqual({
+      role: "SECURITY",
+      status: "ABSENT",
+      reason: "DECISION_NOT_CAPTURED",
+    });
+    expect(existsSync(path.join(h.root, "data", "research", "cpmm-security"))).toBe(false);
+    // The sealed observation session ledger retains the provider entry.
+    const src = sourcesOf(h, r);
+    const obs = readJson(src.observation!, CPMM_EVIDENCE_FILES.sessionLedger);
+    const entry = (obs.window.value as Doc[]).find((w) => w.lane === "RUGCHECK")!;
+    expect(entry).toMatchObject({
+      purpose: "RUGCHECK_REPORT",
+      owner: "SECURITY",
+      httpStatus: 429,
+      error: "HTTP_429_RECEIVED",
+    });
+    // Q (when present) carries no provider reason.
+    const v = await verifyV3(h, r);
+    const reasons = v.qualification?.reasons ?? [];
+    expect(reasons.some((x) => /RUGCHECK|BUNDLER/.test(x))).toBe(false);
+    expect(v.qualification?.gate11Inputs ?? null).toBeNull();
+  }, 300_000);
+
+  it("T3-S02/S03: a 429 in the same millisecond as D: stop first gives no decision; capture first keeps it", async () => {
+    const stopFirst = await compose(
+      v4(PENDING_AT_F, {}, { rug: (h) => answerAt(h, F_DEFAULT, status429) }),
+    );
+    expect(stopFirst.r.decision.captured).toBe(false);
+    expect(stopFirst.r.run!.session.stopReason).toBe("HTTP_429_RECEIVED");
+    expect(stopFirst.r.security).toMatchObject({
+      status: "ABSENT",
+      reason: "DECISION_NOT_CAPTURED",
+    });
+
+    const { h, r, v } = await runQ(
+      v4(PENDING_AT_F, {}, { rug: (h) => answerAfterPollAt(h, F_DEFAULT, status429) }),
+    );
+    const D = r.decision.decisionTimeMs!;
+    expect(D).toBe(F_DEFAULT);
+    expect(r.outcome).toBe("DECIDED_REFUSED");
+    expect(r.run!.status).toBe("FAILED");
+    expect(r.run!.session.stopReason).toBe("HTTP_429_RECEIVED");
+    expect(r.security?.status).toBe("PRESENT");
+    const { ledger, schema } = await bundleOf(h, r);
+    const rug = owned(ledger, "RUGCHECK")!;
+    expect(rug).toMatchObject({ completedAtMs: D, error: "HTTP_429_RECEIVED", httpStatus: 429 });
+    const captured = schema!.captureLedger!.find((e) => e.seq === rug.seq)!;
+    expect(captured.completedAtMs).toBeNull();
+    expect(v.security?.status).toBe("VERIFIED");
+    expect(v.qualification).toMatchObject({
+      status: "NOT_QUALIFIED",
+      primaryClass: "FLOW_NOT_ELIGIBLE",
+    });
+    expect(v.qualification!.reasons).toEqual(
+      expect.arrayContaining([
+        "FLOW_NOT_ELIGIBLE",
+        "MISSING_REQUIRED_EVIDENCE:RUGCHECK:NOT_COMPLETE_BY_D",
+        "MISSING_REQUIRED_EVIDENCE:RUGCHECK:ERROR:HTTP_429_RECEIVED",
+      ]),
+    );
+    expect(v.qualification!.gate11Inputs).toBeNull();
+  }, 300_000);
+
+  it("T3-S04/S05: a Solana Tracker 429 after D; redirects before and after capture are never followed", async () => {
+    const after = await runQ(
+      v4(PENDING_AT_F, {}, { bundler: (h) => answerAt(h, F_DEFAULT + 300, status429) }),
+    );
+    const D = after.r.decision.decisionTimeMs!;
+    expect(after.r.outcome).toBe("DECIDED_REFUSED");
+    const bundler = owned((await bundleOf(after.h, after.r)).ledger, "BUNDLER")!;
+    expect(bundler.completedAtMs).toBeGreaterThan(D);
+    expect(after.v.qualification!.reasons).toEqual(
+      expect.arrayContaining([
+        "MISSING_REQUIRED_EVIDENCE:BUNDLER:NOT_COMPLETE_BY_D",
+        "MISSING_REQUIRED_EVIDENCE:BUNDLER:ERROR:HTTP_429_RECEIVED",
+      ]),
+    );
+    const redirect = () =>
+      new Response(null, {
+        status: 302,
+        headers: { location: "https://elsewhere.example.test/" },
+      });
+    const opaque = () =>
+      Object.defineProperty(new Response(null, { status: 200 }), "type", {
+        value: "opaqueredirect",
+      });
+    const followed = () => Object.defineProperty(Response.json({}), "redirected", { value: true });
+    for (const [name, make] of [
+      ["302", redirect],
+      ["opaque", opaque],
+      ["redirected", followed],
+    ] as const) {
+      const before = await compose(v4({}, {}, { rug: () => make() }));
+      expect(before.r.decision.captured, name).toBe(false);
+      expect(before.r.run!.session.stopReason, name).toBe("HTTP_REDIRECT_REJECTED");
+      expect(before.h.providerCalls.map((c) => c.url).sort()).toEqual(
+        [RUG_URL, BUNDLER_URL].sort(),
+      );
+      const late = await compose(
+        v4(PENDING_AT_F, {}, { bundler: (h) => answerAt(h, F_DEFAULT + 300, () => make()) }),
+      );
+      expect(late.r.decision.captured, name).toBe(true);
+      expect(late.r.outcome, name).toBe("DECIDED_REFUSED");
+      expect(late.r.run!.session.stopReason, name).toBe("HTTP_REDIRECT_REJECTED");
+      // The key went to the one checked URL only.
+      expect(
+        late.h.providerCalls.filter((c) => "x-api-key" in c.headers).map((c) => c.url),
+      ).toEqual([BUNDLER_URL]);
+    }
+  }, 600_000);
+
+  it("T3-D01/T02: provider completion at D before capture is complete by D; QUALIFIED at D = F", async () => {
+    const { h, r, v } = await runQ(
+      v4(
+        PENDING_AT_F,
+        {},
+        {
+          rug: (h) => answerAt(h, F_DEFAULT, () => Response.json(rugReport())),
+        },
+      ),
+    );
+    const D = r.decision.decisionTimeMs!;
+    expect(D).toBe(F_DEFAULT);
+    const { ledger, schema } = await bundleOf(h, r);
+    const rug = owned(ledger, "RUGCHECK")!;
+    expect(rug.completedAtMs).toBe(D);
+    expect(schema!.captureLedger!.find((e) => e.seq === rug.seq)!.completedAtMs).toBe(D);
+    expect(v.qualification!.status).toBe("QUALIFIED");
+  }, 300_000);
+
+  it("T3-D02/D03/D04: capture before the same-millisecond completion; the capture ledger is bound", async () => {
+    const { h, r, v } = await runQ(
+      v4(
+        PENDING_AT_F,
+        {},
+        {
+          rug: (h) => answerAfterPollAt(h, F_DEFAULT, () => Response.json(rugReport())),
+        },
+      ),
+    );
+    const D = r.decision.decisionTimeMs!;
+    expect(D).toBe(F_DEFAULT);
+    const { ledger, schema, verification } = await bundleOf(h, r);
+    const rug = owned(ledger, "RUGCHECK")!;
+    expect(rug.completedAtMs).toBe(D);
+    expect(schema!.captureLedger!.find((e) => e.seq === rug.seq)!.completedAtMs).toBeNull();
+    expect(verification.recomputation.recomputed).toMatchObject({
+      rugCheck: { code: "COMPLETED_AFTER_DECISION" },
+    });
+    expect(v.security?.status).toBe("VERIFIED");
+    expect(v.qualification!.reasons).toContain(
+      "MISSING_REQUIRED_EVIDENCE:RUGCHECK:NOT_COMPLETE_BY_D",
+    );
+    expect(v.qualification!.status).toBe("NOT_QUALIFIED");
+
+    // D03: the sealed capture ledger edited to show the entry complete (claims re-derived).
+    const editCapture = (read: (rel: string) => Doc, write: (rel: string, d: unknown) => void) => {
+      const plan = read(S.plan);
+      const e = (plan.captureLedger as Doc[]).find((x) => x.seq === rug.seq)!;
+      e.completedAtMs = D;
+      e.httpStatus = 200;
+      e.bodyComplete = true;
+      write(S.plan, plan);
+    };
+    const edited = resealFiles(h, r, editCapture);
+    const recomputed = (await verifyCpmmSecurityEvidenceForBinding(edited)).verification
+      .recomputation.recomputed;
+    const resealed = resealFiles(h, r, (read, write) => {
+      editCapture(read, write);
+      const claims = read(S.runtimeClaims);
+      claims.claim = recomputed;
+      write(S.runtimeClaims, claims);
+    });
+    const d03 = await rebound(h, r, resealed);
+    expect(d03.security?.status).not.toBe("VERIFIED");
+    expect(d03.security?.findings).toContain(`CAPTURE_LEDGER_MISMATCH:${rug.seq}`);
+
+    // D04: a final ledger entry complete at capture whose completion time was altered.
+    const lp = owned(ledger, "LP_BATCH")!;
+    const moved = resealFiles(h, r, (read, write) => {
+      const l = read(S.ledger);
+      const e = (l.entries as Doc[]).find((x) => x.seq === lp.seq)!;
+      e.completedAtMs = (e.completedAtMs as number) - 1;
+      write(S.ledger, l);
+    });
+    const d04 = await rebound(h, r, moved);
+    expect(d04.security?.status).not.toBe("VERIFIED");
+    expect(
+      [...(d04.security?.findings ?? [])].some((x) => /CAPTURE_LEDGER_TRANSITION/.test(x)),
+      JSON.stringify(d04.security?.findings),
+    ).toBe(true);
+  }, 300_000);
+
+  it("T3-L01: a provider timeout and a network error are row 9 errors; the other components are unchanged", async () => {
+    const { v } = await runQ(
+      v4(
+        {},
+        {},
+        {
+          rug: () => new Promise<Response>(() => undefined),
+          bundler: () => Promise.reject(new TypeError("synthetic network failure")),
+        },
+      ),
+    );
+    const reasons = v.qualification!.reasons;
+    expect(reasons).toContain("MISSING_REQUIRED_EVIDENCE:RUGCHECK:ERROR:REQUEST_TIMED_OUT");
+    expect(reasons.some((x) => x.startsWith("MISSING_REQUIRED_EVIDENCE:BUNDLER:ERROR:"))).toBe(
+      true,
+    );
+    expect(
+      reasons.some((x) => /LP_BATCH|MINT_ACCOUNT|MINT_AUTHORITY|FREEZE|TOKEN_PROGRAM/.test(x)),
+    ).toBe(false);
+    expect(v.qualification!.gate11Inputs).toBeNull();
+  }, 300_000);
+
+  it("T3-T01: an overshoot D = F + 400 with providers complete by D is STALE_DATA, never QUALIFIED", async () => {
+    const s = v4({}, { lpDelayMs: null, mintDelayMs: 300 });
+    const h0 = harness(s);
+    const timers: PaperRequestSessionTimers = {
+      setTimeout: (fn, ms) =>
+        h0.timers.setTimeout(fn, ms <= 100 && h0.state.now + ms === F_DEFAULT ? ms + 400 : ms),
+      clearTimeout: (handle) => h0.timers.clearTimeout(handle),
+    };
+    const options = { ...h0.options(), timers } as CpmmActiveWindowCompositionOptions;
+    const r = await drive(h0, s, runCpmmActiveWindowComposition(options));
+    runs.push({ h: h0, r });
+    expect(r.decision.decisionTimeMs).toBe(F_DEFAULT + 400);
+    expect((r.verifiedAfterCapture as Doc).reconciliation.blocking).toContain("STALE_DATA");
+    const v = await verifyV3(h0, r);
+    expect(v.qualification!.status).not.toBe("QUALIFIED");
+    expect(v.qualification!.primaryClass).toBe("FLOW_NOT_ELIGIBLE");
+    // Providers evaluated at the recorded D, usable by themselves.
+    const parts = v.qualification!.projection!.security!.scoped!.parts;
+    expect(parts.RUGCHECK).toMatchObject({ ok: true });
+    expect(parts.BUNDLER).toMatchObject({ ok: true });
+  }, 300_000);
+
+  it("T3-B01/B03/B04: size limits, an inconclusive scan and the transaction recorder", async () => {
+    const declared = await runQ(
+      v4(
+        {},
+        {},
+        {
+          rug: () =>
+            new Response("{}", {
+              status: 200,
+              headers: { "content-length": String(5 * 1024 * 1024) },
+            }),
+        },
+      ),
+    );
+    expect(declared.v.qualification!.reasons).toContain(
+      "MISSING_REQUIRED_EVIDENCE:RUGCHECK:BODY_NOT_READ",
+    );
+    const streamed = await runQ(
+      v4({}, {}, { rug: () => new Response(`"${"a".repeat(4 * 1024 * 1024 + 16)}"`) }),
+    );
+    const streamedBundle = await bundleOf(streamed.h, streamed.r);
+    expect(
+      streamed.v.qualification!.reasons,
+      JSON.stringify([
+        streamedBundle.verification.retention.components?.RUGCHECK,
+        owned(streamedBundle.ledger, "RUGCHECK"),
+      ]),
+    ).toContain("MISSING_REQUIRED_EVIDENCE:RUGCHECK:BODY_WITHHELD");
+    // B03: more than 4,096 44-character base64-alphabet strings in an otherwise valid report.
+    const many = Array.from({ length: 4_200 }, (_, i) => `A${String(i).padStart(43, "0")}`);
+    const scan = await runQ(v4({}, {}, { rug: () => Response.json(rugReport({ extra: many })) }));
+    const scanBundle = await bundleOf(scan.h, scan.r);
+    expect(scanBundle.verification.retention.components?.RUGCHECK).toMatchObject({
+      response: "WITHHELD",
+    });
+    expect(scan.v.security?.status).toBe("VERIFIED");
+    expect(scan.v.qualification!.reasons).toEqual([
+      "MISSING_REQUIRED_EVIDENCE:RUGCHECK:BODY_WITHHELD",
+    ]);
+    expect(scanBundle.verification.scoped.lpAndAuthoritiesSatisfied).toBe(true);
+    // B04: both provider exchanges are counted keys with no stored body.
+    const { h, r } = genuine;
+    const obsDir = sourcesOf(h, r).observation!;
+    const session = readJson(obsDir, CPMM_EVIDENCE_FILES.sessionLedger);
+    const counts = session.countsByLaneOwnerPurpose as Record<string, number>;
+    expect(counts["RUGCHECK|SECURITY|RUGCHECK_REPORT"]).toBe(1);
+    expect(counts["SOLANA_TRACKER|SECURITY|SOLANA_TRACKER_BUNDLERS"]).toBe(1);
+    const byKey = (session.otherExchanges as { byKey: Doc[] }).byKey;
+    expect(byKey.filter((k) => k.owner === "SECURITY" && k.lane !== "SOLANA_RPC")).toEqual([
+      { lane: "RUGCHECK", owner: "SECURITY", purpose: "RUGCHECK_REPORT", count: 1 },
+      { lane: "SOLANA_TRACKER", owner: "SECURITY", purpose: "SOLANA_TRACKER_BUNDLERS", count: 1 },
+    ]);
+    const index = JSON.stringify(readJson(obsDir, CPMM_EVIDENCE_FILES.exchangeIndex));
+    expect(index.includes("RUGCHECK")).toBe(false);
+    expect(index.includes("SOLANA_TRACKER")).toBe(false);
+  }, 600_000);
+
+  it("T3-V01/V02/V04: claim and ledger tampers and a version pairing mismatch fail the role", async () => {
+    const { h, r } = genuine;
+    // V01: one metric changed in the sealed claim, resealed.
+    const claim = resealFiles(h, r, (read, write) => {
+      const c = read(S.runtimeClaims);
+      c.claim.bundler.bundlerPct = 0.5;
+      write(S.runtimeClaims, c);
+    });
+    const v01 = await rebound(h, r, claim);
+    expect(v01.security?.status).not.toBe("VERIFIED");
+    expect(v01.qualification).toMatchObject({ status: "NOT_EVALUABLE", gate11Inputs: null });
+    // V02: a provider purpose moved to the wrong lane.
+    const lane = resealFiles(h, r, (read, write) => {
+      const l = read(S.ledger);
+      const e = (l.entries as Doc[]).find((x) => x.purpose === "RUGCHECK_REPORT")!;
+      e.lane = "SOLANA_TRACKER";
+      write(S.ledger, l);
+    });
+    expect((await rebound(h, r, lane)).security?.status).not.toBe("VERIFIED");
+    // V04: a version 4 result linked to a bundle that declares schema 1.
+    const pairing = resealFiles(h, r, (read, write) => {
+      const m = read(S.manifest);
+      m.evidenceSchemaVersion = 1;
+      write(S.manifest, m);
+    });
+    const v04 = await rebound(h, r, pairing);
+    expect(v04.security?.status).not.toBe("VERIFIED");
+  }, 300_000);
+
+  it("T3-C01: a key or origin echoed in a provider body is redacted or withheld; the key is in no file", async () => {
+    const { h, r } = await compose(
+      v4(
+        {},
+        {},
+        {
+          rug: () =>
+            Response.json(rugReport({ echo: `${CPMM_SOLANA_TRACKER_ORIGIN}?k=${TRACKER_KEY}` })),
+          bundler: () =>
+            Response.json(
+              syntheticSolanaTrackerBundlersPayload({ echo: TRACKER_KEY.toUpperCase() }),
+            ),
+        },
+      ),
+    );
+    const bound = await bundleOf(h, r);
+    expect(bound.verification.integrity.status).toBe("VERIFIED");
+    for (const c of ["RUGCHECK", "BUNDLER"] as const) {
+      expect(["REDACTED", "WITHHELD"]).toContain(
+        (bound.verification.retention.components as Doc)[c].response,
+      );
+    }
+    for (const file of allFiles(h.root)) {
+      const text = readFileSync(file, "utf8").toLowerCase();
+      expect(text.includes(TRACKER_KEY.toLowerCase()), file).toBe(false);
+    }
+    // The fixture's own "SYNTHETIC" labels share the credentials' first 8 characters: withheld.
+    const labelled = await compose(
+      v4({}, {}, { rug: () => Response.json(syntheticRugCheckReport({ mint: CANDIDATE })) }),
+    );
+    expect(
+      ((await bundleOf(labelled.h, labelled.r)).verification.retention.components as Doc).RUGCHECK,
+    ).toMatchObject({ response: "WITHHELD", handling: "WITHHELD_SANITIZER" });
+  }, 300_000);
+
+  it("T3-H01: V1 to V3 make no provider request and keep their versions and Q output", async () => {
+    for (const over of [{}, { limits: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2 }]) {
+      const { h, r } = await compose({ ...ACTIVE, over });
+      expect(h.providerCalls).toHaveLength(0);
+      expect(readJson(resultDir(r), f.manifest).version).not.toBe(4);
+    }
+    const three = await compose(v3());
+    expect(three.h.providerCalls).toHaveLength(0);
+    expect(readJson(resultDir(three.r), f.manifest).version).toBe(3);
+    const v = await verifyV3(three.h, three.r);
+    expect(v.qualification!.status).toBe("REQUIREMENTS_UNDECIDED");
+    expect("gate11Inputs" in v.qualification!).toBe(false);
+    expect((await bundleOf(three.h, three.r)).schema).toMatchObject({
+      evidenceSchemaVersion: 1,
+      requirementPolicy: null,
+      captureLedger: null,
+    });
   }, 300_000);
 });

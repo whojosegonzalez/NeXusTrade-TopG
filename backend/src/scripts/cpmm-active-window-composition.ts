@@ -15,7 +15,10 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { types as utilTypes } from "node:util";
 import { PublicKey } from "@solana/web3.js";
-import { evaluateCpmmPaperSecurityContext } from "../candidate-scanner/CpmmPaperSecurityContext.js";
+import {
+  CPMM_T3_REQUIREMENT_POLICY_V1,
+  evaluateCpmmPaperSecurityContext,
+} from "../candidate-scanner/CpmmPaperSecurityContext.js";
 import { RAYDIUM_CPMM_PROGRAM_ID } from "../candidate-scanner/RaydiumCpmmSwapDecoder.js";
 import type { CpmmOwnerQueueTransition } from "../candidate-scanner/CpmmPoolConnectionOwner.js";
 import {
@@ -42,12 +45,14 @@ import {
   CPMM_SECURITY_PURPOSES,
   buildCpmmSecurityEvaluationInput,
   captureCpmmSecurityExchange,
+  projectCpmmSecurityCaptureEntry,
   sealCpmmSecurityEvidence,
   type CpmmSecurityComponentSlot,
   type CpmmSecurityRawExchange,
   type SealCpmmSecurityEvidenceInput,
 } from "./cpmm-security-evidence.js";
 import {
+  CPMM_RUN_REVIEWED_PROVIDER_LANES,
   runCpmmPoolObservation,
   type CpmmObservationRunLimits,
   type CpmmObservationRunOptions,
@@ -158,6 +163,46 @@ export const PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3: CpmmObservationRunLi
   },
 });
 
+/**
+ * T3 (`cpmm-t3-provider-requirements-step7-contract.md` §9.1): V3 with exactly the reviewed provider
+ * lanes enabled, one attempt each, and 34 HTTP attempts (32 `SOLANA_RPC` + 1 + 1). DexScreener stays
+ * disabled. Proposed for offline planning only; not approved for live use.
+ */
+export const PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4_LABEL =
+  "PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4" as const;
+export const PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4: CpmmObservationRunLimits = deepFreeze({
+  ...PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3,
+  session: {
+    ...PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3.session,
+    maxHttpAttempts:
+      PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3.session.lanes.SOLANA_RPC.maxAttempts +
+      CPMM_RUN_REVIEWED_PROVIDER_LANES.additionalHttpAttempts,
+    lanes: {
+      ...PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3.session.lanes,
+      RUGCHECK: { ...CPMM_RUN_REVIEWED_PROVIDER_LANES.RUGCHECK },
+      SOLANA_TRACKER: { ...CPMM_RUN_REVIEWED_PROVIDER_LANES.SOLANA_TRACKER },
+    },
+  },
+});
+
+/**
+ * T3 §4.3: the reviewed provider origins and paths. Defined here, not imported from the bundler
+ * capture tool (which imports the environment loader); a test checks the Solana Tracker origin
+ * equals `SOLANA_TRACKER_DATA_API_BASE_URL`. No caller-supplied base URL exists.
+ */
+export const CPMM_RUGCHECK_ORIGIN = "https://api.rugcheck.xyz" as const;
+export const CPMM_SOLANA_TRACKER_ORIGIN = "https://data.solanatracker.io" as const;
+export const CPMM_PROVIDER_PATHS = Object.freeze({
+  RUGCHECK: (mint: string) => `/v1/tokens/${mint}/report`,
+  BUNDLER: (mint: string) => `/tokens/${mint}/bundlers`,
+});
+/**
+ * T3 §13 item 2: the Solana Tracker key is 1 to 256 characters, each printable ASCII without
+ * whitespace (0x21 to 0x7E); anything else is `PROVIDER_CREDENTIAL_INVALID`.
+ */
+export const CPMM_PROVIDER_CREDENTIAL_MAX_CHARS = 256;
+const PROVIDER_KEY = /^[\x21-\x7E]+$/;
+
 /** Stage 4c: fixed, not configurable, kept apart from the V1/V2 constants (§5, §8.1). */
 export const CPMM_ACTIVE_WINDOW_SECURITY_CONSTANTS = Object.freeze({
   /** The LP batch and the mint account, on top of the eight reserved attempts. */
@@ -183,7 +228,11 @@ export const CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_VERSION_KEYS = Object.freeze(
  * when the profile fits). With `security` (Stage 4c §5.2) the allocation also reserves the two
  * security attempts. Pure; never throws.
  */
-export function checkCpmmActiveWindowProfile(limits: unknown, security = false): string[] {
+export function checkCpmmActiveWindowProfile(
+  limits: unknown,
+  security = false,
+  providers = false,
+): string[] {
   try {
     const l = limits as CpmmObservationRunLimits;
     const o = l.owner;
@@ -221,14 +270,28 @@ export function checkCpmmActiveWindowProfile(limits: unknown, security = false):
     ) {
       codes.push("PROFILE_INSUFFICIENT:OBSERVATION");
     }
+    // T3 §4.2: with providers, the session total adds exactly one attempt per provider lane.
+    const providerAttempts = providers
+      ? CPMM_RUN_REVIEWED_PROVIDER_LANES.additionalHttpAttempts
+      : 0;
     if (
-      s.maxHttpAttempts !== s.lanes.SOLANA_RPC.maxAttempts ||
-      s.maxHttpAttempts <
+      s.maxHttpAttempts !== s.lanes.SOLANA_RPC.maxAttempts + providerAttempts ||
+      s.lanes.SOLANA_RPC.maxAttempts <
         C.reservedAttempts +
           (security ? CPMM_ACTIVE_WINDOW_SECURITY_CONSTANTS.reservedAttempts : 0) +
           l.adapter.maxTrackedSignatures
     ) {
       codes.push("PROFILE_INSUFFICIENT:ALLOCATION");
+    }
+    if (providers) {
+      const r = CPMM_RUN_REVIEWED_PROVIDER_LANES;
+      const same = (lane: "RUGCHECK" | "SOLANA_TRACKER") =>
+        s.lanes[lane].maxAttempts === r[lane].maxAttempts &&
+        s.lanes[lane].pacingMs === r[lane].pacingMs &&
+        s.lanes[lane].maxResponseBytes === r[lane].maxResponseBytes;
+      if (!same("RUGCHECK") || !same("SOLANA_TRACKER") || s.lanes.DEXSCREENER.maxAttempts !== 0) {
+        codes.push("PROFILE_INSUFFICIENT:PROVIDER_LANES");
+      }
     }
     return codes;
   } catch {
@@ -299,7 +362,16 @@ export interface CpmmActiveWindowCompositionOptions extends Omit<
     readonly dropSecurityCapture?: (component: string) => boolean;
     /** Stage 4c tests only: treat a tracked security request as never settling (§8.1). */
     readonly holdSecurityRequest?: (component: string) => boolean;
+    /** T3 tests only (T3-O01): alter a provider URL after it is built, before it is checked. */
+    readonly providerRequestUrl?: (component: string, url: URL) => URL;
+    /** T3 tests only (T3-R03): one extra dispatch on a provider lane right after the first. */
+    readonly secondProviderDispatch?: (component: string) => boolean;
   };
+  /**
+   * T3 (V4 only): the Solana Tracker key, accepted only after the V4 profile is recognized and the
+   * provider URLs are checked (§4.3). Synthetic in tests; never read from the environment here.
+   */
+  readonly providerCredentials?: { readonly solanaTrackerApiKey: string };
   /**
    * Stage 4c (V3 only): retrieve, evaluate and seal the LP batch and the mint account. Requires the
    * V3 limits and the scoped window semantics; selects the V3 profile label explicitly.
@@ -416,11 +488,16 @@ function sleep(
 
 // --- Stage 4c module-private helpers ------------------------------------------------------------
 
-type SecurityComponent = "LP_BATCH" | "MINT_ACCOUNT";
+type SecurityComponent = "LP_BATCH" | "MINT_ACCOUNT" | "RUGCHECK" | "BUNDLER";
 const SECURITY_COMPONENTS: readonly SecurityComponent[] = ["LP_BATCH", "MINT_ACCOUNT"];
-const SECURITY_COMPONENT_OF_PURPOSE = new Map<string, SecurityComponent>(
-  SECURITY_COMPONENTS.map((c) => [CPMM_SECURITY_PURPOSES[c], c]),
-);
+/** T3 (V4): the two RPC components and both providers. */
+const V4_SECURITY_COMPONENTS: readonly SecurityComponent[] = [
+  "LP_BATCH",
+  "MINT_ACCOUNT",
+  "RUGCHECK",
+  "BUNDLER",
+];
+const PROVIDER_LANE = Object.freeze({ RUGCHECK: "RUGCHECK", BUNDLER: "SOLANA_TRACKER" } as const);
 interface TrackedSecurityRequest {
   called: boolean;
   jsonRpcId: number | null;
@@ -503,7 +580,13 @@ export async function runCpmmActiveWindowComposition(
   // 0. Setup: nothing is constructed or written before these pass.
   const o = ownData(options);
   if (o === null) return setup("OPTIONS_INVALID");
-  const { historyComponentVersions, testSeams, securityRetrieval, ...runFields } = o;
+  const {
+    historyComponentVersions,
+    testSeams,
+    securityRetrieval,
+    providerCredentials,
+    ...runFields
+  } = o;
   const versions = ownData(historyComponentVersions);
   if (
     versions === null ||
@@ -520,9 +603,13 @@ export async function runCpmmActiveWindowComposition(
   if (sealSeam !== undefined && typeof sealSeam !== "function") return setup("TEST_SEAMS_INVALID");
   const dropSeam = seams?.dropSecurityCapture;
   const holdSeam = seams?.holdSecurityRequest;
+  const urlSeam = seams?.providerRequestUrl;
+  const secondSeam = seams?.secondProviderDispatch;
   if (
     (dropSeam !== undefined && typeof dropSeam !== "function") ||
-    (holdSeam !== undefined && typeof holdSeam !== "function")
+    (holdSeam !== undefined && typeof holdSeam !== "function") ||
+    (urlSeam !== undefined && typeof urlSeam !== "function") ||
+    (secondSeam !== undefined && typeof secondSeam !== "function")
   ) {
     return setup("TEST_SEAMS_INVALID");
   }
@@ -558,13 +645,31 @@ export async function runCpmmActiveWindowComposition(
       return false;
     }
   })();
+  // T3 §4.2: V4 is recognized exactly as V3 is, by the profile digest.
+  const isV4Limits = ((): boolean => {
+    try {
+      return (
+        cpmmActiveWindowProfileSha256(runFields.limits) ===
+        cpmmActiveWindowProfileSha256(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4)
+      );
+    } catch {
+      return false;
+    }
+  })();
   const securityEnabled = securityVersions !== null;
-  if (securityEnabled && !isV3Limits) return setup("SECURITY_REQUIRES_PROFILE_V3");
+  if (providerCredentials !== undefined && !isV4Limits) {
+    return setup("PROVIDER_CREDENTIAL_REQUIRES_PROFILE_V4");
+  }
+  if (securityEnabled && !isV3Limits && !isV4Limits) return setup("SECURITY_REQUIRES_PROFILE_V3");
   if (securityEnabled && windowSemantics !== CPMM_WINDOW_SCOPED_FAILURES) {
     return setup("SECURITY_REQUIRES_WINDOW_SEMANTICS");
   }
   if (!securityEnabled && isV3Limits) return setup("PROFILE_V3_REQUIRES_SECURITY_RETRIEVAL");
-  const profileCodes = checkCpmmActiveWindowProfile(runFields.limits, securityEnabled);
+  if (!securityEnabled && isV4Limits) return setup("PROFILE_V4_REQUIRES_SECURITY_RETRIEVAL");
+  if (isV4Limits && providerCredentials === undefined) {
+    return setup("PROFILE_V4_REQUIRES_PROVIDER_CREDENTIAL");
+  }
+  const profileCodes = checkCpmmActiveWindowProfile(runFields.limits, securityEnabled, isV4Limits);
   if (profileCodes.length > 0) return setup(profileCodes.join(","));
   const projectRoot = runFields.projectRoot;
   const runId = runFields.runId;
@@ -590,6 +695,69 @@ export async function runCpmmActiveWindowComposition(
   const rpcUrl = endpoints.rpcUrl;
   const streamUrl = endpoints.streamUrl;
   const secrets = secretList as string[];
+  // T3 §4.3: URLs from the fixed origins, checked, and only then the key (V4 only).
+  let providerRequests: {
+    readonly RUGCHECK: { readonly url: string; readonly headers: Readonly<Record<string, string>> };
+    readonly BUNDLER: { readonly url: string; readonly headers: Readonly<Record<string, string>> };
+  } | null = null;
+  if (isV4Limits) {
+    const mint = String(target.candidateMint);
+    const checked = (component: "RUGCHECK" | "BUNDLER", origin: string): string | null => {
+      try {
+        let url = new URL(CPMM_PROVIDER_PATHS[component](mint), origin);
+        if (typeof urlSeam === "function") {
+          url = (urlSeam as (c: string, u: URL) => URL)(component, new URL(url.href));
+        }
+        if (
+          !(url instanceof URL) ||
+          url.protocol !== "https:" ||
+          url.origin !== origin ||
+          url.username !== "" ||
+          url.password !== "" ||
+          url.search !== "" ||
+          url.hash !== "" ||
+          url.pathname !== CPMM_PROVIDER_PATHS[component](mint)
+        ) {
+          return null;
+        }
+        return url.href;
+      } catch {
+        return null;
+      }
+    };
+    const rugCheckUrl = checked("RUGCHECK", CPMM_RUGCHECK_ORIGIN);
+    const bundlerUrl = checked("BUNDLER", CPMM_SOLANA_TRACKER_ORIGIN);
+    if (rugCheckUrl === null || bundlerUrl === null) return setup("PROVIDER_ORIGIN_MISMATCH");
+    const pc = ownData(providerCredentials);
+    const key = pc?.solanaTrackerApiKey;
+    if (
+      pc === null ||
+      Object.keys(pc).length !== 1 ||
+      typeof key !== "string" ||
+      key.length === 0 ||
+      key.length > CPMM_PROVIDER_CREDENTIAL_MAX_CHARS ||
+      !PROVIDER_KEY.test(key)
+    ) {
+      return setup("PROVIDER_CREDENTIAL_INVALID");
+    }
+    // Redacted everywhere from here on: the run, the sealers and the residue scans.
+    secrets.push(key);
+    providerRequests = Object.freeze({
+      RUGCHECK: Object.freeze({
+        url: rugCheckUrl,
+        headers: Object.freeze({ Accept: "application/json" }),
+      }),
+      BUNDLER: Object.freeze({
+        url: bundlerUrl,
+        headers: Object.freeze({ Accept: "application/json", "x-api-key": key }),
+      }),
+    });
+  }
+  const providersEnabled = providerRequests !== null;
+  const activeComponents = providersEnabled ? V4_SECURITY_COMPONENTS : SECURITY_COMPONENTS;
+  const componentOfPurpose = new Map<string, SecurityComponent>(
+    activeComponents.map((c) => [CPMM_SECURITY_PURPOSES[c], c]),
+  );
   const limits = runFields.limits as CpmmObservationRunLimits;
   const bootstrapId = `${runId}-bootstrap`;
   const enumerationId = `${runId}-enumeration`;
@@ -651,7 +819,12 @@ export async function runCpmmActiveWindowComposition(
     lpKeys: null as readonly [string, string, string, string] | null,
     lpNotRequested: null as string | null,
     floor: null as number | null,
-    tracked: { LP_BATCH: tracked(), MINT_ACCOUNT: tracked() },
+    tracked: {
+      LP_BATCH: tracked(),
+      MINT_ACCOUNT: tracked(),
+      RUGCHECK: tracked(),
+      BUNDLER: tracked(),
+    } as Record<SecurityComponent, TrackedSecurityRequest>,
     captures: new Map<number, CpmmSecurityRawExchange>(),
     observerFailures: [] as string[],
     settleWait: null as { waited: boolean; boundReached: boolean } | null,
@@ -660,7 +833,7 @@ export async function runCpmmActiveWindowComposition(
     if (sec.closed) return;
     const entry = e.entry;
     if (entry.owner !== "SECURITY") return;
-    const component = SECURITY_COMPONENT_OF_PURPOSE.get(entry.purpose);
+    const component = componentOfPurpose.get(entry.purpose);
     if (component === undefined) return;
     if (typeof dropSeam === "function" && (dropSeam as (c: string) => boolean)(component)) {
       sec.observerFailures.push(`CAPTURE_DROPPED:${component}`);
@@ -677,28 +850,64 @@ export async function runCpmmActiveWindowComposition(
     }
     sec.captures.set(entry.seq, captured.exchange);
   };
-  /** §3.2: both calls made in order, neither awaited; the queue signal is a wait signal only. */
+  /**
+   * §3.2: the calls made in order, none awaited; the queue signal is a wait signal only. T3 §4.1
+   * (V4): the two provider calls follow on their own lanes, owner SECURITY, one attempt each.
+   */
   const startSecurity = (session: PaperRequestSession, floor: number): void => {
     sec.reached = true;
     sec.floor = floor;
-    const call = (component: SecurityComponent, identity: string, body: (id: number) => string) => {
+    const call = (
+      component: SecurityComponent,
+      identity: string,
+      body: ((id: number) => string) | null,
+    ) => {
       const t = sec.tracked[component];
-      // Caller-assigned and explicit: the session records the id it is given.
-      const id = session.nextJsonRpcId();
       t.called = true;
-      t.jsonRpcId = id;
-      const p = session.dispatch({
-        lane: "SOLANA_RPC",
-        owner: "SECURITY",
-        purpose: CPMM_SECURITY_PURPOSES[component],
-        requestedIdentity: identity,
-        url: rpcUrl,
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: body(id),
-        jsonRpcId: id,
-        waitSignals: [sec.queue.signal],
-      });
+      let p: Promise<PaperRequestExchange>;
+      if (body !== null) {
+        // Caller-assigned and explicit: the session records the id it is given.
+        const id = session.nextJsonRpcId();
+        t.jsonRpcId = id;
+        p = session.dispatch({
+          lane: "SOLANA_RPC",
+          owner: "SECURITY",
+          purpose: CPMM_SECURITY_PURPOSES[component],
+          requestedIdentity: identity,
+          url: rpcUrl,
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: body(id),
+          jsonRpcId: id,
+          waitSignals: [sec.queue.signal],
+        });
+      } else {
+        const provider = component as "RUGCHECK" | "BUNDLER";
+        const request = providerRequests![provider];
+        const dispatchProvider = () =>
+          session.dispatch({
+            lane: PROVIDER_LANE[provider],
+            owner: "SECURITY",
+            purpose: CPMM_SECURITY_PURPOSES[provider],
+            requestedIdentity: identity,
+            url: request.url,
+            method: "GET",
+            headers: { ...request.headers },
+            waitSignals: [sec.queue.signal],
+          });
+        p = dispatchProvider();
+        // T3-R03 (tests only): a second dispatch on the same lane is refused by its ceiling.
+        if (typeof secondSeam === "function" && (secondSeam as (c: string) => boolean)(provider)) {
+          const second = dispatchProvider();
+          second.then(
+            (x) => {
+              if (!x.dispatched) sec.observerFailures.push(`SECOND_DISPATCH_REFUSED:${x.error}`);
+              else sec.observerFailures.push(`SECOND_DISPATCH_SENT:${provider}`);
+            },
+            () => sec.observerFailures.push(`SECOND_DISPATCH_REJECTED:${provider}`),
+          );
+        }
+      }
       const held =
         typeof holdSeam === "function" && (holdSeam as (c: string) => boolean)(component) === true;
       t.held = held;
@@ -727,9 +936,13 @@ export async function runCpmmActiveWindowComposition(
       call("LP_BATCH", poolAddress, (id) => cpmmLpRequestBody(id, keys, floor));
     }
     call("MINT_ACCOUNT", candidateMint, (id) => cpmmMintRequestBody(id, candidateMint));
+    if (providersEnabled) {
+      call("RUGCHECK", candidateMint, null);
+      call("BUNDLER", candidateMint, null);
+    }
   };
   const securitySettled = (): boolean =>
-    SECURITY_COMPONENTS.every((c) => !sec.tracked[c].called || sec.tracked[c].settled);
+    activeComponents.every((c) => !sec.tracked[c].called || sec.tracked[c].settled);
 
   const sessionLimits = {
     lifetimeMs: limits.session.lifetimeMs,
@@ -1032,7 +1245,14 @@ export async function runCpmmActiveWindowComposition(
   // 1–8. The accepted run core, with the bounded composition hooks.
   const run = await runCpmmPoolObservation({
     ...(runFields as unknown as CpmmObservationRunOptions),
-    composition: { beforeObservation, duringObservation, beforeObservationSeal },
+    // T3: the key joins the run's secrets so every observation file and scan redacts it.
+    ...(providersEnabled ? { secrets: [...secrets] } : {}),
+    composition: {
+      beforeObservation,
+      duringObservation,
+      beforeObservationSeal,
+      ...(providersEnabled ? { providerLanes: CPMM_RUN_REVIEWED_PROVIDER_LANES.id } : {}),
+    },
   });
   st.captureOpen = false;
   if (run.firstFailure?.stage === "SETUP") return setup(run.firstFailure.code);
@@ -1067,9 +1287,9 @@ export async function runCpmmActiveWindowComposition(
   if (securityEnabled) {
     sec.queue.abort();
     const S = CPMM_ACTIVE_WINDOW_SECURITY_CONSTANTS;
-    const waiting = SECURITY_COMPONENTS.map((c) => sec.tracked[c]).filter(
-      (t) => t.called && !t.settled && t.promise !== null,
-    );
+    const waiting = activeComponents
+      .map((c) => sec.tracked[c])
+      .filter((t) => t.called && !t.settled && t.promise !== null);
     sec.settleWait = { waited: waiting.length > 0, boundReached: false };
     if (waiting.length > 0) {
       const controller = new AbortController();
@@ -1083,7 +1303,7 @@ export async function runCpmmActiveWindowComposition(
       await Promise.resolve();
     }
     sec.closed = true;
-    const unresolved = SECURITY_COMPONENTS.find(
+    const unresolved = activeComponents.find(
       (c) => sec.tracked[c].called && !sec.tracked[c].settled,
     );
     const D0 = st.snapshot?.decisionTimeMs ?? null;
@@ -1097,12 +1317,14 @@ export async function runCpmmActiveWindowComposition(
     const evidence: Record<SecurityComponent, CpmmSecurityComponentSlot | null> = {
       LP_BATCH: null,
       MINT_ACCOUNT: null,
+      RUGCHECK: null,
+      BUNDLER: null,
     };
     if (reason === null && st.session !== null) {
       // §8.2: read once and frozen; nothing is re-read.
       ledger = deepFreeze(clone(st.session.getLedgerSince(0))) as PaperRequestLedgerEntry[];
       const claimed = new Set<number>();
-      for (const c of SECURITY_COMPONENTS) {
+      for (const c of activeComponents) {
         const t = sec.tracked[c];
         const rows = ledger.filter(
           (e) => e.owner === "SECURITY" && e.purpose === CPMM_SECURITY_PURPOSES[c],
@@ -1142,15 +1364,35 @@ export async function runCpmmActiveWindowComposition(
       const raw = deepFreeze({
         lp: evidence.LP_BATCH as CpmmSecurityComponentSlot,
         mintAccount: evidence.MINT_ACCOUNT as CpmmSecurityComponentSlot,
-        rugCheck: { absent: "NOT_REQUESTED" as const },
-        bundler: { absent: "NOT_REQUESTED" as const },
+        rugCheck: providersEnabled
+          ? (evidence.RUGCHECK as CpmmSecurityComponentSlot)
+          : { absent: "NOT_REQUESTED" as const },
+        bundler: providersEnabled
+          ? (evidence.BUNDLER as CpmmSecurityComponentSlot)
+          : { absent: "NOT_REQUESTED" as const },
       });
       const securityTarget = { poolAddress, candidateMint };
+      // T3 §7.2 (V4): completion bound to the ledger captured at D, from the decision state.
+      const captureLedger = providersEnabled
+        ? (st.snapshot!.sessionEntries as unknown as PaperRequestLedgerEntry[])
+            .filter((e) => e.owner === "SECURITY")
+            .map((e) => ({ ...e }))
+        : null;
+      const t3 =
+        captureLedger === null
+          ? {}
+          : { requirementPolicy: CPMM_T3_REQUIREMENT_POLICY_V1, captureLedger };
       const built = buildCpmmSecurityEvaluationInput({
         target: securityTarget,
         decisionTimeMs: D0,
         minimumContextSlot: sec.floor,
         evidence: raw,
+        ...(captureLedger === null
+          ? {}
+          : {
+              requirementPolicy: CPMM_T3_REQUIREMENT_POLICY_V1,
+              captureLedger: captureLedger.map(projectCpmmSecurityCaptureEntry),
+            }),
       });
       let runtimeResult: SealCpmmSecurityEvidenceInput["runtimeResult"] = null;
       evaluation.attempted = true;
@@ -1183,6 +1425,7 @@ export async function runCpmmActiveWindowComposition(
               ledger,
               runtimeResult,
               credentials: { urls: [...credentials.urls], additional: [...credentials.additional] },
+              ...t3,
             });
       if (sealed.ok) {
         securityDir = sealed.outDir;
@@ -1192,7 +1435,9 @@ export async function runCpmmActiveWindowComposition(
           relativeDir: rel(sealed.outDir),
           manifestSha256: sealed.manifestSha256,
           bundleId: securityId,
-          profileLabel: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL,
+          profileLabel: providersEnabled
+            ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4_LABEL
+            : PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL,
           profileSha256: cpmmActiveWindowProfileSha256(limits),
           sessionLanesSha256: cpmmActiveWindowSessionLanesSha256(sessionLanes),
         };
@@ -1210,7 +1455,7 @@ export async function runCpmmActiveWindowComposition(
       floor: sec.floor,
       lpRequest: sec.lpNotRequested === null ? "DERIVED" : sec.lpNotRequested,
       requests: Object.fromEntries(
-        SECURITY_COMPONENTS.map((c) => {
+        activeComponents.map((c) => {
           const t = sec.tracked[c];
           return [
             c,
@@ -1399,11 +1644,13 @@ export async function runCpmmActiveWindowComposition(
     firstFailure,
     profile: {
       // V3 is set explicitly from the selection, never inferred (Stage 4c §6).
-      label: securityEnabled
-        ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL
-        : st.snapshot?.version === 2 || (limits.pendingQueue?.maxQueuedResolutions ?? 0) > 0
-          ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2_LABEL
-          : PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_LABEL,
+      label: providersEnabled
+        ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4_LABEL
+        : securityEnabled
+          ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL
+          : st.snapshot?.version === 2 || (limits.pendingQueue?.maxQueuedResolutions ?? 0) > 0
+            ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2_LABEL
+            : PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_LABEL,
       limits: clone(limits),
     },
     run: {
@@ -1450,6 +1697,7 @@ export async function runCpmmActiveWindowComposition(
     },
     credentials,
     ...(securityRole === null ? {} : { security: securityRole }),
+    ...(providersEnabled ? { securityProfile: "V4" as const } : {}),
   });
   let verification: CpmmActiveWindowResultVerification | null = null;
   if (seal.ok) {

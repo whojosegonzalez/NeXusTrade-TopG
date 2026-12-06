@@ -178,6 +178,20 @@ export const CPMM_RUN_COMPOSITION_LIMITS = Object.freeze({
   /** After the owner settles; further bounded by the remaining session lifetime. */
   settleAfterOwnerMs: 5_000,
 });
+/**
+ * T3 (`cpmm-t3-provider-requirements-step7-contract.md` §4.2, §9.1): the one reviewed provider-lane
+ * configuration. Only a composition that names this id may run with non-RPC lanes enabled, and
+ * only with exactly these lane values, `DEXSCREENER` disabled and two session attempts beyond the
+ * `SOLANA_RPC` ceiling. Every other run keeps `LIMITS_INVALID:OTHER_LANES_ENABLED`.
+ */
+export const CPMM_RUN_REVIEWED_PROVIDER_LANES = Object.freeze({
+  id: "CPMM_T3_V4_REVIEWED_PROVIDER_LANES",
+  RUGCHECK: Object.freeze({ maxAttempts: 1, pacingMs: 5_000, maxResponseBytes: 4_194_304 }),
+  SOLANA_TRACKER: Object.freeze({ maxAttempts: 1, pacingMs: 5_000, maxResponseBytes: 1_048_576 }),
+  DEXSCREENER: Object.freeze({ maxAttempts: 0 }),
+  additionalHttpAttempts: 2,
+} as const);
+
 /** The reserved fan-out slot's label (the witnessed-history observer, slice 1 §1). */
 export const CPMM_RUN_COMPOSITION_OBSERVER_LABEL = "witnessed-history" as const;
 
@@ -188,6 +202,11 @@ export interface CpmmObservationRunComposition {
   readonly duringObservation: (ctx: CpmmRunDuringObservationContext) => Promise<void>;
   /** Called once, synchronously, after session finalization and before the observation seal. */
   readonly beforeObservationSeal: (ctx: CpmmRunBeforeSealContext) => CpmmRunHistoryDirs | null;
+  /**
+   * T3 (V4 composition only): `CPMM_RUN_REVIEWED_PROVIDER_LANES.id` admits exactly the reviewed
+   * provider-lane limits. Absent: every non-RPC lane must stay disabled, as before.
+   */
+  readonly providerLanes?: typeof CPMM_RUN_REVIEWED_PROVIDER_LANES.id;
 }
 
 export interface CpmmRunBeforeObservationContext {
@@ -460,15 +479,20 @@ function readComposition(value: unknown): CpmmObservationRunComposition {
     value,
     ["beforeObservation", "duringObservation", "beforeObservationSeal"],
     "OPTIONS_INVALID:COMPOSITION",
+    ["providerLanes"],
   );
   fn(c.beforeObservation, "OPTIONS_INVALID:COMPOSITION");
   fn(c.duringObservation, "OPTIONS_INVALID:COMPOSITION");
   fn(c.beforeObservationSeal, "OPTIONS_INVALID:COMPOSITION");
+  if ("providerLanes" in c && c.providerLanes !== CPMM_RUN_REVIEWED_PROVIDER_LANES.id) {
+    refuse("OPTIONS_INVALID:COMPOSITION");
+  }
   return Object.freeze({
     beforeObservation: c.beforeObservation as CpmmObservationRunComposition["beforeObservation"],
     duringObservation: c.duringObservation as CpmmObservationRunComposition["duringObservation"],
     beforeObservationSeal:
       c.beforeObservationSeal as CpmmObservationRunComposition["beforeObservationSeal"],
+    ...("providerLanes" in c ? { providerLanes: CPMM_RUN_REVIEWED_PROVIDER_LANES.id } : {}),
   });
 }
 
@@ -547,7 +571,7 @@ function validate(options: unknown): Validated {
   }
   if (o.subscribeRequestId === o.unsubscribeRequestId) refuse("REQUEST_IDS_INVALID");
 
-  const limits = readLimits(o.limits);
+  const limits = readLimits(o.limits, composition?.providerLanes !== undefined);
   const root = o.projectRoot;
   for (const [name, segments] of [
     ["ACQUISITION", CPMM_ACQUISITION_ROOT_SEGMENTS],
@@ -587,7 +611,7 @@ function validate(options: unknown): Validated {
   });
 }
 
-function readLimits(value: unknown): CpmmObservationRunLimits {
+function readLimits(value: unknown, reviewedProviderLanes = false): CpmmObservationRunLimits {
   const l = data(
     value,
     [
@@ -644,7 +668,22 @@ function readLimits(value: unknown): CpmmObservationRunLimits {
   if (rpc.pacingMs < MIN_SOLANA_RPC_PACING_MS) refuse("LIMITS_INVALID:RPC_PACING");
   if (session.maxHttpAttempts < MIN_RUN_ATTEMPTS || rpc.maxAttempts < MIN_RUN_ATTEMPTS)
     refuse("LIMITS_INVALID:ATTEMPTS");
-  if (
+  if (reviewedProviderLanes) {
+    // T3: exactly the reviewed provider lanes and session total; nothing else is admitted.
+    const r = CPMM_RUN_REVIEWED_PROVIDER_LANES;
+    const same = (lane: "RUGCHECK" | "SOLANA_TRACKER") =>
+      session.lanes[lane].maxAttempts === r[lane].maxAttempts &&
+      session.lanes[lane].pacingMs === r[lane].pacingMs &&
+      session.lanes[lane].maxResponseBytes === r[lane].maxResponseBytes;
+    if (
+      !same("RUGCHECK") ||
+      !same("SOLANA_TRACKER") ||
+      session.lanes.DEXSCREENER.maxAttempts !== r.DEXSCREENER.maxAttempts ||
+      session.maxHttpAttempts !== rpc.maxAttempts + r.additionalHttpAttempts
+    ) {
+      refuse("LIMITS_INVALID:PROVIDER_LANES_NOT_REVIEWED");
+    }
+  } else if (
     PAPER_REQUEST_LANES.some(
       (lane) => lane !== "SOLANA_RPC" && session.lanes[lane].maxAttempts !== 0,
     )

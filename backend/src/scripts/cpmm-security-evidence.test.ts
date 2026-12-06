@@ -35,6 +35,7 @@ import { PublicKey } from "@solana/web3.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import {
+  CPMM_T3_REQUIREMENT_POLICY_V1,
   evaluateCpmmPaperSecurityContext,
   type CpmmPaperSecurityParams,
   type CpmmPaperSecurityResult,
@@ -69,6 +70,7 @@ import {
   CPMM_SECURITY_METADATA_DECIDED_CODES,
   CPMM_SECURITY_PURPOSES,
   buildCpmmSecurityEvaluationInput,
+  projectCpmmSecurityCaptureEntry,
   captureCpmmSecurityExchange,
   projectCpmmSecurityRuntimeClaim,
   reconstructCpmmSecurityRawEvidence,
@@ -2127,7 +2129,11 @@ describe("SV verification", () => {
     expect(await editManifest((m) => (m.extra = 1))).toBe("MANIFEST_INVALID");
     expect(await editManifest((m) => (m.kind = "OTHER"))).toBe("MANIFEST_INVALID");
     expect(await editManifest((m) => (m.version = 2))).toBe("MANIFEST_INVALID");
-    expect(await editManifest((m) => (m.evidenceSchemaVersion = 2))).toBe("MANIFEST_INVALID");
+    // T3: schema 2 is recognized; a schema 1 plan relabelled 2 carries no policy.
+    expect(await editManifest((m) => (m.evidenceSchemaVersion = 2))).toBe(
+      "SECURITY_POLICY_UNRECOGNIZED",
+    );
+    expect(await editManifest((m) => (m.evidenceSchemaVersion = 3))).toBe("MANIFEST_INVALID");
     expect(await editManifest((m) => (m.componentVersions.sanitizer = "0000000"))).toBe(
       "PLAN_MANIFEST_VERSIONS_DISAGREE",
     );
@@ -3406,9 +3412,16 @@ describe("SV verification", () => {
       "ledger",
       "manifestSha256",
       "plan",
+      "schema",
       "sessionLanes",
       "verification",
     ]);
+    // T3: the schema projection; schema 1 has no policy or capture ledger.
+    expect(bound.schema).toEqual({
+      evidenceSchemaVersion: 1,
+      requirementPolicy: null,
+      captureLedger: null,
+    });
     expect(bound.plan).toEqual({ target: TARGET, decisionTimeMs: D, minimumContextSlot: FLOOR });
     expect(Object.keys(bound.plan!.target).sort()).toEqual(["candidateMint", "poolAddress"]);
     expect(deeplyFrozen(bound.plan)).toBe(true);
@@ -3706,5 +3719,309 @@ describe("SV verification", () => {
       vi.doUnmock("../candidate-scanner/RaydiumCpmmLpEvidence.js");
       vi.resetModules();
     }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// T3: security evidence schema 2 (cpmm-t3-provider-requirements-step7-contract.md §3, §7, §10, §11)
+// ---------------------------------------------------------------------------------------------
+
+describe("T3 schema 2: policy, provider metrics, capture ledger and storage withholding", () => {
+  const POLICY = CPMM_T3_REQUIREMENT_POLICY_V1;
+  const pendingForm = (e: PaperRequestLedgerEntry): PaperRequestLedgerEntry => ({
+    ...e,
+    completedAtMs: null,
+    httpStatus: null,
+    bodyComplete: false,
+    error: null,
+  });
+  /** Runtime and seal under the policy; `capture` edits the capture ledger (default: the final). */
+  async function sealedV2(
+    o: {
+      evidence?: CpmmSecurityRawEvidence;
+      capture?: (ledger: PaperRequestLedgerEntry[]) => PaperRequestLedgerEntry[];
+      lanes?: typeof LANES;
+    } = {},
+  ) {
+    const evidence = o.evidence ?? evidenceOf();
+    const ledger = ledgerOf(evidence);
+    const captureLedger = (o.capture ?? ((l) => l))(ledger.map((e) => ({ ...e })));
+    const built = buildCpmmSecurityEvaluationInput({
+      target: TARGET,
+      decisionTimeMs: D,
+      minimumContextSlot: FLOOR,
+      evidence,
+      requirementPolicy: POLICY,
+      captureLedger: captureLedger.map(projectCpmmSecurityCaptureEntry),
+    });
+    if (!built.ok) throw new Error(built.code);
+    const runtimeResult = await evaluateCpmmPaperSecurityContext(built.params);
+    const input = sealInput(evidence, runtimeResult, {
+      requirementPolicy: structuredClone(POLICY),
+      captureLedger,
+      ...(o.lanes === undefined ? {} : { sessionLanes: o.lanes }),
+    });
+    const result = sealCpmmSecurityEvidence(input);
+    return { input, result, runtimeResult, captureLedger };
+  }
+
+  it("T3-SCHEMA2: a complete V4 bundle verifies; the claim carries the metrics, policy and codes", async () => {
+    const { result, runtimeResult } = await sealedV2();
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(readDoc(result.outDir, F.manifest).evidenceSchemaVersion).toBe(2);
+    const plan = readDoc(result.outDir, F.plan);
+    expect(plan.requirementPolicy).toEqual(POLICY);
+    expect(plan.captureLedger.map((e: Doc) => e.seq)).toEqual([1, 2, 3, 4]);
+    expect(Object.keys(plan.captureLedger[0]).sort()).toEqual([
+      "bodyComplete",
+      "completedAtMs",
+      "dispatchedAtMs",
+      "error",
+      "httpStatus",
+      "lane",
+      "owner",
+      "purpose",
+      "requestedIdentity",
+      "seq",
+    ]);
+    const claim = readDoc(result.outDir, F.runtimeClaims).claim;
+    expect(claim.rugCheck.metrics).toEqual({
+      rugScore: 150,
+      hasDangerRisk: false,
+      top10HolderPct: 0.09,
+      holdersCount: 450,
+    });
+    expect(claim.bundler).toMatchObject({ bundlerPct: 0.02, currentHoldingPct: 0.025 });
+    expect(claim.aggregate).toMatchObject({
+      rugCheckRequirement: "REQUIRED",
+      securityRequirementsComplete: true,
+      requirementCodes: [],
+      policy: POLICY,
+    });
+    expect(runtimeResult.aggregate.securityRequirementsComplete).toBe(true);
+    const bound = await verifyCpmmSecurityEvidenceForBinding(result.outDir);
+    const v = bound.verification;
+    expect(v.integrity.status).toBe("VERIFIED");
+    expect(v.recomputation.status).toBe("REPRODUCED");
+    expect(v.scoped).toMatchObject({
+      status: "ESTABLISHED",
+      rugCheckRequirement: "REQUIRED",
+      bundlerRequirement: "REQUIRED",
+      securityRequirementsComplete: true,
+      outstanding: [],
+      requirementCodes: [],
+      rugCheck: { status: "AVAILABLE", code: null, available: true, basis: "FULL" },
+      bundler: { status: "QUALIFIED_PAPER_PROXY", code: null, available: true, basis: "FULL" },
+    });
+    expect(bound.schema).toMatchObject({ evidenceSchemaVersion: 2, requirementPolicy: POLICY });
+    expect(bound.schema!.captureLedger).toHaveLength(4);
+    expect(v.flags).toEqual(CPMM_SECURITY_EVIDENCE_FALSE_FLAGS);
+  });
+
+  it("T3-D01/D02 (Stage 4b): completion is decided by the capture ledger, recomputed from the sealed copy", async () => {
+    const atD = ex("RUGCHECK", { completedAtMs: D });
+    // D01: complete in the capture ledger at D (inclusive): usable.
+    const d01 = await sealedV2({ evidence: evidenceOf({ rugCheck: atD }) });
+    expect(d01.runtimeResult.rugCheck.status).toBe("AVAILABLE");
+    // D02: pending at capture, completed at D in the final ledger: not complete by D.
+    const d02 = await sealedV2({
+      evidence: evidenceOf({ rugCheck: atD }),
+      capture: (l) => l.map((e) => (e.seq === SEQ.RUGCHECK ? pendingForm(e) : e)),
+    });
+    expect(d02.result.ok).toBe(true);
+    expect(d02.runtimeResult.rugCheck.status).toBe("COMPLETED_AFTER_DECISION");
+    const v = await verifyCpmmSecurityEvidence((d02.result as { outDir: string }).outDir);
+    expect(v.recomputation.status).toBe("REPRODUCED");
+    expect(v.scoped).toMatchObject({
+      securityRequirementsComplete: false,
+      requirementCodes: ["REQUIRED_COMPONENT_UNAVAILABLE:RUGCHECK"],
+      rugCheck: { status: "COMPLETED_AFTER_DECISION", available: false },
+    });
+    // D03 (Stage 4b part): the sealed capture ledger edited to show it complete; the claim no
+    // longer reproduces.
+    const dir = (d02.result as { outDir: string }).outDir;
+    const plan = readDoc(dir, F.plan);
+    plan.captureLedger = plan.captureLedger.map((e: Doc) =>
+      e.seq === SEQ.RUGCHECK ? projectCpmmSecurityCaptureEntry(atD.entry) : e,
+    );
+    writeDoc(dir, F.plan, plan);
+    rehash(dir);
+    const tampered = await verifyCpmmSecurityEvidence(dir);
+    expect(tampered.integrity.status).toBe("VERIFIED");
+    expect(tampered.recomputation.status).toBe("MISMATCH");
+    expect(tampered.scoped.securityRequirementsComplete).toBe(false);
+    // LP and mint pending at capture are refused the same way.
+    const lpPending = await sealedV2({
+      capture: (l) => l.map((e) => (e.seq === SEQ.LP_BATCH ? pendingForm({ ...e }) : e)),
+      evidence: evidenceOf({ lp: ex("LP_BATCH") }),
+    });
+    expect(lpPending.result.ok).toBe(false);
+    expect((lpPending.result as { code: string }).code).toBe(
+      `SEAL_REFUSED:CAPTURE_LEDGER_TRANSITION:${SEQ.LP_BATCH}`,
+    );
+  });
+
+  it("T3-D04 (seal): a capture entry the final ledger contradicts is refused", async () => {
+    const refusedCode = async (
+      capture: (l: PaperRequestLedgerEntry[]) => PaperRequestLedgerEntry[],
+      evidence = evidenceOf(),
+    ) => {
+      const { result } = await sealedV2({ evidence, capture });
+      expect(result.ok).toBe(false);
+      return (result as { code: string }).code.replace(/^SEAL_REFUSED:/, "");
+    };
+    // Complete at capture, different later.
+    expect(
+      await refusedCode((l) =>
+        l.map((e) => (e.seq === 3 ? { ...e, completedAtMs: e.completedAtMs! - 1 } : e)),
+      ),
+    ).toBe("CAPTURE_LEDGER_TRANSITION:3");
+    // Pending at capture, final completion before D.
+    expect(await refusedCode((l) => l.map((e) => (e.seq === 4 ? pendingForm(e) : e)))).toBe(
+      "CAPTURE_LEDGER_TRANSITION:4",
+    );
+    // A capture entry missing from the final ledger.
+    expect(
+      await refusedCode((l) => [
+        ...l.slice(0, 3),
+        {
+          ...l[3]!,
+          seq: 9,
+          completedAtMs: null,
+          httpStatus: null,
+          bodyComplete: false,
+          error: null,
+        },
+      ]),
+    ).toBe("CAPTURE_LEDGER_TRANSITION:9");
+  });
+
+  it("T3-V03 (Stage 4b): the policy must be the recognized constant; schema 1 carries none", async () => {
+    const evidence = evidenceOf();
+    const runtimeResult = await runtime(evidence);
+    for (const requirementPolicy of [
+      { ...POLICY, id: "OTHER" },
+      { ...POLICY, bundlerFields: [] },
+      { ...POLICY, extra: 1 },
+      { ...POLICY, thresholds: "Q" },
+      null,
+    ]) {
+      const r = sealCpmmSecurityEvidence(
+        sealInput(evidence, runtimeResult, {
+          requirementPolicy,
+          captureLedger: ledgerOf(evidence),
+        }),
+      );
+      expect(r).toMatchObject({ ok: false, code: "SEAL_REFUSED:SECURITY_POLICY_UNRECOGNIZED" });
+    }
+    expect(
+      sealCpmmSecurityEvidence(sealInput(evidence, runtimeResult, { requirementPolicy: POLICY })),
+    ).toMatchObject({ ok: false, code: "SEAL_REFUSED:SECURITY_POLICY_UNRECOGNIZED" });
+    // Resealed tampering of a genuine schema 2 bundle's policy.
+    const { result } = await sealedV2();
+    const dir = (result as { outDir: string }).outDir;
+    const original = readDoc(dir, F.plan);
+    for (const edit of [
+      (p: Doc) => delete p.requirementPolicy,
+      (p: Doc) => (p.requirementPolicy.id = "CPMM_T3_REQUIREMENT_POLICY_V2"),
+      (p: Doc) => p.requirementPolicy.rugCheckFields.pop(),
+      (p: Doc) => (p.requirementPolicy.extra = true),
+      (p: Doc) => (p.requirementPolicy.rugCheck = "OPTIONAL"),
+    ]) {
+      const plan = structuredClone(original);
+      edit(plan);
+      writeDoc(dir, F.plan, plan);
+      rehash(dir);
+      const v = await verifyCpmmSecurityEvidence(dir);
+      expect(v.integrity).toEqual({ status: "FAILED", problems: ["SECURITY_POLICY_UNRECOGNIZED"] });
+    }
+    // A policy added to a schema 1 bundle.
+    const { dir: v1 } = await sealed();
+    const plan1 = readDoc(v1, F.plan);
+    plan1.requirementPolicy = structuredClone(POLICY);
+    writeDoc(v1, F.plan, plan1);
+    rehash(v1);
+    expect((await verifyCpmmSecurityEvidence(v1)).integrity.problems).toEqual([
+      "SECURITY_POLICY_UNRECOGNIZED",
+    ]);
+  });
+
+  it("T3-B02: a provider body whose stored file would exceed maxFileBytes is withheld for that component only", async () => {
+    const lanes = { ...LANES, RUGCHECK: { pacingMs: 5_000, maxResponseBytes: 4_194_304 } };
+    // Quote-dense: every backslash pair doubles when stored as a UTF-8 string in a JSON file.
+    const base = json(rugCheckPayload({ pad: "" })).length;
+    const pad = "\\".repeat(Math.floor((4_194_304 - base) / 2));
+    const body = json(rugCheckPayload({ pad }));
+    expect(body.length).toBeLessThanOrEqual(4_194_304);
+    const rugCheck = ex("RUGCHECK", { body, maxResponseBytes: 4_194_304 });
+    const { result, runtimeResult } = await sealedV2({ evidence: evidenceOf({ rugCheck }), lanes });
+    expect(runtimeResult.rugCheck.status).toBe("AVAILABLE");
+    expect(result.ok).toBe(true);
+    const dir = (result as { outDir: string }).outDir;
+    const doc = readDoc(dir, F.exchanges.RUGCHECK);
+    expect(doc.handling).toBe("WITHHELD_STORAGE_LIMIT");
+    expect(doc.response).toEqual({
+      state: "WITHHELD",
+      originalBytes: body.length,
+      originalSha256: sha(body),
+    });
+    const v = await verifyCpmmSecurityEvidence(dir);
+    expect(v.integrity.status).toBe("VERIFIED");
+    expect(v.recomputation.components!.RUGCHECK.basis).toBe("PARTIAL");
+    expect(v.recomputation.components!.LP_BATCH.status).toBe("REPRODUCED");
+    expect(v.recomputation.components!.MINT_ACCOUNT.status).toBe("REPRODUCED");
+    expect(v.scoped).toMatchObject({
+      status: "ESTABLISHED",
+      lpAndAuthoritiesSatisfied: true,
+      securityRequirementsComplete: false,
+      rugCheck: null,
+      requirementCodes: null,
+    });
+    expect((v.retention.components as Doc).RUGCHECK.handling).toBe("WITHHELD_STORAGE_LIMIT");
+  }, 120_000);
+
+  it("T3-B03: a report with more than 4,096 44-character address strings is WITHHELD_SCAN_INCONCLUSIVE; the seal succeeds", async () => {
+    const lanes = { ...LANES, RUGCHECK: { pacingMs: 5_000, maxResponseBytes: 4_194_304 } };
+    const address = (i: number) => `A${i.toString().padStart(6, "0")}`.padEnd(44, "B");
+    const body = json(
+      rugCheckPayload({
+        markets: Array.from({ length: 4_100 }, (_, i) => ({ pubkey: address(i) })),
+      }),
+    );
+    const rugCheck = ex("RUGCHECK", { body, maxResponseBytes: 4_194_304 });
+    const { result } = await sealedV2({ evidence: evidenceOf({ rugCheck }), lanes });
+    expect(result.ok).toBe(true);
+    const dir = (result as { outDir: string }).outDir;
+    expect(readDoc(dir, F.exchanges.RUGCHECK).handling).toBe("WITHHELD_SCAN_INCONCLUSIVE");
+    const v = await verifyCpmmSecurityEvidence(dir);
+    expect(v.scoped).toMatchObject({ status: "ESTABLISHED", securityRequirementsComplete: false });
+  }, 120_000);
+
+  it("T3-H01 (Stage 4b): without a policy the bundle is schema 1 and byte-identical in form", async () => {
+    const { dir } = await sealed();
+    expect(readDoc(dir, F.manifest).evidenceSchemaVersion).toBe(1);
+    const plan = readDoc(dir, F.plan);
+    expect(plan).not.toHaveProperty("requirementPolicy");
+    expect(plan).not.toHaveProperty("captureLedger");
+    const claim = readDoc(dir, F.runtimeClaims).claim;
+    expect(Object.keys(claim.rugCheck).sort()).toEqual([
+      "available",
+      "code",
+      "provenance",
+      "status",
+    ]);
+    expect(Object.keys(claim.aggregate).sort()).toEqual([
+      "bundlerRequirement",
+      "lpAndAuthoritiesSatisfied",
+      "outstanding",
+      "rugCheckRequirement",
+      "scope",
+      "securityRequirementsComplete",
+    ]);
+    const v = await verifyCpmmSecurityEvidence(dir);
+    expect(v.scoped).not.toHaveProperty("rugCheck");
+    expect(v.scoped).not.toHaveProperty("requirementCodes");
+    expect(v.scoped.securityRequirementsComplete).toBe(false);
   });
 });

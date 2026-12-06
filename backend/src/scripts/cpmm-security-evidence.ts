@@ -41,7 +41,9 @@ import { z } from "zod";
 
 import {
   CPMM_PAPER_SECURITY_SCOPE,
+  CPMM_T3_REQUIREMENT_POLICY_V1,
   evaluateCpmmPaperSecurityContext,
+  isCpmmT3RequirementPolicy,
   type CpmmPaperSecurityParams,
   type CpmmPaperSecurityResult,
 } from "../candidate-scanner/CpmmPaperSecurityContext.js";
@@ -194,6 +196,17 @@ const KINDS = Object.freeze({
 } as const);
 const FILE_VERSION = 1;
 const EVIDENCE_SCHEMA_VERSION = 1;
+/**
+ * T3 (`cpmm-t3-provider-requirements-step7-contract.md` §11): schema 2 carries the recognized
+ * requirement policy, a claim with the provider metrics and the capture ledger read at `D`. Schema
+ * 1 bundles keep every file, field and check exactly as before.
+ */
+const EVIDENCE_SCHEMA_VERSION_T3 = 2;
+export const CPMM_SECURITY_EVIDENCE_SCHEMA_VERSIONS = Object.freeze({
+  WITHOUT_POLICY: EVIDENCE_SCHEMA_VERSION,
+  T3_POLICY: EVIDENCE_SCHEMA_VERSION_T3,
+} as const);
+type EvidenceSchemaVersion = 1 | 2;
 
 type ComponentVersionKey =
   | "lpEvidence"
@@ -719,6 +732,101 @@ export interface CpmmSecurityBuilderInput {
   readonly decisionTimeMs: number;
   readonly minimumContextSlot: number;
   readonly evidence: CpmmSecurityRawEvidence;
+  /**
+   * T3 (V4 only): the requirement policy passed through to Stage 4a, and the `SECURITY` entries of
+   * the ledger captured at `D`, from which each component's `completedAtCapture` is derived. Both
+   * absent for V3 (today's input, unchanged).
+   */
+  readonly requirementPolicy?: unknown;
+  readonly captureLedger?: readonly CpmmSecurityCaptureEntry[];
+}
+
+/** T3 §7.2: one capture-ledger entry as sealed (no JSON-RPC id). */
+export interface CpmmSecurityCaptureEntry {
+  readonly seq: number;
+  readonly lane: PaperRequestLane;
+  readonly owner: string;
+  readonly purpose: string;
+  readonly requestedIdentity: string;
+  readonly dispatchedAtMs: number;
+  readonly completedAtMs: number | null;
+  readonly httpStatus: number | null;
+  readonly bodyComplete: boolean;
+  readonly error: string | null;
+}
+export const CPMM_SECURITY_CAPTURE_FIELDS = Object.freeze([
+  "seq",
+  "lane",
+  "owner",
+  "purpose",
+  "requestedIdentity",
+  "dispatchedAtMs",
+  "completedAtMs",
+  "httpStatus",
+  "bodyComplete",
+  "error",
+] as const);
+
+/** The sealed capture-ledger form of a ledger entry: exactly the capture fields. */
+export function projectCpmmSecurityCaptureEntry(
+  entry: PaperRequestLedgerEntry | CpmmSecurityCaptureEntry,
+): CpmmSecurityCaptureEntry {
+  const record = entry as unknown as Record<string, unknown>;
+  return Object.fromEntries(
+    CPMM_SECURITY_CAPTURE_FIELDS.map((f) => [f, record[f]]),
+  ) as unknown as CpmmSecurityCaptureEntry;
+}
+
+/** T3 §7.2: complete by `D` means complete in the capture ledger, at or before `D`. */
+export function cpmmCompletedAtCapture(
+  captureLedger: readonly CpmmSecurityCaptureEntry[],
+  seq: unknown,
+  decisionTimeMs: number,
+): boolean {
+  const capture = captureLedger.find((e) => e.seq === seq);
+  return (
+    capture !== undefined &&
+    capture.completedAtMs !== null &&
+    capture.completedAtMs <= decisionTimeMs
+  );
+}
+
+/**
+ * T3 §7.2 rule 3: a final ledger entry must equal its capture entry, or be the legitimate
+ * transition of an entry pending at capture (same dispatch fields, pending form at capture,
+ * completed at or after `D`, an HTTP status seen at capture unchanged). Returns the failed check,
+ * or `null` when the pair is consistent.
+ */
+export function checkCpmmCaptureLedgerTransition(
+  capture: CpmmSecurityCaptureEntry,
+  final: CpmmSecurityCaptureEntry | PaperRequestLedgerEntry,
+  decisionTimeMs: number,
+): string | null {
+  const projected = projectCpmmSecurityCaptureEntry(final);
+  if (sameJson(capture, projected)) return null;
+  for (const f of [
+    "seq",
+    "lane",
+    "owner",
+    "purpose",
+    "requestedIdentity",
+    "dispatchedAtMs",
+  ] as const) {
+    if (capture[f] !== projected[f]) return "DISPATCH_CHANGED";
+  }
+  if (capture.completedAtMs !== null) return "COMPLETED_AT_CAPTURE_CHANGED";
+  if (capture.bodyComplete !== false || capture.error !== null) return "PENDING_FORM";
+  if (
+    projected.completedAtMs === null ||
+    !Number.isSafeInteger(projected.completedAtMs) ||
+    projected.completedAtMs < decisionTimeMs
+  ) {
+    return "COMPLETED_BEFORE_DECISION";
+  }
+  if (capture.httpStatus !== null && capture.httpStatus !== projected.httpStatus) {
+    return "STATUS_CHANGED";
+  }
+  return null;
 }
 export type CpmmSecurityRequestIdentityCheck = "MATCHES" | "MISMATCH" | "NOT_APPLICABLE";
 export type CpmmSecurityBuilderResult =
@@ -754,6 +862,8 @@ function buildEvaluationInput(
   const { poolAddress, candidateMint } = input.target;
   const floor = input.minimumContextSlot;
   const evidence: Record<string, unknown> = {};
+  const withPolicy = input.requirementPolicy !== undefined;
+  const captureLedger = withPolicy && Array.isArray(input.captureLedger) ? input.captureLedger : [];
   let lpRequestIdentity: CpmmSecurityRequestIdentityCheck = "NOT_APPLICABLE";
   let mintRequestIdentity: CpmmSecurityRequestIdentityCheck = "NOT_APPLICABLE";
   for (const component of COMPONENTS) {
@@ -764,7 +874,14 @@ function buildEvaluationInput(
     }
     const exchange = slot as unknown as CpmmSecurityRawExchange;
     const entry = exchange.entry;
-    const timing = { dispatchedAtMs: entry.dispatchedAtMs, completedAtMs: entry.completedAtMs };
+    const completedAtCapture = withPolicy
+      ? cpmmCompletedAtCapture(captureLedger, entry.seq, input.decisionTimeMs)
+      : undefined;
+    const timing = {
+      dispatchedAtMs: entry.dispatchedAtMs,
+      completedAtMs: entry.completedAtMs,
+      ...(completedAtCapture === undefined ? {} : { completedAtCapture }),
+    };
     const bodyComplete = entry.bodyComplete === true && exchange.bodyState === "COMPLETE";
     const body = builderBody(exchange, unavailable.has(component));
     if (component === "LP_BATCH") {
@@ -782,6 +899,7 @@ function buildEvaluationInput(
         bodyComplete,
         response: body,
       };
+      if (completedAtCapture !== undefined) evidence.lpCompletedAtCapture = completedAtCapture;
     } else if (component === "MINT_ACCOUNT") {
       const request = parseRpcRequest(component, exchange.requestBody, entry.jsonRpcId, floor);
       if (request === null || request.component !== "MINT_ACCOUNT") {
@@ -823,6 +941,7 @@ function buildEvaluationInput(
       decisionTimeMs: input.decisionTimeMs,
       minimumContextSlot: floor,
       evidence: evidence as CpmmPaperSecurityParams["evidence"],
+      ...(withPolicy ? { requirementPolicy: input.requirementPolicy } : {}),
     },
     preconditions: { lpRequestIdentity, mintRequestIdentity },
   };
@@ -935,7 +1054,57 @@ const claimSchema = z
       .strict(),
   })
   .strict();
-export type CpmmSecurityRuntimeClaim = z.infer<typeof claimSchema>;
+/** T3 §3.1: schema 2 claim; the V3 claim above is unchanged. */
+const nullableFinite = z.number().finite().nullable();
+const requirementPolicySchema = z
+  .object({
+    id: z.literal(CPMM_T3_REQUIREMENT_POLICY_V1.id),
+    rugCheck: z.literal("REQUIRED"),
+    bundler: z.literal("REQUIRED"),
+    rugCheckFields: z.tuple([
+      z.literal("holdersCount"),
+      z.literal("hasDangerRisk"),
+      z.literal("rugScore"),
+      z.literal("top10HolderPct"),
+    ]),
+    bundlerFields: z.tuple([z.literal("bundlerPct")]),
+    thresholds: z.literal("STRATEGY_INTEGRATION"),
+  })
+  .strict();
+const claimSchemaV2 = claimSchema.extend({
+  rugCheck: providerClaim
+    .extend({
+      metrics: z
+        .object({
+          rugScore: nullableFinite,
+          hasDangerRisk: z.boolean().nullable(),
+          top10HolderPct: nullableFinite,
+          holdersCount: nullableFinite,
+        })
+        .strict(),
+    })
+    .strict(),
+  bundler: providerClaim
+    .extend({ bundlerPct: nullableFinite, currentHoldingPct: nullableFinite })
+    .strict(),
+  aggregate: z
+    .object({
+      scope: codeText,
+      lpAndAuthoritiesSatisfied: z.boolean(),
+      rugCheckRequirement: z.literal("REQUIRED"),
+      bundlerRequirement: z.literal("REQUIRED"),
+      securityRequirementsComplete: z.boolean(),
+      outstanding: z.array(codeText).max(0),
+      policy: requirementPolicySchema,
+      requirementCodes: z.array(codeText).max(8),
+    })
+    .strict(),
+});
+/** The schema 1 claim (V3) or, with the T3 policy, the schema 2 claim (V4). */
+export type CpmmSecurityRuntimeClaim = z.infer<typeof claimSchema> | z.infer<typeof claimSchemaV2>;
+export type CpmmSecurityRuntimeClaimV2 = z.infer<typeof claimSchemaV2>;
+const claimSchemaFor = (version: EvidenceSchemaVersion) =>
+  version === EVIDENCE_SCHEMA_VERSION_T3 ? claimSchemaV2 : claimSchema;
 
 /** Pure fixed projection of a Stage 4a result; used by the sealer and the verifier. */
 export function projectCpmmSecurityRuntimeClaim(
@@ -974,63 +1143,102 @@ export function projectCpmmSecurityRuntimeClaim(
   const lpResult = result.lp.result;
   const facts = lpResult?.facts ?? null;
   const provenance = lpResult?.provenance ?? null;
+  const v1 = projectV1();
+  const aggregate = result.aggregate;
+  if (!("policy" in aggregate)) return v1;
+  // T3 §3.1 (schema 2): the provider values and the policy outcome, `null` where absent.
+  const metrics = result.rugCheck.metrics;
+  const value = <T>(v: T | undefined): T | null => (v === undefined ? null : v);
   return {
-    status: result.status,
-    target: {
-      poolAddress: result.target.poolAddress,
-      candidateMint: result.target.candidateMint,
+    ...v1,
+    rugCheck: {
+      ...provider(result.rugCheck),
+      metrics: {
+        rugScore: value(metrics?.rugScore),
+        hasDangerRisk: value(metrics?.hasDangerRisk),
+        top10HolderPct: value(metrics?.top10HolderPct),
+        holdersCount: value(metrics?.holdersCount),
+      },
     },
-    decisionTimeMs: result.decisionTimeMs,
-    minimumContextSlot: result.minimumContextSlot,
-    lp: {
-      status: result.lp.status,
-      code: result.lp.code,
-      satisfied: result.lp.satisfied,
-      bindingCodes: [...result.lp.bindingCodes],
-      facts:
-        facts === null
-          ? null
-          : {
-              poolLpSupply: facts.poolLpSupply,
-              lpMintSupply: facts.lpMintSupply,
-              initialUnmintedLp: facts.initialUnmintedLp,
-              issued: facts.issued,
-              burned: facts.burned,
-              lpMintDecimals: facts.lpMintDecimals,
-              lpMintAuthority: facts.lpMintAuthority,
-              lpMintFreezeAuthority: facts.lpMintFreezeAuthority,
-            },
-      provenance:
-        provenance === null
-          ? null
-          : {
-              contextSlot: provenance.contextSlot,
-              requestId: provenance.requestId,
-              dispatchedAtMs: provenance.dispatchedAtMs,
-              completedAtMs: provenance.completedAtMs,
-              retrievalAgeMs: provenance.retrievalAgeMs,
-              httpStatus: provenance.httpStatus,
-            },
+    bundler: {
+      ...provider(result.bundler),
+      bundlerPct: value(result.bundler.bundlerPct),
+      currentHoldingPct: value(result.bundler.currentHoldingPct),
     },
-    mintAuthority: authority(result.mintAuthority),
-    freezeAuthority: authority(result.freezeAuthority),
-    tokenProgram: {
-      status: result.tokenProgram.status,
-      code: result.tokenProgram.code,
-      passed: result.tokenProgram.passed,
-      program: result.tokenProgram.program,
-    },
-    rugCheck: provider(result.rugCheck),
-    bundler: provider(result.bundler),
     aggregate: {
-      scope: result.aggregate.scope,
-      lpAndAuthoritiesSatisfied: result.aggregate.lpAndAuthoritiesSatisfied,
-      rugCheckRequirement: result.aggregate.rugCheckRequirement,
-      bundlerRequirement: result.aggregate.bundlerRequirement,
-      securityRequirementsComplete: result.aggregate.securityRequirementsComplete,
-      outstanding: [...result.aggregate.outstanding],
+      scope: aggregate.scope,
+      lpAndAuthoritiesSatisfied: aggregate.lpAndAuthoritiesSatisfied,
+      rugCheckRequirement: aggregate.rugCheckRequirement,
+      bundlerRequirement: aggregate.bundlerRequirement,
+      securityRequirementsComplete: aggregate.securityRequirementsComplete,
+      outstanding: [],
+      policy: {
+        ...aggregate.policy,
+        rugCheckFields: [...aggregate.policy.rugCheckFields],
+        bundlerFields: [...aggregate.policy.bundlerFields],
+      },
+      requirementCodes: [...aggregate.requirementCodes],
     },
-  };
+  } as unknown as CpmmSecurityRuntimeClaimV2;
+  function projectV1(): z.infer<typeof claimSchema> {
+    return {
+      status: result.status,
+      target: {
+        poolAddress: result.target.poolAddress,
+        candidateMint: result.target.candidateMint,
+      },
+      decisionTimeMs: result.decisionTimeMs,
+      minimumContextSlot: result.minimumContextSlot,
+      lp: {
+        status: result.lp.status,
+        code: result.lp.code,
+        satisfied: result.lp.satisfied,
+        bindingCodes: [...result.lp.bindingCodes],
+        facts:
+          facts === null
+            ? null
+            : {
+                poolLpSupply: facts.poolLpSupply,
+                lpMintSupply: facts.lpMintSupply,
+                initialUnmintedLp: facts.initialUnmintedLp,
+                issued: facts.issued,
+                burned: facts.burned,
+                lpMintDecimals: facts.lpMintDecimals,
+                lpMintAuthority: facts.lpMintAuthority,
+                lpMintFreezeAuthority: facts.lpMintFreezeAuthority,
+              },
+        provenance:
+          provenance === null
+            ? null
+            : {
+                contextSlot: provenance.contextSlot,
+                requestId: provenance.requestId,
+                dispatchedAtMs: provenance.dispatchedAtMs,
+                completedAtMs: provenance.completedAtMs,
+                retrievalAgeMs: provenance.retrievalAgeMs,
+                httpStatus: provenance.httpStatus,
+              },
+      },
+      mintAuthority: authority(result.mintAuthority),
+      freezeAuthority: authority(result.freezeAuthority),
+      tokenProgram: {
+        status: result.tokenProgram.status,
+        code: result.tokenProgram.code,
+        passed: result.tokenProgram.passed,
+        program: result.tokenProgram.program,
+      },
+      rugCheck: provider(result.rugCheck),
+      bundler: provider(result.bundler),
+      aggregate: {
+        scope: result.aggregate.scope,
+        lpAndAuthoritiesSatisfied: result.aggregate.lpAndAuthoritiesSatisfied,
+        rugCheckRequirement: result.aggregate.rugCheckRequirement,
+        bundlerRequirement: result.aggregate.bundlerRequirement,
+        securityRequirementsComplete: result.aggregate.securityRequirementsComplete,
+        outstanding: [...result.aggregate.outstanding],
+      },
+    };
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1252,7 +1460,8 @@ export type CpmmSecurityHandling =
   | "WITHHELD_DECODED_CREDENTIAL"
   | "WITHHELD_BASE64_STRING_CREDENTIAL"
   | "WITHHELD_SCAN_INCONCLUSIVE"
-  | "WITHHELD_SANITIZER";
+  | "WITHHELD_SANITIZER"
+  | "WITHHELD_STORAGE_LIMIT";
 const HANDLING_VALUES = [
   "RETAINED",
   "REDACTED",
@@ -1265,6 +1474,7 @@ const HANDLING_VALUES = [
   "WITHHELD_BASE64_STRING_CREDENTIAL",
   "WITHHELD_SCAN_INCONCLUSIVE",
   "WITHHELD_SANITIZER",
+  "WITHHELD_STORAGE_LIMIT",
 ] as const;
 
 const isTuple = (v: unknown): v is [string, string] =>
@@ -1622,6 +1832,8 @@ const sealInputSchema = z
       })
       .strict(),
     ledger: z.array(ledgerEntrySchema).max(LIM.maxLedgerEntries),
+    requirementPolicy: z.unknown().optional(),
+    captureLedger: z.array(ledgerEntrySchema).max(LIM.maxLedgerEntries).optional(),
     runtimeResult: z.unknown(),
     credentials: z
       .object({
@@ -1708,7 +1920,18 @@ const planSchema = z
     flags: falseFlagsSchema,
   })
   .strict();
-type Plan = z.infer<typeof planSchema>;
+const captureEntrySchema = ledgerEntrySchema.omit({ jsonRpcId: true }).strict();
+/** T3 §7.2 and §11.2: schema 2 plans add the policy and the capture ledger; nothing else. */
+const planSchemaV2 = planSchema
+  .extend({
+    requirementPolicy: requirementPolicySchema,
+    captureLedger: z.array(captureEntrySchema).max(LIM.maxExchanges),
+  })
+  .strict();
+type Plan = z.infer<typeof planSchema> & {
+  readonly requirementPolicy?: z.infer<typeof requirementPolicySchema>;
+  readonly captureLedger?: readonly CpmmSecurityCaptureEntry[];
+};
 const unrelatedEntrySchema = z
   .object({
     ownership: z.literal("UNRELATED"),
@@ -1801,24 +2024,25 @@ const lpAccountsFileSchema = z
     accounts: z.array(lpAccountSchema).max(4),
   })
   .strict();
-const claimsFileSchema = z.union([
-  z
-    .object({
-      kind: z.literal(KINDS.runtimeClaims),
-      version: z.literal(FILE_VERSION),
-      claim: claimSchema,
-      reason: z.null(),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal(KINDS.runtimeClaims),
-      version: z.literal(FILE_VERSION),
-      claim: z.null(),
-      reason: z.literal("NOT_EVALUATED_BEFORE_SEAL"),
-    })
-    .strict(),
-]);
+const claimsFileSchemaFor = (version: EvidenceSchemaVersion) =>
+  z.union([
+    z
+      .object({
+        kind: z.literal(KINDS.runtimeClaims),
+        version: z.literal(FILE_VERSION),
+        claim: claimSchemaFor(version),
+        reason: z.null(),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal(KINDS.runtimeClaims),
+        version: z.literal(FILE_VERSION),
+        claim: z.null(),
+        reason: z.literal("NOT_EVALUATED_BEFORE_SEAL"),
+      })
+      .strict(),
+  ]);
 const payloadCounts = z
   .object({ original: nonNegInt, redacted: nonNegInt, withheld: nonNegInt, notCaptured: nonNegInt })
   .strict();
@@ -1841,7 +2065,10 @@ const manifestSchema = z
     kind: z.literal(KINDS.manifest),
     version: z.literal(FILE_VERSION),
     bundleId: bundleIdSchema,
-    evidenceSchemaVersion: z.literal(EVIDENCE_SCHEMA_VERSION),
+    evidenceSchemaVersion: z.union([
+      z.literal(EVIDENCE_SCHEMA_VERSION),
+      z.literal(EVIDENCE_SCHEMA_VERSION_T3),
+    ]),
     evaluatorConstants: jsonValue,
     componentVersions: componentVersionsSchema,
     files: z
@@ -1891,6 +2118,12 @@ export interface SealCpmmSecurityEvidenceInput {
   readonly evidence: CpmmSecurityRawEvidence;
   /** The whole session ledger from `seq` 1. */
   readonly ledger: readonly PaperRequestLedgerEntry[];
+  /**
+   * T3 (V4 only, schema 2): `CPMM_T3_REQUIREMENT_POLICY_V1` and the ledger captured at `D` (its
+   * `SECURITY` entries are sealed as `captureLedger`). Both or neither.
+   */
+  readonly requirementPolicy?: unknown;
+  readonly captureLedger?: readonly PaperRequestLedgerEntry[];
   readonly runtimeResult: CpmmPaperSecurityResult | null;
   /** Caller-supplied only; nothing reads the environment or a credential file. */
   readonly credentials: {
@@ -1951,7 +2184,18 @@ function prepareSeal(input: SealCpmmSecurityEvidenceInput) {
     ledger,
     runtimeResult,
     credentials,
+    requirementPolicy,
+    captureLedger: captureSupplied,
   } = parsed.data;
+  // T3 §11: schema 2 exactly when the recognized policy and a capture ledger are supplied.
+  const policySupplied = "requirementPolicy" in parsed.data && requirementPolicy !== undefined;
+  if (policySupplied !== (captureSupplied !== undefined)) reject("SECURITY_POLICY_UNRECOGNIZED");
+  if (policySupplied && !isCpmmT3RequirementPolicy(requirementPolicy)) {
+    reject("SECURITY_POLICY_UNRECOGNIZED");
+  }
+  const schemaVersion: EvidenceSchemaVersion = policySupplied
+    ? EVIDENCE_SCHEMA_VERSION_T3
+    : EVIDENCE_SCHEMA_VERSION;
 
   const inputs = checkCpmmEvaluationInputs(
     "PAPER_SIMULATION",
@@ -2032,6 +2276,25 @@ function prepareSeal(input: SealCpmmSecurityEvidenceInput) {
     if (!sameJson(snapshot, entry)) reject("LEDGER_SNAPSHOT_INVALID:OWNED_ENTRY_DIFFERENT");
   }
 
+  // T3 §7.2: the capture ledger's SECURITY entries, each consistent with its final entry.
+  let captureLedger: CpmmSecurityCaptureEntry[] | null = null;
+  if (captureSupplied !== undefined) {
+    captureLedger = captureSupplied
+      .filter((e) => e.owner === "SECURITY")
+      .map((e) => projectCpmmSecurityCaptureEntry(e));
+    if (captureLedger.length > LIM.maxExchanges) reject("CAPTURE_LEDGER_INVALID");
+    const seen = new Set<number>();
+    for (const capture of captureLedger) {
+      if (seen.has(capture.seq)) reject("CAPTURE_LEDGER_INVALID");
+      seen.add(capture.seq);
+      const final = ledgerBySeq.get(capture.seq);
+      if (final === undefined) reject(`CAPTURE_LEDGER_TRANSITION:${capture.seq}`);
+      if (checkCpmmCaptureLedgerTransition(capture, final, decisionTimeMs) !== null) {
+        reject(`CAPTURE_LEDGER_TRANSITION:${capture.seq}`);
+      }
+    }
+  }
+
   // Request structure (I4), then transport (T1-T7), each before any payload is classified.
   const requests = new Map<CpmmSecurityComponent, RequestIdentity | null>();
   for (const [component, exchange] of exchanges) {
@@ -2073,7 +2336,7 @@ function prepareSeal(input: SealCpmmSecurityEvidenceInput) {
   if (runtimeResult !== null) {
     try {
       claim = get(
-        claimSchema,
+        claimSchemaFor(schemaVersion),
         JSON.parse(
           canonicalJson(projectCpmmSecurityRuntimeClaim(runtimeResult as CpmmPaperSecurityResult)),
         ) as unknown,
@@ -2104,13 +2367,11 @@ function prepareSeal(input: SealCpmmSecurityEvidenceInput) {
       };
     }
     const response = classifyResponse(component, exchange.body, exchange.bodyState, secrets);
-    states.push(response.payload.state);
     const overflow =
       exchange.bodyState === "PARTIAL_OVERFLOW"
         ? (exchange.observedBodyBytes as number) - exchange.maxResponseBytes
         : null;
-    exchangeDocs.set(
-      component,
+    const exchangeDoc = (r: { payload: Payload; handling: CpmmSecurityHandling }) =>
       get(
         exchangeFileSchema,
         {
@@ -2123,13 +2384,29 @@ function prepareSeal(input: SealCpmmSecurityEvidenceInput) {
           observedBodyBytes: exchange.observedBodyBytes,
           maxResponseBytes: exchange.maxResponseBytes,
           overflowExcessBytes: overflow,
-          response: response.payload,
+          response: r.payload,
           responseClass: RESPONSE_CLASSES[component],
-          handling: response.handling,
+          handling: r.handling,
         },
         "EXCHANGE_INVALID",
-      ),
-    );
+      );
+    let doc = exchangeDoc(response);
+    // T3 §10.3: a provider body whose rendered exchange file would exceed maxFileBytes is stored
+    // WITHHELD for that component only; the seal continues.
+    if (
+      !RPC_COMPONENTS.has(component) &&
+      exchange.body !== null &&
+      Buffer.byteLength(renderFile(doc), "utf8") > LIM.maxFileBytes
+    ) {
+      doc = exchangeDoc({
+        payload: withheldPayload(exchange.body),
+        handling: "WITHHELD_STORAGE_LIMIT",
+      });
+      states.push("WITHHELD");
+    } else {
+      states.push(response.payload.state);
+    }
+    exchangeDocs.set(component, doc);
   }
 
   // LP account index from ORIGINAL bytes only.
@@ -2147,7 +2424,7 @@ function prepareSeal(input: SealCpmmSecurityEvidenceInput) {
   );
 
   const plan: Plan = get(
-    planSchema,
+    schemaVersion === EVIDENCE_SCHEMA_VERSION_T3 ? planSchemaV2 : planSchema,
     {
       kind: KINDS.plan,
       version: FILE_VERSION,
@@ -2172,6 +2449,12 @@ function prepareSeal(input: SealCpmmSecurityEvidenceInput) {
       ),
       credentialsRecorded: false,
       flags: { ...CPMM_SECURITY_EVIDENCE_FALSE_FLAGS },
+      ...(schemaVersion === EVIDENCE_SCHEMA_VERSION_T3
+        ? {
+            requirementPolicy: JSON.parse(JSON.stringify(CPMM_T3_REQUIREMENT_POLICY_V1)) as unknown,
+            captureLedger,
+          }
+        : {}),
     },
     "PLAN_INVALID",
   );
@@ -2247,7 +2530,7 @@ function prepareSeal(input: SealCpmmSecurityEvidenceInput) {
     kind: KINDS.manifest,
     version: FILE_VERSION,
     bundleId,
-    evidenceSchemaVersion: EVIDENCE_SCHEMA_VERSION,
+    evidenceSchemaVersion: schemaVersion,
     evaluatorConstants: plan.evaluatorConstants,
     componentVersions,
     files: listed(files),
@@ -2448,6 +2731,7 @@ function storedBytes(payload: Payload): Buffer | null {
 
 interface LoadedBundle {
   readonly manifestSha256: string;
+  readonly schemaVersion: EvidenceSchemaVersion;
   readonly plan: Plan;
   readonly ledger: z.infer<typeof ledgerFileSchema>;
   readonly exchanges: ReadonlyMap<CpmmSecurityComponent, ExchangeFile>;
@@ -2500,7 +2784,26 @@ function loadBundle(dir: string, onManifest: (digest: string) => void): LoadedBu
     files.set(file.path, data);
   }
   const doc = (p: string) => fileDocument(files.get(p)!);
-  const plan = get(planSchema, doc(F.plan), "PLAN_INVALID");
+  const schemaVersion = manifest.evidenceSchemaVersion;
+  const planDoc = doc(F.plan);
+  // T3 §11.2: schema 2 carries exactly the recognized policy; schema 1 carries none.
+  const policyValue = isRecord(planDoc)
+    ? Object.getOwnPropertyDescriptor(planDoc, "requirementPolicy")
+    : undefined;
+  if (schemaVersion === EVIDENCE_SCHEMA_VERSION && policyValue !== undefined) {
+    reject("SECURITY_POLICY_UNRECOGNIZED");
+  }
+  if (
+    schemaVersion === EVIDENCE_SCHEMA_VERSION_T3 &&
+    (policyValue === undefined || !isCpmmT3RequirementPolicy(policyValue.value))
+  ) {
+    reject("SECURITY_POLICY_UNRECOGNIZED");
+  }
+  const plan: Plan = get(
+    schemaVersion === EVIDENCE_SCHEMA_VERSION_T3 ? planSchemaV2 : planSchema,
+    planDoc,
+    "PLAN_INVALID",
+  );
   if (plan.bundleId !== bundleId) reject("PLAN_BUNDLE_ID_MISMATCH");
   if (!sameJson(plan.evaluatorConstants, manifest.evaluatorConstants)) {
     reject("PLAN_MANIFEST_CONSTANTS_DISAGREE");
@@ -2544,7 +2847,11 @@ function loadBundle(dir: string, onManifest: (digest: string) => void): LoadedBu
     exchanges.set(component, exchange);
   }
   const lpAccounts = get(lpAccountsFileSchema, doc(F.lpAccounts), "LP_ACCOUNTS_INVALID");
-  const claims = get(claimsFileSchema, doc(F.runtimeClaims), "RUNTIME_CLAIMS_INVALID");
+  const claims = get(
+    claimsFileSchemaFor(schemaVersion),
+    doc(F.runtimeClaims),
+    "RUNTIME_CLAIMS_INVALID",
+  );
   const report = get(reportSchema, doc(F.report), "REPORT_INVALID");
   if (report.bundleId !== bundleId) reject("REPORT_INVALID");
   const reportFiles = manifest.files.filter((f) => f.path !== F.report);
@@ -2553,6 +2860,7 @@ function loadBundle(dir: string, onManifest: (digest: string) => void): LoadedBu
   const recorded = normalizedJson(plan.evaluatorConstants);
   return {
     manifestSha256,
+    schemaVersion,
     plan,
     ledger,
     exchanges,
@@ -2640,13 +2948,15 @@ export interface CpmmSecurityScopedResult {
     readonly slotCoherence: "NOT_CLAIMED";
   };
   readonly lpAndAuthoritiesSatisfied: boolean;
-  readonly rugCheckRequirement: "UNDECIDED";
-  readonly bundlerRequirement: "UNDECIDED";
-  readonly securityRequirementsComplete: false;
-  readonly outstanding: readonly [
-    "RUGCHECK_REQUIREMENT_UNDECIDED",
-    "BUNDLER_REQUIREMENT_UNDECIDED",
-  ];
+  /** Schema 1: literal `UNDECIDED` and `false`. Schema 2 (T3 §3.2): the recomputed policy values. */
+  readonly rugCheckRequirement: "UNDECIDED" | "REQUIRED";
+  readonly bundlerRequirement: "UNDECIDED" | "REQUIRED";
+  readonly securityRequirementsComplete: boolean;
+  readonly outstanding: readonly string[];
+  /** Schema 2 only: provider parts (`null` unless the basis is FULL) and requirement codes. */
+  readonly rugCheck?: ScopedPart<"available"> | null;
+  readonly bundler?: ScopedPart<"available"> | null;
+  readonly requirementCodes?: readonly string[] | null;
 }
 
 const OUTSTANDING = ["RUGCHECK_REQUIREMENT_UNDECIDED", "BUNDLER_REQUIREMENT_UNDECIDED"] as const;
@@ -3017,12 +3327,16 @@ async function assess(
   // Recomputation (§9.4).
   const reconstruction = reconstruct(bundle);
   const requestUnavailable = new Set(reconstruction.requestUnavailable);
+  const t3 = bundle.schemaVersion === EVIDENCE_SCHEMA_VERSION_T3;
   const built = buildEvaluationInput(
     {
       target: plan.target,
       decisionTimeMs: plan.decisionTimeMs,
       minimumContextSlot: plan.minimumContextSlot,
       evidence: reconstruction.evidence,
+      ...(t3
+        ? { requirementPolicy: plan.requirementPolicy, captureLedger: plan.captureLedger }
+        : {}),
     },
     new Set(reconstruction.bodyUnavailable),
     requestUnavailable,
@@ -3126,8 +3440,19 @@ async function assess(
       (lpCtx.basis !== "PARTIAL" && mintCtx.basis !== "PARTIAL") ||
       lpEstablishedNegative ||
       mintEstablishedNegative;
+    // T3 (schema 2): requirement codes depend on both provider bodies; securityRequirementsComplete
+    // also on LP and mint. Each is compared only where its inputs are established.
+    const providersEstablished =
+      contexts.get("RUGCHECK")!.basis !== "PARTIAL" && contexts.get("BUNDLER")!.basis !== "PARTIAL";
+    const recomputedCodes = (recomputed.aggregate as { requirementCodes?: readonly string[] })
+      .requirementCodes;
+    const completeEstablished =
+      providersEstablished &&
+      (satisfiedEstablished || (recomputedCodes !== undefined && recomputedCodes.length > 0));
     for (const field of Object.keys({ ...claim.aggregate, ...recomputed.aggregate }).sort()) {
       if (field === "lpAndAuthoritiesSatisfied" && !satisfiedEstablished) continue;
+      if (t3 && field === "requirementCodes" && !providersEstablished) continue;
+      if (t3 && field === "securityRequirementsComplete" && !completeEstablished) continue;
       const a = (claim.aggregate as Record<string, unknown>)[field];
       const b = (recomputed.aggregate as Record<string, unknown>)[field];
       if (!sameJson(a ?? null, b ?? null)) topFindings.push(`MISMATCH:CLAIM_AGGREGATE.${field}`);
@@ -3257,7 +3582,35 @@ async function assess(
     securityRequirementsComplete: false,
     outstanding: OUTSTANDING,
   };
-  return { ...base, recomputation, scoped };
+  if (!t3) return { ...base, recomputation, scoped };
+  // T3 §3.2 (schema 2): provider parts and the recomputed policy values, never the sealed claims.
+  const v2 = recomputed as CpmmSecurityRuntimeClaimV2;
+  const providerPart = (
+    c: "RUGCHECK" | "BUNDLER",
+    part: CpmmSecurityRuntimeClaimV2["rugCheck"] | CpmmSecurityRuntimeClaimV2["bundler"],
+  ) =>
+    components[c].basis === "FULL"
+      ? { status: part.status, code: part.code, available: part.available, basis: "FULL" as const }
+      : null;
+  const providersReproduced =
+    components.RUGCHECK.status === "REPRODUCED" &&
+    components.RUGCHECK.basis === "FULL" &&
+    components.BUNDLER.status === "REPRODUCED" &&
+    components.BUNDLER.basis === "FULL";
+  const scopedV2: CpmmSecurityScopedResult = {
+    ...scoped,
+    rugCheckRequirement: v2.aggregate.rugCheckRequirement,
+    bundlerRequirement: v2.aggregate.bundlerRequirement,
+    securityRequirementsComplete:
+      scoped.lpAndAuthoritiesSatisfied &&
+      providersReproduced &&
+      v2.aggregate.securityRequirementsComplete,
+    outstanding: [],
+    rugCheck: providerPart("RUGCHECK", v2.rugCheck),
+    bundler: providerPart("BUNDLER", v2.bundler),
+    requirementCodes: providersReproduced ? [...v2.aggregate.requirementCodes] : null,
+  };
+  return { ...base, recomputation, scoped: scopedV2 };
 }
 
 async function readAndVerify(dir: string): Promise<{
@@ -3351,6 +3704,12 @@ export interface CpmmSecurityLedgerProjection {
   readonly endLength: number;
   readonly entries: readonly CpmmSecurityLedgerProjectionEntry[];
 }
+/** T3: the sealed evidence schema, and for schema 2 the policy and capture ledger as sealed. */
+export interface CpmmSecuritySchemaProjection {
+  readonly evidenceSchemaVersion: EvidenceSchemaVersion;
+  readonly requirementPolicy: unknown;
+  readonly captureLedger: readonly CpmmSecurityCaptureEntry[] | null;
+}
 
 /**
  * Credential-free, digest-bound export for later slices (§11). `context` is non-null only when the
@@ -3369,6 +3728,8 @@ export async function verifyCpmmSecurityEvidenceForBinding(dir: string): Promise
   readonly sessionLanes: Readonly<
     Record<PaperRequestLane, { readonly pacingMs: number; readonly maxResponseBytes: number }>
   > | null;
+  /** T3: null when integrity fails. */
+  readonly schema: CpmmSecuritySchemaProjection | null;
 }> {
   const { verification, bundle } = await readAndVerify(dir);
   const verified = bundle !== null && verification.integrity.status === "VERIFIED";
@@ -3392,6 +3753,19 @@ export async function verifyCpmmSecurityEvidenceForBinding(dir: string): Promise
           },
           decisionTimeMs: bundle.plan.decisionTimeMs,
           minimumContextSlot: bundle.plan.minimumContextSlot,
+        }
+      : null,
+    schema: verified
+      ? {
+          evidenceSchemaVersion: bundle.schemaVersion,
+          requirementPolicy:
+            bundle.plan.requirementPolicy === undefined
+              ? null
+              : (JSON.parse(JSON.stringify(bundle.plan.requirementPolicy)) as unknown),
+          captureLedger:
+            bundle.plan.captureLedger === undefined
+              ? null
+              : bundle.plan.captureLedger.map((e) => ({ ...e })),
         }
       : null,
   };
