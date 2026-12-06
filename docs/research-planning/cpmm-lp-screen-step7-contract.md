@@ -1,33 +1,40 @@
-# CPMM Bounded LP Screen (Step 7, Contract Revision 2, For Review)
+# CPMM Bounded LP Screen (Step 7, Contract Revision 3, For Review)
 
-**Status**: design only, for review. Nothing is implemented, wired, requested, approved or
-authorized. No live run, packet or approval exists. Accepted modules, limits, profiles, policies,
-thresholds and pins are unchanged. Every qualification and admission flag stays `false`, and
-PAPER_SIMULATION remains the only mode. This contract serves screen 1 of
+**Status**: design only, for review before implementation. Nothing is implemented, wired,
+requested, approved or authorized. No live run, packet or approval exists. Accepted modules,
+limits, profiles, policies, thresholds and pins are unchanged. Every qualification and admission
+flag stays `false`, and PAPER_SIMULATION remains the only mode. This contract serves screen 1 of
 [`cpmm-target-selection-step7-proposal.md`](cpmm-target-selection-step7-proposal.md).
 
-## 0. Revision 2
+## 0. Revisions
 
-This revision answers the review of revision 1:
+**Revision 3** answers the review of revision 2 (`7731899`):
 
-| Topic                    | Decision                                                                                                                                                                              |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Retained-path dependency | `--verify` takes the acquisition explicitly (`--acquisition-dir`) and requires its manifest SHA-256 to equal the one in the plan (§7.2)                                               |
-| Discovery path           | The verifier rebuilds the batch inputs from the retained discovery response and requires the sent batch to match them byte for byte (§7.3)                                            |
-| Binding                  | In both paths, each exchange's exact request and response are bound to its ledger entry before anything is recomputed (§7.4)                                                          |
-| Activity gate            | Only a fully reproduced `PASS` admits a candidate to screen 2 (§5.3)                                                                                                                  |
-| Deadline                 | `25,000 ms` from a defined run anchor `T0` (§4.4)                                                                                                                                     |
-| Freshness                | Enforced at the actual screen instant `S`, read after the batch settles, never replaced by a completion time (§5.1)                                                                   |
-| Ledger and exchanges     | Valid ledger entries (§6.2) and exchange files (§6.3) are specified, including partial and cancelled runs                                                                             |
-| Exit codes               | Precedence for partial and cancelled runs is specified (§8)                                                                                                                           |
-| Revision 1 questions     | The older acquisition slot is accepted as a lower bound (§4.1). Candidate-mint authorities stay in the V4 capture. Ranking stays offline. The output root and run IDs are kept (§6.1) |
+| Topic                               | Decision                                                                                                                                                                                                                                                                                                                                                |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `T0`                                | The session's actual open time, `openedAtMs` from `PaperRequestSession.getStatus()` after `open()`. The deadline is the session's own `deadlineMs`, `T0 + 25,000` (§4.4)                                                                                                                                                                                |
+| Late `S`                            | A definitive `PASS` or `FAIL` needs `S < T0 + 25,000`. A later `S` is recorded and recomputed, but the result is `NOT_EVALUATED` (`SCREEN_INSTANT_AFTER_DEADLINE`) (§5.1)                                                                                                                                                                               |
+| Cancellation                        | A cancellation recorded before `S` wins even if the batch has settled. `S` is then never taken (§5.1, §8.1); this resolves revision 2's open question 1                                                                                                                                                                                                 |
+| Run IDs                             | The tool enforces the run-ID format and exclusive, non-recursive directory creation. Numbering in sequence is left to the operator packet (§6.1); this resolves revision 2's open question 2                                                                                                                                                            |
+| Verification order                  | Discovery inputs are rebuilt before the exact batch request is checked (§7.1)                                                                                                                                                                                                                                                                           |
+| Provider refusals vs contradictions | A faithfully recorded malformed or refusing provider response is a **provider refusal** (exit `3`, reproduced). Only recorded evidence that disagrees with itself, its ledger, its request rules or its recomputation is an **evidence contradiction** (exit `4`). Response content, including its JSON-RPC `id`, is never a binding check (§7.4, §7.6) |
+| Byte accounting                     | Observed bytes, retained bytes, stored bytes and their digests are defined for `COMPLETE`, `PARTIAL_OVERFLOW` and `NOT_READ` (§6.3, §7.5)                                                                                                                                                                                                               |
+| Unchanged                           | The `90%` threshold; the budget of one request (retained path) or two (discovery path)                                                                                                                                                                                                                                                                  |
+
+**Revision 2** (`7731899`) made the retained-path acquisition an explicit, digest-matched
+verification dependency. It rebuilt discovery-path batch inputs from the retained discovery
+response and bound each exchange to the ledger before recomputation. It required a fully
+reproduced `PASS` before activity screening, defined the deadline and screen instant, and
+specified the ledgers, exchange files and exit-code precedence. It accepted the older acquisition
+slot as a lower bound, kept candidate-mint authorities in the V4 capture and ranking offline, and
+kept the output root and run IDs.
 
 ## 1. Purpose
 
 The screen establishes, for one fixed candidate pool and before any V4 packet is drafted, whether
 its LP passes the existing holder-burn requirement. It uses the same evidence and the same
-evaluator as an active-window run, with the fewest requests. It handles one pool per run. A pass
-is evidence for target selection only: it is not qualification and is not carried into a capture.
+evaluator as an active-window run, with the fewest requests, for one pool per run. A pass is
+evidence for target selection only. It is not qualification and is not carried into a capture.
 Only a capture's own check at its own `D` counts.
 
 ## 2. Reused, unchanged
@@ -38,29 +45,30 @@ Only a capture's own check at its own `D` counts.
 | Batch form               | The Stage 4c `LP_BATCH`: `getMultipleAccounts([pool, vault0, vault1, lpMint])`, `commitment: "confirmed"`, `encoding: "base64"`, `minContextSlot`                                                                                     |
 | Retained vault addresses | `verifyCpmmPoolAcquisitionForBinding` (`cpmm-pool-acquisition-evidence.ts`): integrity `VERIFIED`, computed `ACQUIRED_REPRODUCED`, original bytes for `POOL`, `VAULT0`, `VAULT1`, the context slot and the manifest SHA-256           |
 | Discovery read           | The acquisition's `CPMM_POOL_VAULT_DISCOVERY` form, `getMultipleAccounts([pool])`, checked with `validateCpmmPoolAccountResponse` and parsed with `parseRaydiumCpmmAccount`                                                           |
-| Transport and ledger     | `PaperRequestSession` and its `PaperRequestLedgerEntry`, lane `SOLANA_RPC`, owner `SECURITY`                                                                                                                                          |
+| Transport and ledger     | `PaperRequestSession` (its `open()`, `getStatus()`, ledger entries and `PaperRequestExchangeEvidence` with `bodyState`, `body` and `observedBodyBytes`), lane `SOLANA_RPC`, owner `SECURITY`                                          |
 | Credential handling      | `evidence-credential-sanitizer.ts`, with the Stage 4b rule for account data: each account's base64 data is decoded and scanned as well as the JSON body                                                                               |
-| CLI and bundle shape     | `cpmm-pool-activity-check.ts`: inert `--help` and dry run; `--live` loads configuration only after argument, dependency and exclusive-output checks; exclusive-create sealing; credential-free `--verify`                             |
+| CLI and bundle shape     | `cpmm-pool-activity-check.ts`: inert `--help` and dry run; `--live` loads configuration only after argument, dependency and output checks; exclusive sealing; credential-free `--verify`                                              |
 
 New files: `backend/src/scripts/cpmm-lp-screen.ts` and its test. No accepted module changes.
 
 ## 3. Inputs
 
-- `--pool <address>`: a canonical base58 pool address. No pool discovery, no substitution.
-- `--mint <address>`: the candidate mint, not WSOL. Both the evaluator's target check and the
-  pool-state adapter need it.
-- Vault source, exactly one of:
+- `--pool <address>`: a canonical base58 pool address. There is no pool discovery and no
+  substitution.
+- `--mint <address>`: the candidate mint, which must not be WSOL. Both the evaluator's target check
+  and the pool-state adapter need it.
+- Exactly one vault source:
   - `--acquisition-dir <dir>`: a sealed acquisition under `data/research/cpmm-acquisitions/`
     (**retained path**). It is verified for binding before configuration is loaded (§4.1).
-  - neither flag: the **discovery path** (§4.2).
+  - Neither flag: the **discovery path** (§4.2).
 - `--out-dir <dir>`: a new run directory directly inside `data/research/cpmm-lp-screens/` (§6.1).
-- `--live` selects the acquiring mode. It is not operator approval and does not record one.
-- `--verify <dir> [--acquisition-dir <dir>]`: reads a sealed screen offline, with no configuration
-  or credentials (§7).
+- `--live`: selects the acquiring mode. It is not operator approval and does not record one.
+- `--verify <dir> [--acquisition-dir <dir>]`: verifies a sealed screen offline, with no
+  configuration or credentials (§7).
 
 The operator never types the LP mint. It is the canonical PDA (`pool_lp_mint`, pool) of the CPMM
-program. The discovery path also reads it from the pool state and requires the two to be equal.
-The evaluator checks it again at the batch's slot.
+program. On the discovery path the tool also reads it from the pool state and requires the two to
+be equal. The evaluator checks it again at the batch's slot.
 
 ## 4. Requests
 
@@ -68,17 +76,21 @@ The evaluator checks it again at the batch's slot.
 
 Before configuration is loaded, `verifyCpmmPoolAcquisitionForBinding(--acquisition-dir)` must
 return integrity `VERIFIED`, computed `ACQUIRED_REPRODUCED` and a non-null context whose target
-equals `--pool` and `--mint`. Otherwise the run is refused with `0` requests. The plan records the
-acquisition's path relative to `data/research`, its manifest SHA-256, its context slot `A`, and its
-`VAULT0` and `VAULT1` addresses.
+equals `--pool` and `--mint`. Otherwise the run is refused with `0` requests and no out-dir. The
+plan records:
+
+- the acquisition's path relative to `data/research`;
+- its manifest SHA-256;
+- its context slot `A`;
+- its `VAULT0` and `VAULT1` addresses.
 
 | #   | Purpose                | Request                                                                     |
 | --- | ---------------------- | --------------------------------------------------------------------------- |
 | 1   | `CPMM_LP_SCREEN_BATCH` | `getMultipleAccounts([pool, VAULT0, VAULT1, lpMint])`, `minContextSlot = A` |
 
-**Lower bound**: the acquisition slot `A` is accepted as the `minContextSlot` floor, even when it is
-days old. It only rejects a response older than the evidence that supplied the addresses. It does
-not make the screen fresh: freshness comes from the screen instant (§5.1).
+**Lower bound**: the acquisition slot `A` is accepted as the `minContextSlot` floor even when it is
+days old. It only rejects a response older than the evidence that supplied the addresses.
+Freshness comes from the screen instant (§5.1).
 
 ### 4.2 Discovery path: two requests
 
@@ -87,12 +99,19 @@ not make the screen fresh: freshness comes from the screen instant (§5.1).
 | 1   | `CPMM_LP_SCREEN_DISCOVERY` | `getMultipleAccounts([pool])`, `confirmed`, `base64`, no `minContextSlot`                                  |
 | 2   | `CPMM_LP_SCREEN_BATCH`     | `getMultipleAccounts([pool, token0Vault, token1Vault, lpMint])`, `minContextSlot` = discovery context slot |
 
-The batch inputs come only from the discovery response, by one function used by both `--live` and
-`--verify`: `reconstructBatchInputs(discoveryBytes, jsonRpcId, pool, mint)`. The response must pass
-`validateCpmmPoolAccountResponse` and `parseRaydiumCpmmAccount` (owner the CPMM program, `637`
-bytes), its `lpMint` must equal the PDA, and its two mints must be the candidate and WSOL. The
-function returns `token0Vault`, `token1Vault`, `lpMint` and the context slot. On any failure the
-run stops before request 2 with `DISCOVERY_REFUSED:<code>`, and no batch is sent.
+The batch inputs come only from the discovery response. Both `--live` and `--verify` derive them
+with one function, `reconstructBatchInputs(discoveryBytes, sentJsonRpcId, pool, mint)`, applied to
+the retained bytes exactly as received. It succeeds only when all of these hold:
+
+- the response passes `validateCpmmPoolAccountResponse`;
+- it passes `parseRaydiumCpmmAccount` (owner the CPMM program, `637` bytes);
+- its `lpMint` equals the PDA;
+- its two mints are the candidate and WSOL.
+
+On success it returns `token0Vault`, `token1Vault`, `lpMint` and the context slot. On failure it
+returns one deterministic code, the run stops before request 2 with
+`DISCOVERY_REFUSED:<code>`, and no batch is sent. A discovery response that is not `COMPLETE` is
+not passed to the function and is recorded as `NO_BATCH:DISCOVERY_*` (§8.1).
 
 ### 4.3 Limits
 
@@ -103,42 +122,59 @@ run stops before request 2 with `DISCOVERY_REFUSED:<code>`, and no batch is sent
 | `getTransaction`, `getSignaturesForAddress`, WebSockets | `0`                                                                |
 | Retries, redirects, pagination, follow-ups              | `0`                                                                |
 | Per-request timeout                                     | `10,000 ms`                                                        |
-| Pacing, discovery path                                  | batch dispatch at least `2,500 ms` after discovery dispatch        |
-| Run deadline                                            | `T0 + 25,000 ms` (§4.4)                                            |
-| Decoded response cap                                    | `16,384` bytes per response                                        |
+| Pacing, discovery path                                  | Batch dispatch at least `2,500 ms` after discovery dispatch        |
+| Session lifetime                                        | `25,000 ms` from `open()` (§4.4)                                   |
+| Response cap (`maxResponseBytes`)                       | `16,384` decoded bytes per response                                |
 
 The activity page (screen 2) is not part of this tool. It is a separate request through
 `cpmm-pool-activity-check.ts`, with its own approval.
 
 ### 4.4 Deadline anchor
 
-`T0` is one reading of the injected clock, taken when the request session is created. That is
-after argument checks, the retained-path dependency check, exclusive creation of the out-dir and
-configuration loading, and before any dispatch. The session deadline is `T0 + 25,000 ms`, and
-`T0` is recorded in `screen.json`. Pacing waits count toward the deadline.
+The tool opens the request session once, after all of these:
 
+- argument checks;
+- the retained-path dependency check;
+- run-directory creation (§6.1);
+- configuration loading.
+
+The session is opened before any dispatch, with `lifetimeMs = 25,000`. `T0` is the session's
+recorded `openedAtMs` and the deadline is its recorded `deadlineMs`. The tool reads both from
+`getStatus()` immediately after `open()` and copies them into `screen.json`. It never takes a
+separate clock reading for them. The verifier requires `deadlineMs = T0 + 25,000`. The deadline
+works as follows:
+
+- The session's own lifetime stop enforces it, and pacing waits count toward it.
 - A request whose dispatch would happen at or after the deadline is not dispatched
   (`NO_BATCH:DEADLINE_BEFORE_DISPATCH` for the batch). It leaves no ledger entry and no exchange.
-- A request in flight at the deadline is aborted by the session. Its entry settles with the
-  session's error and an incomplete body.
-- Every recorded `dispatchedAtMs` is `>= T0` and `< T0 + 25,000`. An entry aborted at the
-  deadline carries the session's error and `bodyComplete` `false`; it is never a completed body.
+- A request in flight at the deadline is aborted by the session. It settles with the session's
+  error, `bodyComplete` `false` and an incomplete body (`NOT_READ` or `PARTIAL_OVERFLOW`).
+- Every recorded `dispatchedAtMs` satisfies `T0 <= dispatchedAtMs < T0 + 25,000`.
 
 ## 5. Evaluation
 
-### 5.1 Screen instant and freshness
+### 5.1 Screen instant, deadline and cancellation
 
 The screen instant `S` is one reading of the injected clock. It is taken after the session reports
-the batch entry settled (completed, failed or aborted) and before evaluation, and recorded in
-`screen.json`. `S` is the evaluator's `decisionTimeMs`. It is never set equal to `completedAtMs`
-or any other recorded time. The evaluator's rules then apply at `S` as written:
+the batch entry settled (completed, failed or aborted) and before evaluation, and it is recorded in
+`screen.json`. It is the evaluator's `decisionTimeMs` and is never replaced by `completedAtMs` or
+any other recorded time.
 
-- completion at or before `S` (`COMPLETED_AFTER_DECISION` otherwise);
-- dispatch age `S - dispatchedAtMs <= 15,000 ms` (`STALE_RETRIEVAL_EVIDENCE` otherwise), with no
-  skew (`FUTURE_DATED_EVIDENCE`).
+The step that takes `S` first checks whether a cancellation was recorded. The signal handler sets
+`cancelRequestedAtMs`, and both run on the same event loop. If a cancellation was recorded, `S` is
+**not** taken, the outcome is `CANCELLED:<phase>`, and no evaluation happens, even if the batch
+settled with a complete body. A signal after `S` does not change the outcome.
 
-A process stall between completion and `S` therefore refuses the screen; it does not pass it. No
-`S` is taken when no batch was dispatched.
+The evaluator then applies its own rules at `S`:
+
+- completion at or before `S` (`COMPLETED_AFTER_DECISION`);
+- dispatch age `S - dispatchedAtMs <= 15,000 ms` (`STALE_RETRIEVAL_EVIDENCE`);
+- no clock skew (`FUTURE_DATED_EVIDENCE`).
+
+**A definitive result also needs `S < T0 + 25,000`.** When `S` is at or after the deadline, the
+evaluation is still run and its result recorded and recomputed, but `screenResult` is
+`NOT_EVALUATED` with reason `SCREEN_INSTANT_AFTER_DEADLINE`, and the run exits `3`. A process stall
+after completion can therefore refuse a screen; it can never pass one.
 
 ### 5.2 Inputs and result
 
@@ -147,33 +183,32 @@ The evaluator receives:
 - `PAPER_SIMULATION`;
 - the target `{ poolAddress, candidateMint }`;
 - `decisionTimeMs = S`;
-- `minimumContextSlot`, the floor that was sent (§4);
-- the batch's `jsonRpcId`, `dispatchedAtMs`, `completedAtMs`, `httpStatus`, `bodyComplete` and
-  parsed body.
+- the floor that was sent (§4);
+- the batch's `jsonRpcId`, `dispatchedAtMs`, `completedAtMs`, `httpStatus` and `bodyComplete`;
+- the response parsed from the retained bytes. When the bytes do not parse, the evaluator gets the
+  unparsed value and refuses it with its own code (`RESPONSE_NOT_JSON` and the like).
 
-Every dispatched and settled batch is evaluated. Transport failures arrive as the evaluator's own
-refusal codes. The recorded `screen` section keeps the evaluator's `status`, `code`, `binding`,
-`facts` and `provenance` unchanged, and adds:
+The recorded `screen` section keeps the evaluator's `status`, `code`, `binding`, `facts` and
+`provenance` unchanged, and adds:
 
-| Field                    | Rule                                                                                                              |
-| ------------------------ | ----------------------------------------------------------------------------------------------------------------- |
-| `screenResult`           | `PASS` for `QUALIFIED`; `FAIL` for `BELOW_THRESHOLD`; `NOT_EVALUATED` for any `REFUSED` code or when no batch ran |
-| `burnedShare`            | `{ burned, issued }` as decimal strings from `facts`, or `null`                                                   |
-| `burnedShareBasisPoints` | `floor(10,000 * burned / issued)`, exact bigint, or `null`; for display only                                      |
-| `marginBasisPoints`      | `burnedShareBasisPoints - 9,000` for `PASS`, otherwise `null`                                                     |
+| Field                    | Rule                                                                                                                                                                 |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `screenResult`           | `PASS` for `QUALIFIED` and `FAIL` for `BELOW_THRESHOLD`, both only with `S < T0 + 25,000`. Otherwise `NOT_EVALUATED`, for any `REFUSED` code, a late `S` or no batch |
+| `notEvaluatedReason`     | `null`, `EVALUATOR_REFUSED:<code>`, `SCREEN_INSTANT_AFTER_DEADLINE`, or the outcome (§8.1)                                                                           |
+| `burnedShare`            | `{ burned, issued }` as decimal strings from `facts`, or `null`                                                                                                      |
+| `burnedShareBasisPoints` | `floor(10,000 * burned / issued)`, exact bigint, or `null`; for display only                                                                                         |
+| `marginBasisPoints`      | `burnedShareBasisPoints - 9,000` for `PASS`, otherwise `null`                                                                                                        |
 
-Pass and fail come only from the evaluator's exact comparison `100 * burned >= 90 * issued`.
+Pass and fail come only from the evaluator's exact comparison `100 * burned >= 90 * issued`. The
+`90%` threshold is unchanged.
 
 ### 5.3 Gate to screen 2 and ranking
 
 A candidate goes on to activity screening only with a **fully reproduced `PASS`**:
 
 - `--verify` exits `0`;
-- recomputation is `REPRODUCED` with every exchange bound (§7.4);
+- recomputation is `REPRODUCED`;
 - the recorded and recomputed `screenResult` are both `PASS`.
-
-A `PASS` that was redacted, withheld, unbound or not reproduced (exit `2` or `4`) does not admit
-the candidate.
 
 **Ranking stays offline.** It is a review step over fully reproduced `PASS` bundles only, with no
 request and no CLI mode. Bundles are ordered by the exact fraction `burned / issued`, compared by
@@ -181,65 +216,88 @@ cross-multiplication, highest first. Ties go to the earlier `S`. Ranking orders 
 never changes a result.
 
 **Candidate-mint authorities stay in the V4 capture.** The screen does not read the candidate mint
-account. Mint and freeze authority are established only by the capture, at its `D`.
+account.
 
 ## 6. Evidence bundle
 
-### 6.1 Root and run IDs
+### 6.1 Run IDs and the run directory
 
-The out-dir is `data/research/cpmm-lp-screens/<runId>/`, with `runId` matching
-`^cpmm-lp-screen-[0-9]{2}$`. Run IDs are numbered in sequence and never reused. The directory is
-created exclusively, and an existing directory refuses the run.
+`runId` must match `^cpmm-lp-screen-[0-9]{2}$`; the tool refuses any other value (exit `1`).
+`--out-dir` must resolve to `data/research/cpmm-lp-screens/<runId>`, directly inside the root. The
+tool creates the run directory with one exclusive, non-recursive `mkdir` and enforces the following:
+
+- the root must already exist and be a real directory, not a symlink, as must each of its
+  ancestors;
+- an existing run directory, or any entry already at that path, refuses the run (exit `1`);
+- files are created inside the run directory with exclusive create only.
+
+**Numbering in sequence is left to the operator packet.** The tool checks only the format and that
+the directory does not exist. It does not scan for the next number.
 
 ### 6.2 Ledger (`ledger.json`)
 
-The session ledger, in `seq` order. Valid entries:
+The session ledger, in `seq` order. Allowed ledgers by `purpose`:
 
-| Path      | Allowed ledgers (by `purpose`)                                                            |
+| Path      | Allowed ledgers                                                                           |
 | --------- | ----------------------------------------------------------------------------------------- |
-| Retained  | `[]` (nothing dispatched) or `[CPMM_LP_SCREEN_BATCH]`                                     |
+| Retained  | `[]` or `[CPMM_LP_SCREEN_BATCH]`                                                          |
 | Discovery | `[]`, `[CPMM_LP_SCREEN_DISCOVERY]`, or `[CPMM_LP_SCREEN_DISCOVERY, CPMM_LP_SCREEN_BATCH]` |
 
-Each entry must satisfy all of the following:
+Each entry must satisfy all of these:
 
-- `seq` runs `1..n` without gaps.
-- `lane` `SOLANA_RPC`, `owner` `SECURITY`, `requestedIdentity` equals `--pool`.
-- `jsonRpcId` is a positive safe integer, distinct and increasing.
+- `seq` is `1..n` without gaps.
+- `lane` is `SOLANA_RPC`, `owner` is `SECURITY`, and `requestedIdentity` equals `--pool`.
+- `jsonRpcId` is a positive safe integer, distinct and increasing. It is the id the tool sent.
 - `T0 <= dispatchedAtMs < T0 + 25,000`.
-- `completedAtMs` is either `null` with `bodyComplete` `false` and a non-null `error`, or
+- `completedAtMs` is either `null` (with `bodyComplete` `false` and a non-null `error`) or
   `>= dispatchedAtMs`.
-- `httpStatus` is an integer in `100..599` or `null`, and `bodyComplete` is a boolean.
-- `error` is `null` or a session code.
-- On the discovery path, the batch is dispatched at least `2,500 ms` after the discovery dispatch
-  and after the discovery entry settled with `httpStatus` `200`, `bodyComplete` `true` and
-  `error` `null`.
+- `httpStatus` is an integer in `100..599` or `null`.
+- `bodyComplete` is a boolean, and `error` is `null` or a session code.
+
+On the discovery path the batch also needs both of these:
+
+- it was dispatched at least `2,500 ms` after the discovery dispatch;
+- the discovery entry settled `COMPLETE` with `httpStatus` `200` and `error` `null`, and the
+  rebuild succeeded.
 
 No other lane, owner or purpose may appear.
 
-### 6.3 Exchange files
+### 6.3 Exchange files and byte accounting
 
-There is one file per ledger entry and none otherwise: `exchanges/discovery.json` for the discovery
-entry and `exchanges/lp-batch.json` for the batch entry. A missing, extra or unmatched file is an
-integrity failure. Each file holds:
+There is one exchange file per ledger entry and none otherwise: `exchanges/discovery.json` and
+`exchanges/lp-batch.json`. A missing, extra or unmatched file is an integrity failure. Each file
+holds:
 
-| Field                                                  | Content                                                                                                                                  |
-| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `seq`, `purpose`, `jsonRpcId`                          | Copied from the ledger entry                                                                                                             |
-| `httpStatus`, `bodyComplete`, `error`, `completedAtMs` | Copied from the ledger entry                                                                                                             |
-| `request.body`, `request.sha256`                       | The exact JSON-RPC body sent, and its SHA-256                                                                                            |
-| `response.bodyState`                                   | `COMPLETE`, `PARTIAL_OVERFLOW` or `NOT_READ` (the session's value)                                                                       |
-| `response.observedBytes`, `response.originalSha256`    | Length and SHA-256 of the bytes received (`null` when `NOT_READ`)                                                                        |
-| `response.state`, `response.stored`                    | `ORIGINAL` (stored bytes equal the received bytes), `REDACTED`, `WITHHELD` or `NOT_CAPTURED` (`NOT_READ`), and the stored text or `null` |
+| Field                                                                    | Content                                                                                                        |
+| ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------- |
+| `seq`, `purpose`, `jsonRpcId`                                            | Copied from the ledger entry                                                                                   |
+| `httpStatus`, `bodyComplete`, `error`, `completedAtMs`                   | Copied from the ledger entry                                                                                   |
+| `request.body`, `request.sha256`                                         | The exact JSON-RPC body sent, and its SHA-256                                                                  |
+| `response.bodyState`                                                     | The session's `COMPLETE`, `PARTIAL_OVERFLOW` or `NOT_READ`                                                     |
+| `response.maxResponseBytes`                                              | `16,384`                                                                                                       |
+| `response.observedBytes`                                                 | The session's `observedBodyBytes`: decoded bytes seen while reading, or `null`                                 |
+| `response.retainedBytes`, `response.retainedSha256`                      | Length and SHA-256 of the bytes the session retained (`body`), exactly as received                             |
+| `response.state`                                                         | `ORIGINAL`, `REDACTED`, `WITHHELD` or `NOT_CAPTURED`                                                           |
+| `response.storedBase64`, `response.storedBytes`, `response.storedSha256` | The stored bytes (base64, so malformed or non-UTF-8 provider bytes are kept exactly), their length and SHA-256 |
 
-No URL, header or credential is recorded.
+The required values for each body state:
+
+| `bodyState`        | Ledger `bodyComplete` | `observedBytes`                  | `retainedBytes`, `retainedSha256`                                   | Allowed `state` and stored bytes                                                                                                    |
+| ------------------ | --------------------- | -------------------------------- | ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `COMPLETE`         | `true`                | `= retainedBytes`, `<= 16,384`   | `>= 0`, digest of the whole body                                    | `ORIGINAL`: stored = retained (`storedSha256 = retainedSha256`). `REDACTED`: sanitized bytes, own digest. `WITHHELD`: stored `null` |
+| `PARTIAL_OVERFLOW` | `false`               | `> 16,384` and `> retainedBytes` | `<= 16,384`, digest of the retained prefix only (never of the body) | As for `COMPLETE`, applied to the prefix                                                                                            |
+| `NOT_READ`         | `false`               | `null` or `>= 0`, informational  | `0` and `null`                                                      | `NOT_CAPTURED`, stored `null`                                                                                                       |
+
+No URL, header or credential is recorded. The sanitizer runs on the retained bytes before storage,
+including decoded account data.
 
 ### 6.4 Other files
 
-| File                     | Content                                                                                                                                                                          |
-| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `plan.json`              | Inputs, path (`RETAINED` or `DISCOVERY`), the acquisition dependency (retained: relative path, manifest SHA-256, slot `A`, vault addresses), limits, component pins, plan digest |
-| `screen.json`            | Outcome (§8.1), `T0`, `S` (or `null`), the seal start time, the `screen` section (§5.2), flags and non-certifications                                                            |
-| `evidence-manifest.json` | Kind `CPMM_LP_SCREEN_MANIFEST`, version `1`, the SHA-256 and size of every other file                                                                                            |
+| File                     | Content                                                                                                                                                                                  |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `plan.json`              | Run ID, inputs, path (`RETAINED` or `DISCOVERY`), the acquisition dependency (retained: relative path, manifest SHA-256, slot `A`, vault addresses), limits, component pins, plan digest |
+| `screen.json`            | Outcome (§8.1); `T0`, `deadlineMs`, `cancelRequestedAtMs` (or `null`), `S` (or `null`) and the seal start time; the `screen` section (§5.2); flags and non-certifications                |
+| `evidence-manifest.json` | Kind `CPMM_LP_SCREEN_MANIFEST`, version `1`, the SHA-256 and size of every other file                                                                                                    |
 
 Component pins: `lpEvidence`, `poolStateAdapter`, `mintParser`, `acquisitionEvidence`,
 `sanitizer` and the screen itself.
@@ -248,113 +306,143 @@ Component pins: `lpEvidence`, `poolStateAdapter`, `mintParser`, `acquisitionEvid
 
 ### 7.1 Order
 
-The verifier runs these steps in order and stops at the first failure:
+The verifier runs these steps in order, and the first failure decides the result:
 
-1. Integrity: manifest, sizes, digests and file set (§6.3, §6.4).
-2. Plan shape and digest.
-3. The dependency (§7.2), for the retained path only.
-4. Ledger validity (§6.2).
-5. Binding of each exchange (§7.4).
-6. Batch inputs (§7.2 or §7.3).
-7. Recomputation (§7.5).
+1. Integrity: manifest, sizes, digests and the file set (§6.3, §6.4).
+2. Plan: shape, digest and run-ID format.
+3. Ledger validity (§6.2) and `deadlineMs = T0 + 25,000`.
+4. Byte accounting for every exchange (§7.5).
+5. Batch inputs:
+   - retained path: the explicit acquisition dependency (§7.2);
+   - discovery path: bind the discovery exchange's request (§7.4), then **rebuild the inputs
+     from its retained response** (§7.3).
+6. Batch binding (§7.4), including the **exact batch request** against the inputs from step 5.
+7. Recomputation (§7.6).
 
 ### 7.2 Retained path: explicit acquisition dependency
 
 `--verify <dir> --acquisition-dir <acq>` is required when the plan's path is `RETAINED`.
 
-- Without `--acquisition-dir` the verifier refuses with `ACQUISITION_DEPENDENCY_REQUIRED` (exit `1`).
-  It never locates the acquisition from the plan by itself.
-- The verifier calls `verifyCpmmPoolAcquisitionForBinding(acq)`. It requires integrity `VERIFIED`,
-  computed `ACQUIRED_REPRODUCED` and a non-null context; otherwise `ACQUISITION_NOT_VERIFIED`
-  (exit `4`).
-- The returned `manifestSha256` must equal the plan's; otherwise `ACQUISITION_DIGEST_MISMATCH`
-  (exit `4`).
-- The acquisition's target, slot `A`, `VAULT0` and `VAULT1` must equal the plan's; otherwise
-  `ACQUISITION_BINDING_MISMATCH` (exit `4`).
+- Without `--acquisition-dir` the verifier exits `1` with `ACQUISITION_DEPENDENCY_REQUIRED`. It
+  never locates the acquisition from the plan.
+- It calls `verifyCpmmPoolAcquisitionForBinding(acq)` and requires integrity `VERIFIED`, computed
+  `ACQUIRED_REPRODUCED` and a non-null context. Otherwise it exits `4` with
+  `ACQUISITION_NOT_VERIFIED`.
+- The returned `manifestSha256` must equal the plan's. Otherwise it exits `4` with
+  `ACQUISITION_DIGEST_MISMATCH`.
+- The acquisition's target, slot `A`, `VAULT0` and `VAULT1` must equal the plan's. Otherwise it
+  exits `4` with `ACQUISITION_BINDING_MISMATCH`.
 - The batch inputs are `[pool, VAULT0, VAULT1, PDA(pool)]` with `minContextSlot = A`.
 
-For a `DISCOVERY` plan, `--acquisition-dir` is refused (exit `1`).
+For a `DISCOVERY` plan, `--acquisition-dir` is refused with exit `1`.
 
-### 7.3 Discovery path: inputs rebuilt from the retained response
+### 7.3 Discovery path: inputs rebuilt first
 
-The discovery exchange must be bound (§7.4) and its response `ORIGINAL`. The verifier calls
-`reconstructBatchInputs` (§4.2) on the stored bytes, with the ledger's `jsonRpcId`, `--pool` and
-`--mint`. That gives the batch inputs and the floor.
+The discovery exchange's request must first pass §7.4, so that the request sent and its id are
+known. The verifier then applies `reconstructBatchInputs` to the retained response bytes, with the
+ledger's `jsonRpcId`, `--pool` and `--mint`:
 
-- If the discovery response is `REDACTED` or `WITHHELD`, the inputs cannot be rebuilt (exit `2`).
-- If the rebuild refuses but the run sent a batch, that is `BATCH_WITHOUT_VALID_DISCOVERY` (exit `4`).
-- If the run recorded `DISCOVERY_REFUSED:<code>`, the rebuild must refuse with the same code
-  (exit `3` when it does, `4` when it does not).
+| Discovery state                                                        | Rebuild result | Recorded outcome must be                                                                         | Otherwise                                                                 |
+| ---------------------------------------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------- |
+| `COMPLETE`, `ORIGINAL`                                                 | Inputs         | A batch, or `NO_BATCH:DEADLINE_BEFORE_DISPATCH`, or `CANCELLED:*`                                | `4` (`DISCOVERY_OUTCOME_CONTRADICTED`)                                    |
+| `COMPLETE`, `ORIGINAL`                                                 | Refusal code   | `DISCOVERY_REFUSED:<same code>` with no batch: a provider refusal                                | `4` (`DISCOVERY_OUTCOME_CONTRADICTED` or `BATCH_WITHOUT_VALID_DISCOVERY`) |
+| `COMPLETE`, `REDACTED` or `WITHHELD`                                   | Not possible   | Any                                                                                              | `2` (evidence limited)                                                    |
+| `PARTIAL_OVERFLOW` or `NOT_READ`, or a non-`200` status, or an `error` | Not applied    | `NO_BATCH:DISCOVERY_*` (or `CANCELLED:*`) with no batch: a provider refusal or transport failure | `4`                                                                       |
 
-### 7.4 Binding before recomputation (both paths)
+Only after this step is the batch request checked, against the rebuilt inputs.
 
-For each exchange file and its ledger entry, all of the following must hold before anything is
-recomputed:
+### 7.4 Request binding (evidence contradictions only)
+
+For each exchange and its ledger entry, all of the following must hold:
 
 1. `seq`, `purpose`, `jsonRpcId`, `httpStatus`, `bodyComplete`, `error` and `completedAtMs` equal
    the ledger entry.
-2. `request.sha256` is the SHA-256 of `request.body`. `request.body` is byte-equal to the canonical
-   builder's output for the expected inputs: for discovery, `[pool]`; for the batch, the inputs from
-   §7.2 or §7.3, with the entry's `jsonRpcId` and floor.
-3. `response.bodyState` is `COMPLETE` exactly when the ledger's `bodyComplete` is `true`.
-4. For an `ORIGINAL` response, the stored bytes' SHA-256 equals `response.originalSha256`, and their
-   length equals `response.observedBytes`.
-5. For an `ORIGINAL` response, the parsed JSON-RPC `id` equals the ledger's `jsonRpcId`.
+2. `request.sha256` is the SHA-256 of `request.body`.
+3. `request.body` is byte-equal to the canonical builder's output for the expected inputs, with
+   the entry's `jsonRpcId` and floor. For discovery the expected input is `[pool]`; for the batch
+   it is the inputs from §7.2 or §7.3.
 
-A failure of 1 to 5 is `EXCHANGE_BINDING_FAILED:<seq>:<check>` (exit `4`). A `REDACTED` or
-`WITHHELD` response passes 1 to 3, and recomputation is then unavailable (exit `2`).
+A failure here is `EXCHANGE_BINDING_FAILED:<seq>:<check>`, exit `4`. **The response's content is
+not a binding check.** Its JSON-RPC `id`, `jsonrpc` version, error object, result shape and
+account data are provider output. They are judged only by the rebuild (§7.3) or the evaluator
+(§7.6), where a faithful malformed response becomes a provider refusal.
 
-### 7.5 Recomputation
+### 7.5 Byte accounting checks
 
-The verifier re-runs `evaluateRaydiumCpmmLpEvidence` on the bound batch. It uses the recorded `S`,
-the floor from §7.2 or §7.3, the ledger's timing and status, and the parsed stored body. It first
-checks `T0 <= dispatchedAtMs <= S <= sealStartMs`, and `completedAtMs <= S` when `completedAtMs`
-is not `null` (a `null` completion reaches the evaluator as `RETRIEVAL_TIMES_INVALID`). It then compares the whole recorded `screen`
-section with the recomputed one: `REPRODUCED` or `MISMATCH`. No transaction analysis is involved,
-so the credential-free verifier reproduces the whole result whenever the bodies are `ORIGINAL`.
+For each exchange, by `bodyState` (§6.3):
+
+- `COMPLETE`: `observedBytes = retainedBytes <= 16,384`. For `ORIGINAL`, decoding
+  `storedBase64` gives exactly `retainedBytes` bytes, and its SHA-256 equals `retainedSha256`
+  and `storedSha256`. For `REDACTED`, the stored bytes match `storedBytes` and `storedSha256`; the
+  original digest cannot be checked offline (evidence limited).
+- `PARTIAL_OVERFLOW`: `observedBytes > 16,384`, `observedBytes > retainedBytes`,
+  `retainedBytes <= 16,384`, and the stored-prefix checks are the same as for `COMPLETE`. A prefix
+  is never treated as a body.
+- `NOT_READ`: `retainedBytes = 0`, `retainedSha256`, `storedBase64` and `storedSha256` are all
+  `null`, and the state is `NOT_CAPTURED`.
+
+Any other combination is `BYTE_ACCOUNTING_FAILED:<seq>:<check>`, exit `4`.
+
+### 7.6 Recomputation and the two failure classes
+
+The verifier checks `T0 <= dispatchedAtMs <= S <= sealStartMs` and `completedAtMs <= S` when
+`completedAtMs` is not `null`. A cancelled run must have `S` `null` and
+`cancelRequestedAtMs <= sealStartMs`. The verifier then re-runs the evaluator on the bound batch
+with the recorded `S`, the floor, the ledger's timing and status, and the retained bytes as parsed
+in §5.2. It applies the late-`S` rule and compares the whole `screen` section, giving `REPRODUCED`
+or `MISMATCH`.
+
+| Class                      | Examples                                                                                                                                                                                                                                                                                                                                          | Exit                               |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------- |
+| **Provider refusal**       | Faithfully recorded, bound and accounted responses that refuse or are malformed: non-JSON or non-UTF-8 bytes, a JSON-RPC error, a mismatched response `id`, a wrong account set, a missing or wrongly owned account, a context slot below the floor, HTTP `429` or `5xx`, overflow, a timeout. They reproduce as `REFUSED` or `DISCOVERY_REFUSED` | `3` (reproduced, no screen result) |
+| **Evidence contradiction** | Integrity, plan, ledger, dependency, request-binding or byte-accounting failures; a discovery outcome the rebuild does not reproduce; a batch without a valid discovery; times out of order; any recomputation `MISMATCH`                                                                                                                         | `4`                                |
+
+A provider refusal is never reported as a contradiction, and a contradiction is never softened
+into a refusal.
 
 ## 8. Outcomes and exit codes
 
 ### 8.1 Recorded outcomes
 
-| Outcome                    | When                                                                                                                                                                  | Ledger, exchanges                                               |
-| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| `EVALUATED`                | A batch was dispatched and settled; `S` taken; evaluator result recorded                                                                                              | Full ledger for the path; one file per entry                    |
-| `DISCOVERY_REFUSED:<code>` | Discovery settled but its response failed the rebuild                                                                                                                 | `[DISCOVERY]`; `discovery.json`                                 |
-| `NO_BATCH:<reason>`        | No batch was sent: deadline before dispatch, or a discovery transport failure (`DISCOVERY_TRANSPORT:<error>`, `DISCOVERY_HTTP:<status>`, `DISCOVERY_BODY_INCOMPLETE`) | `[]` or `[DISCOVERY]`; matching files                           |
-| `CANCELLED:<phase>`        | A signal arrived before `S` (`BEFORE_DISPATCH`, `DURING_DISCOVERY`, `BETWEEN_REQUESTS`, `DURING_BATCH`)                                                               | Whatever was dispatched, settled by the session; matching files |
+| Outcome                    | When                                                                                                                                                        | Ledger and exchanges                                            |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `EVALUATED`                | A batch was dispatched and settled, no cancellation was recorded before `S`, `S` was taken and the evaluator ran                                            | Full ledger for the path; one file per entry                    |
+| `DISCOVERY_REFUSED:<code>` | Discovery settled `COMPLETE`, `200`, but the rebuild refused                                                                                                | `[DISCOVERY]`; `discovery.json`                                 |
+| `NO_BATCH:<reason>`        | No batch was sent: `DEADLINE_BEFORE_DISPATCH`, `DISCOVERY_TRANSPORT:<error>`, `DISCOVERY_HTTP:<status>` or `DISCOVERY_BODY_INCOMPLETE` (overflow or unread) | `[]` or `[DISCOVERY]`; matching files                           |
+| `CANCELLED:<phase>`        | A cancellation was recorded before `S`: `BEFORE_DISPATCH`, `DURING_DISCOVERY`, `BETWEEN_REQUESTS`, `DURING_BATCH` or `AFTER_BATCH_SETTLED`                  | Whatever was dispatched, settled by the session; matching files |
 
-A signal after `S` does not change the outcome; only the cleanup result is recorded. Once the out-dir
-exists, every outcome is sealed and then verified, including partial and cancelled runs.
+Once the run directory exists, every outcome is sealed and then verified, including partial and
+cancelled runs.
 
 ### 8.2 Exit codes
 
-| Code | Meaning                                                                          |
-| ---- | -------------------------------------------------------------------------------- |
-| `0`  | A definitive `PASS` or `FAIL`, recorded and reproduced                           |
-| `1`  | Invalid arguments or a missing or misplaced dependency flag                      |
-| `2`  | Evidence limited: recorded but not recomputable (redacted or withheld bodies)    |
-| `3`  | No screen result: `NO_BATCH`, `DISCOVERY_REFUSED`, or `EVALUATED` with `REFUSED` |
-| `4`  | Integrity, dependency, ledger, binding or recomputation failure                  |
-| `5`  | Seal failed                                                                      |
-| `6`  | Cancelled before `S`                                                             |
-| `7`  | Signal cleanup failed                                                            |
+| Code | Meaning                                                                                                                    |
+| ---- | -------------------------------------------------------------------------------------------------------------------------- |
+| `0`  | A definitive `PASS` or `FAIL` (`S` before the deadline), recorded and reproduced                                           |
+| `1`  | Invalid arguments, run-ID format, an existing run directory, or a missing or misplaced dependency flag                     |
+| `2`  | Evidence limited: recorded but not recomputable (redacted or withheld bodies)                                              |
+| `3`  | No screen result: a provider refusal, `NO_BATCH`, `DISCOVERY_REFUSED`, an evaluator refusal, or a late `S`, all reproduced |
+| `4`  | Evidence contradiction (§7.6)                                                                                              |
+| `5`  | Seal failed                                                                                                                |
+| `6`  | Cancelled before `S`                                                                                                       |
+| `7`  | Signal cleanup failed                                                                                                      |
 
 **`--live` precedence**: the first rule that applies decides the exit code.
 
 1. `1` (before any request).
 2. `5` if sealing failed.
-3. `4` if the post-seal verification failed in steps 1 to 6, or recomputation is `MISMATCH`.
+3. `4` for an evidence contradiction in the post-seal verification.
 4. `6` for `CANCELLED:*`.
-5. `3` for `NO_BATCH`, `DISCOVERY_REFUSED`, or `EVALUATED` with `REFUSED`.
-6. `2` if evidence is limited.
+5. `2` if evidence is limited.
+6. `3` for no screen result.
 7. `0`.
 
-After that, a signal-cleanup failure turns `0` or `2` into `7` and never overrides `3` to `6`.
+After that, a signal-cleanup failure turns `0`, `2` or `3` into `7` and never overrides `4` to `6`.
 
-**`--verify` precedence**: `1`, then `4`, then `6`, then `3`, then `2`, then `0`, with the same
-meanings. A sealed partial or cancelled run that verifies cleanly therefore exits `6` or `3`, never
-`0`.
+**`--verify` precedence**: `1`, then `4`, then `6`, then `2`, then `3`, then `0`.
+
+Limited evidence ranks above "no screen result" because a redacted body cannot show whether a
+refusal is faithful. A cleanly verified partial or cancelled run exits `3` or `6`, never `0`.
 
 `PASS` and `FAIL` are results, not exit codes. A pool that fails the screen exits `0`, and only a
 `PASS` with exit `0` passes the gate in §5.3.
@@ -373,50 +461,61 @@ meanings. A sealed partial or cancelled run that verifies cleanly therefore exit
 
 Every result also states these limitations:
 
-- The batch is one provider context slot, not an atomic or cluster-tip read.
+- One provider context slot, not an atomic or cluster-tip read.
 - A deposit after `S` lowers the share.
 - The evaluator's unresolved uncertainties carry over unchanged: bytecode correspondence to
   `b3187ae`, locks not counted, SPL Token only.
 
-## 10. Acceptance cases (offline, synthetic credentials, injected or blocked fetch, injected clock)
+## 10. Acceptance cases (offline, synthetic credentials, injected or blocked fetch, injected clock and timers)
 
-| ID   | Case                                                                                                                                                                         | Expected                                                                                                                                                  |
-| ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| LS01 | Import, `--help`, dry run on both paths                                                                                                                                      | Nothing loaded, opened, sent or written; dry run prints the plan digest                                                                                   |
-| LS02 | Retained path, synthetic acquisition, share `>= 90%`                                                                                                                         | Exactly `1` request with `minContextSlot = A`; `PASS`; `--verify --acquisition-dir` exit `0`, `REPRODUCED`                                                |
-| LS03 | Retained path, acquisition slot `A` days older than the batch slot                                                                                                           | Accepted as the floor; batch slot `>= A`; `PASS` or `FAIL` decided at `S`                                                                                 |
-| LS04 | Retained bundle verified without `--acquisition-dir`; discovery bundle verified with it                                                                                      | Exit `1` (`ACQUISITION_DEPENDENCY_REQUIRED`; flag refused)                                                                                                |
-| LS05 | Retained bundle verified with another valid acquisition; with an acquisition whose manifest was re-sealed after a byte change                                                | `ACQUISITION_DIGEST_MISMATCH` exit `4` in both                                                                                                            |
-| LS06 | Acquisition with the same digest but the plan's slot or vault edited, plan resealed                                                                                          | `ACQUISITION_BINDING_MISMATCH` exit `4`                                                                                                                   |
-| LS07 | Retained run with an acquisition for another pool or mint, or one failing integrity                                                                                          | Refused before configuration loads; `0` requests; no out-dir created                                                                                      |
-| LS08 | Discovery path, normal                                                                                                                                                       | `2` requests, batch `>= 2,500 ms` after discovery; batch body byte-equal to the rebuild from the stored discovery                                         |
-| LS09 | Discovery bundle whose batch request names other vaults, another LP mint or another floor, resealed                                                                          | `EXCHANGE_BINDING_FAILED:2:REQUEST` exit `4`                                                                                                              |
-| LS10 | Discovery response with a non-PDA `lpMint`, wrong mints, wrong owner or length                                                                                               | `DISCOVERY_REFUSED:<code>`, no batch, exit `3`; verifier's rebuild refuses identically                                                                    |
-| LS11 | Discovery response echoes the synthetic credential                                                                                                                           | The batch is built from the bytes as received; the stored discovery is `REDACTED` or `WITHHELD`; `--verify` cannot rebuild, exit `2`; no fragment written |
-| LS12 | Bundle with a batch but a discovery response that the rebuild refuses                                                                                                        | `BATCH_WITHOUT_VALID_DISCOVERY` exit `4`                                                                                                                  |
-| LS13 | Exchange `jsonRpcId`, status, `bodyComplete` or `completedAtMs` differs from the ledger; request body edited with matching digest; stored body edited; response `id` differs | `EXCHANGE_BINDING_FAILED:<seq>:<check>` exit `4`, before any recomputation                                                                                |
-| LS14 | Ledger with a gap in `seq`, a third entry, another lane, owner or purpose, out-of-order purposes, or dispatch before `T0`                                                    | Ledger invalid, exit `4`                                                                                                                                  |
-| LS15 | Missing, extra or unmatched exchange file                                                                                                                                    | Integrity failure, exit `4`                                                                                                                               |
-| LS16 | Clock stalls `5,001 ms` between a `10,000 ms` completion and `S`                                                                                                             | `STALE_RETRIEVAL_EVIDENCE`, `NOT_EVALUATED`, exit `3`; `S` is never replaced by `completedAtMs`                                                           |
-| LS17 | `S` recorded before `completedAtMs`, or after the seal start, resealed                                                                                                       | Exit `4`                                                                                                                                                  |
-| LS18 | Deadline: pacing pushes the batch dispatch to `T0 + 25,000`; and a batch in flight at the deadline                                                                           | `NO_BATCH:DEADLINE_BEFORE_DISPATCH` with ledger `[DISCOVERY]`, exit `3`; aborted batch settles incomplete, `EVALUATED` with a refusal, exit `3`           |
-| LS19 | Signals: before dispatch; during discovery; between requests; during batch; after `S`                                                                                        | `CANCELLED:<phase>`, sealed, `--live` and `--verify` exit `6`; after `S` the outcome stands; cleanup failure turns `0`/`2` into `7` only                  |
-| LS20 | Share `0%`; exactly `90%`; one unit below                                                                                                                                    | `FAIL`, `PASS`, `FAIL`; basis points never decide                                                                                                         |
-| LS21 | Gate to screen 2: reproduced `PASS`; `PASS` with a redacted batch; `PASS` with a tampered body                                                                               | Admitted; not admitted (exit `2`); not admitted (exit `4`)                                                                                                |
-| LS22 | Ranking procedure over three reproduced `PASS` bundles with equal basis points but different fractions, and one tie                                                          | Ordered by exact fraction, tie by earlier `S`; no request; results unchanged                                                                              |
-| LS23 | Static check                                                                                                                                                                 | Only `SOLANA_RPC`; no candidate-mint request; no `fetch` outside the injected one; no write outside the out-dir                                           |
-| LS24 | Precedence: seal failure with a cancelled run; cancelled run with tampered evidence; limited evidence with a cleanup failure                                                 | `5`; `4`; `7`                                                                                                                                             |
+| ID   | Case                                                                                                                                                                                                                            | Expected                                                                                                                                                                                                                                                                                         |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| LS01 | Import, `--help`, dry run on both paths                                                                                                                                                                                         | Nothing loaded, opened, sent or written; dry run prints the plan digest                                                                                                                                                                                                                          |
+| LS02 | Retained path, synthetic acquisition, share `>= 90%`                                                                                                                                                                            | Exactly `1` request with `minContextSlot = A`; `PASS`; `--verify --acquisition-dir` exit `0`, `REPRODUCED`                                                                                                                                                                                       |
+| LS03 | Retained path, acquisition slot `A` days older than the batch slot                                                                                                                                                              | Accepted as the floor; result decided at `S`                                                                                                                                                                                                                                                     |
+| LS04 | Retained bundle verified without `--acquisition-dir`; discovery bundle verified with it                                                                                                                                         | Exit `1`                                                                                                                                                                                                                                                                                         |
+| LS05 | Retained bundle verified with another valid acquisition, or one re-sealed after a byte change                                                                                                                                   | `ACQUISITION_DIGEST_MISMATCH`, exit `4`                                                                                                                                                                                                                                                          |
+| LS06 | Same digest, but the plan's slot or a vault edited and resealed                                                                                                                                                                 | `ACQUISITION_BINDING_MISMATCH`, exit `4`                                                                                                                                                                                                                                                         |
+| LS07 | Retained run with an acquisition for another pool or mint, or one failing integrity                                                                                                                                             | Refused before configuration loads; `0` requests; no run directory                                                                                                                                                                                                                               |
+| LS08 | Discovery path, normal                                                                                                                                                                                                          | `2` requests, batch `>= 2,500 ms` after discovery; batch body byte-equal to the rebuild                                                                                                                                                                                                          |
+| LS09 | Discovery bundle whose batch request names other vaults, LP mint or floor, resealed                                                                                                                                             | Rebuild runs first, then `EXCHANGE_BINDING_FAILED:2:REQUEST`, exit `4`                                                                                                                                                                                                                           |
+| LS10 | Discovery bundle whose stored discovery response is edited so the rebuild yields other vaults, with the batch left unchanged, resealed                                                                                          | Rebuild yields the edited inputs; batch request then fails binding, exit `4`, never a refusal                                                                                                                                                                                                    |
+| LS11 | Discovery with a non-PDA `lpMint`, wrong mints, wrong owner or length                                                                                                                                                           | `DISCOVERY_REFUSED:<code>`, no batch; verify reproduces the code, exit `3`                                                                                                                                                                                                                       |
+| LS12 | Discovery response echoes the synthetic credential                                                                                                                                                                              | Batch built from the bytes as received; stored discovery `REDACTED` or `WITHHELD`; verify exit `2`; no fragment written                                                                                                                                                                          |
+| LS13 | Bundle with a batch but a discovery response the rebuild refuses                                                                                                                                                                | `BATCH_WITHOUT_VALID_DISCOVERY`, exit `4`                                                                                                                                                                                                                                                        |
+| LS14 | **Faithful malformed batch responses**: non-JSON; non-UTF-8 bytes; JSON-RPC error; response `id` not the sent id; three accounts; a `null` account; wrong owner; slot below the floor; HTTP `429`; HTTP `500` with an HTML body | Stored exactly (`storedBase64`); bound; evaluator refusal (`RESPONSE_NOT_JSON`, `JSON_RPC_ERROR`, `JSON_RPC_ID_MISMATCH`, `ACCOUNT_SET_INVALID`, `ACCOUNT_NOT_FOUND:*`, `CONTEXT_SLOT_BELOW_MINIMUM`, `REQUEST_NOT_OK` and so on); `--live` and `--verify` exit `3`, `REPRODUCED`; **never `4`** |
+| LS15 | Faithful malformed discovery responses: non-JSON; JSON-RPC error; `null` account                                                                                                                                                | `DISCOVERY_REFUSED:<code>`, no batch, exit `3`; never `4`                                                                                                                                                                                                                                        |
+| LS16 | The same malformed responses with a stored byte changed and the manifest resealed; or a recorded refusal code edited                                                                                                            | Byte accounting failure or recomputation `MISMATCH`, exit `4`                                                                                                                                                                                                                                    |
+| LS17 | Exchange `jsonRpcId`, status, `bodyComplete` or `completedAtMs` differs from the ledger; request body edited with a matching digest                                                                                             | `EXCHANGE_BINDING_FAILED:<seq>:<check>`, exit `4`, before recomputation                                                                                                                                                                                                                          |
+| LS18 | **Overflow accounting**: batch of `16,385` and `40,000` bytes                                                                                                                                                                   | `PARTIAL_OVERFLOW`; `observedBytes` > cap and > `retainedBytes`; `retainedBytes <= 16,384`; `retainedSha256` is the prefix digest; `RESPONSE_INCOMPLETE`; exit `3`                                                                                                                               |
+| LS19 | Overflow tampering: `observedBytes` set to `<= 16,384`; `bodyState` changed to `COMPLETE`; prefix digest replaced with a digest of other bytes; resealed                                                                        | `BYTE_ACCOUNTING_FAILED`, exit `4`                                                                                                                                                                                                                                                               |
+| LS20 | Exactly `16,384` bytes                                                                                                                                                                                                          | `COMPLETE`, `observedBytes = retainedBytes = 16,384`, evaluated                                                                                                                                                                                                                                  |
+| LS21 | `NOT_READ` from a timeout and from an abort at the deadline; and a tampered `NOT_READ` exchange carrying stored bytes or a non-zero `retainedBytes`                                                                             | `NOT_CAPTURED`, `retainedBytes` `0`, digests `null`, exit `3`; tampered: exit `4`                                                                                                                                                                                                                |
+| LS22 | Ledger with a gap in `seq`, a third entry, another lane, owner or purpose, out-of-order purposes, or a dispatch before `T0`; `deadlineMs` not `T0 + 25,000`                                                                     | Exit `4`                                                                                                                                                                                                                                                                                         |
+| LS23 | `T0` equals the session's `openedAtMs`: a fake session whose `open()` time differs from a clock reading taken just before it                                                                                                    | Recorded `T0` and `deadlineMs` are the session's values                                                                                                                                                                                                                                          |
+| LS24 | **Late `S`**: batch completes at `T0 + 24,990`, `S` at `T0 + 25,000`; and at `T0 + 26,000` with dispatch age still `<= 15,000`                                                                                                  | Evaluator result recorded; `screenResult` `NOT_EVALUATED`, `SCREEN_INSTANT_AFTER_DEADLINE`; exit `3`; verify `REPRODUCED`, exit `3`                                                                                                                                                              |
+| LS25 | Late `S` with a `QUALIFIED` evaluation, edited to `PASS` and resealed                                                                                                                                                           | Recomputation `MISMATCH`, exit `4`                                                                                                                                                                                                                                                               |
+| LS26 | `S` just before the deadline (`T0 + 24,999`)                                                                                                                                                                                    | Definitive `PASS` or `FAIL`, exit `0`                                                                                                                                                                                                                                                            |
+| LS27 | Clock stalls `5,001 ms` between a `10,000 ms` completion and `S` (before the deadline)                                                                                                                                          | `STALE_RETRIEVAL_EVIDENCE`, `NOT_EVALUATED`, exit `3`; `S` never replaced by `completedAtMs`                                                                                                                                                                                                     |
+| LS28 | **Cancellation after the batch settled, before `S`**                                                                                                                                                                            | `CANCELLED:AFTER_BATCH_SETTLED`; `S` `null`; no evaluation; sealed; `--live` and `--verify` exit `6`                                                                                                                                                                                             |
+| LS29 | Signals before dispatch, during discovery, between requests and during the batch; and after `S`                                                                                                                                 | `CANCELLED:<phase>`, exit `6`; after `S` the outcome stands; a cleanup failure turns `0`, `2` or `3` into `7` only                                                                                                                                                                               |
+| LS30 | Run IDs: `cpmm-lp-screen-7`, `cpmm-lp-screen-007`, `CPMM-lp-screen-07`, a path outside the root, a nested path                                                                                                                  | Exit `1`, no directory created                                                                                                                                                                                                                                                                   |
+| LS31 | Existing run directory; an existing file at that path; the root as a symlink; a missing root                                                                                                                                    | Exit `1`; nothing created; no recursive creation                                                                                                                                                                                                                                                 |
+| LS32 | Run ID `cpmm-lp-screen-09` when `-03` is the latest existing                                                                                                                                                                    | Accepted: the tool does not enforce sequence                                                                                                                                                                                                                                                     |
+| LS33 | Share `0%`; exactly `90%`; one unit below                                                                                                                                                                                       | `FAIL`, `PASS`, `FAIL`; basis points never decide                                                                                                                                                                                                                                                |
+| LS34 | Gate: reproduced `PASS`; `PASS` with a redacted batch; `PASS` with a tampered body; late-`S` `QUALIFIED`                                                                                                                        | Admitted; not admitted (exit `2`); not admitted (exit `4`); not admitted (exit `3`)                                                                                                                                                                                                              |
+| LS35 | Budget: retained run and discovery run under a fetch that counts calls                                                                                                                                                          | Exactly `1` and at most `2` calls, all `SOLANA_RPC`; no candidate-mint request                                                                                                                                                                                                                   |
+| LS36 | Precedence: seal failure in a cancelled run; a cancelled run with tampered evidence; limited evidence with a cleanup failure; redacted malformed batch                                                                          | `5`; `4`; `7`; `2`                                                                                                                                                                                                                                                                               |
+| LS37 | Ranking over reproduced `PASS` bundles with equal basis points but different fractions, plus a tie                                                                                                                              | Ordered by exact fraction, tie by earlier `S`; no request; results unchanged                                                                                                                                                                                                                     |
+| LS38 | Static check                                                                                                                                                                                                                    | Only `SOLANA_RPC`; no `fetch` outside the injected one; no write outside the run directory                                                                                                                                                                                                       |
 
 **Local review check (not in CI)**: evaluate capture 05's retained LP batch body
-(`cpmm-active-window-05-security/exchanges/lp-batch.json`) offline with its own recorded inputs.
-It must give `BELOW_THRESHOLD`, `burned` `0` and `FAIL`, and must not modify the sealed evidence.
+(`cpmm-active-window-05-security/exchanges/lp-batch.json`) offline with its own recorded inputs,
+taking `S` as its recorded `D`. It must give `BELOW_THRESHOLD`, `burned` `0` and `FAIL`, and the
+sealed evidence must not be modified.
 
 ## 11. Open questions
 
-1. Should `CANCELLED:*` keep exit `6` even when the batch settled before the signal but `S` was not
-   yet taken, or should `S` be taken first?
-2. Should the sequence of run IDs be checked against existing directories by the tool, or left to
-   the operator packet?
-
-Nothing in this contract authorizes a request. Each screen run needs its own operator packet and
-explicit approval, after the implementation has been reviewed.
+None. Revision 2's two questions are resolved in §0. Nothing in this contract authorizes a request.
+Each screen run needs its own operator packet and explicit approval, after the implementation has
+been reviewed.
