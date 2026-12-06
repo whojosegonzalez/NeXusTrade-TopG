@@ -2424,6 +2424,10 @@ async function checkSecurityRole(
   if (v.integrity.problems.includes("SECURITY_POLICY_UNRECOGNIZED")) {
     findings.add("SECURITY_POLICY_UNRECOGNIZED");
   }
+  // T3 revision 4 §3.1: an unrecognized or misplaced detection policy is named the same way.
+  if (v.integrity.problems.includes("DETECTION_POLICY_UNRECOGNIZED")) {
+    findings.add("DETECTION_POLICY_UNRECOGNIZED");
+  }
   if (
     bound.schema !== null &&
     (v4

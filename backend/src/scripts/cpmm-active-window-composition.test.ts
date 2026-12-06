@@ -4731,6 +4731,61 @@ describe("T3: V4 provider requirements in the composition (§14)", () => {
     expect(m4s1.security?.findings).toContain("SECURITY_SCHEMA_VERSION_MISMATCH");
   }, 600_000);
 
+  it("T3R4-OVERLAP (Q): an RPC URL also supplied as a secret keeps the legacy rule; alone it lets links qualify", async () => {
+    const LINK = "https://ipfs.io/ipfs/bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+    const withLink = (extra: Scenario = {}) =>
+      runQ(v4(extra, {}, { rug: () => Response.json(rugReport({ tokenMeta: { uri: LINK } })) }));
+    // Endpoint role only: the ordinary link is retained and Q qualifies.
+    const alone = await withLink();
+    expect(
+      ((await bundleOf(alone.h, alone.r)).verification.retention.components as Doc).RUGCHECK,
+    ).toMatchObject({ response: "ORIGINAL", handling: "RETAINED" });
+    expect(alone.v.qualification!.status).toBe("QUALIFIED");
+    // The same URL also supplied as an independent secret: the legacy 8-character rule withholds.
+    const overlap = await withLink({ over: { secrets: [SECRET, RPC_URL] } });
+    const bound = await bundleOf(overlap.h, overlap.r);
+    expect(bound.schema!.evidenceSchemaVersion).toBe(3);
+    expect((bound.verification.retention.components as Doc).RUGCHECK).toMatchObject({
+      response: "WITHHELD",
+      handling: "WITHHELD_SANITIZER",
+    });
+    expect(overlap.v.security?.status).toBe("VERIFIED");
+    expect(overlap.v.qualification!.status).toBe("NOT_QUALIFIED");
+    expect(overlap.v.qualification!.reasons).toEqual([
+      "MISSING_REQUIRED_EVIDENCE:RUGCHECK:BODY_WITHHELD",
+    ]);
+  }, 600_000);
+
+  it("T3R4-V: an unrecognized or misplaced detection policy is DETECTION_POLICY_UNRECOGNIZED in the security role", async () => {
+    const { h, r } = genuine;
+    const tampered = resealFiles(h, r, (read, write) => {
+      const plan = read(S.plan);
+      (plan.responseDetectionPolicy as Doc).id = "CPMM_T3_PROVIDER_RESPONSE_DETECTION_POLICY_V2";
+      write(S.plan, plan);
+    });
+    const misplaced = resealFiles(h, r, (read, write) => {
+      const m = read(S.manifest);
+      m.evidenceSchemaVersion = 2;
+      write(S.manifest, m);
+    });
+    for (const [label, dir] of [
+      ["unrecognized", tampered],
+      ["in a schema 2 bundle", misplaced],
+    ] as const) {
+      const out = await rebound(h, r, dir);
+      expect(out.security?.status, label).toBe("FAILED");
+      expect(out.security?.findings, label).toEqual(
+        expect.arrayContaining(["DETECTION_POLICY_UNRECOGNIZED", "STAGE4B_INTEGRITY_FAILED"]),
+      );
+      expect(out.security?.findings, label).not.toContain("SECURITY_POLICY_UNRECOGNIZED");
+      expect(out.security, label).not.toHaveProperty("responseDetectionPolicyId");
+      expect(out.qualification, label).toMatchObject({
+        status: "NOT_EVALUABLE",
+        gate11Inputs: null,
+      });
+    }
+  }, 300_000);
+
   it("T3R4-Q: under schema 3 the unread, redacted and withheld provider reasons keep their spelling", async () => {
     const reasonsOf = async (s: Scenario) => {
       const { h, r, v } = await runQ(s);

@@ -64,6 +64,7 @@ import {
 } from "../candidate-scanner/RaydiumCpmmLpEvidence.js";
 import {
   EVIDENCE_SANITIZER_LIMITS,
+  deriveEvidenceEndpointDetection,
   deriveEvidenceSecrets,
   type EvidenceEndpointDetection,
   sanitizeEvidenceBytes,
@@ -2289,8 +2290,10 @@ function prepareSeal(input: SealCpmmSecurityEvidenceInput) {
   if (sessionLanes.SOLANA_RPC.pacingMs < MIN_SOLANA_RPC_PACING_MS) reject("SESSION_LIMITS_INVALID");
 
   let derived: readonly string[];
+  let endpointDetection: EvidenceEndpointDetection;
   try {
     derived = deriveEvidenceSecrets(credentials.urls, credentials.additional);
+    endpointDetection = deriveEvidenceEndpointDetection(credentials.urls, credentials.additional);
   } catch {
     return reject("CREDENTIAL_INPUT_INVALID");
   }
@@ -2300,7 +2303,8 @@ function prepareSeal(input: SealCpmmSecurityEvidenceInput) {
   const secrets: ScanSecrets = { list: derived };
   const providerSecrets: ScanSecrets =
     schemaVersion === EVIDENCE_SCHEMA_VERSION_T3_DETECTION
-      ? { list: derived, detection: { configuredUrls: [...credentials.urls] } }
+      ? // A configured URL that is also an additional or derived secret keeps the legacy rule.
+        { list: derived, detection: endpointDetection }
       : secrets;
   const scanFor = (component: CpmmSecurityComponent): ScanSecrets =>
     RPC_COMPONENTS.has(component) ? secrets : providerSecrets;

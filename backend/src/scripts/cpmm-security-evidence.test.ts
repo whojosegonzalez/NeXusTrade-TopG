@@ -85,7 +85,11 @@ import {
   type CpmmSecurityVerification,
   type SealCpmmSecurityEvidenceInput,
 } from "./cpmm-security-evidence.js";
-import { deriveEvidenceSecrets, sanitizeEvidenceBytes } from "./evidence-credential-sanitizer.js";
+import {
+  deriveEvidenceEndpointDetection,
+  deriveEvidenceSecrets,
+  sanitizeEvidenceBytes,
+} from "./evidence-credential-sanitizer.js";
 
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof FsModule>();
@@ -4305,6 +4309,55 @@ describe("T3 revision 4: schema 3 provider-response detection (Stage 4b, synthet
     ]) {
       expect(() => sanitizeEvidenceBytes(body(LINK), secrets, COMPLETE, bad as never)).toThrow();
     }
+  });
+
+  it("T3R4-OVERLAP: a configured URL that is also a supplied or derived secret keeps the legacy rule", async () => {
+    // [SYNTHETIC] configured URLs that derive the RPC URL as a query value and as a path segment.
+    const viaQuery = `https://proxy.synthetic.test/?target=${encodeURIComponent(RPC_URL)}`;
+    const viaPath = `https://proxy.synthetic.test/${encodeURIComponent(RPC_URL)}`;
+    // The helper lists only URLs whose sole role is the configured endpoint.
+    expect(deriveEvidenceEndpointDetection([RPC_URL], [PROVIDER_KEY])).toEqual({
+      configuredUrls: [RPC_URL],
+    });
+    expect(deriveEvidenceEndpointDetection([RPC_URL], [RPC_URL, PROVIDER_KEY])).toEqual({
+      configuredUrls: [],
+    });
+    expect(deriveEvidenceEndpointDetection([RPC_URL, viaQuery], [])).toEqual({
+      configuredUrls: [viaQuery],
+    });
+    expect(deriveEvidenceEndpointDetection([RPC_URL, viaPath], [])).toEqual({
+      configuredUrls: [viaPath],
+    });
+    // A duplicate configured URL has no other role.
+    expect(deriveEvidenceEndpointDetection([RPC_URL, RPC_URL], [])).toEqual({
+      configuredUrls: [RPC_URL],
+    });
+    // The secret list itself is unaffected by the roles.
+    expect(deriveEvidenceSecrets([RPC_URL], [RPC_URL, PROVIDER_KEY])).toEqual(
+      deriveEvidenceSecrets([RPC_URL], [PROVIDER_KEY]),
+    );
+    expect(() => deriveEvidenceEndpointDetection([""], [])).toThrow();
+
+    // Seal level: an ordinary link is retained only when the RPC URL has the endpoint role alone.
+    const handlingWith = async (credentials: { urls: string[]; additional: string[] }) =>
+      handling(dirOf(await sealT3({ evidence: rugNote(LINK), credentials })), "RUGCHECK");
+    expect(await handlingWith({ urls: [RPC_URL], additional: [PROVIDER_KEY] })).toEqual(RETAINED);
+    for (const [label, credentials] of [
+      ["independently supplied", { urls: [RPC_URL], additional: [RPC_URL, PROVIDER_KEY] }],
+      ["derived from a query value", { urls: [RPC_URL, viaQuery], additional: [PROVIDER_KEY] }],
+      ["derived from a path segment", { urls: [RPC_URL, viaPath], additional: [PROVIDER_KEY] }],
+    ] as const) {
+      const c = { urls: [...credentials.urls], additional: [...credentials.additional] };
+      expect(await handlingWith(c), label).toEqual(SANITIZER);
+      // The overlapping value is still redacted wherever it appears.
+      const dir = dirOf(await sealT3({ evidence: rugNote(`see ${RPC_URL}`), credentials: c }));
+      expect(handling(dir, "RUGCHECK"), label).toEqual(REDACTED);
+    }
+    // With the endpoint role alone the endpoint is still detected by its prefix.
+    const echo = dirOf(
+      await sealT3({ evidence: rugNote(ORIGIN), credentials: { urls: [RPC_URL], additional: [] } }),
+    );
+    expect(handling(echo, "RUGCHECK")).toEqual(SANITIZER);
   });
 
   it("A14: a missing, altered or misplaced detection policy is DETECTION_POLICY_UNRECOGNIZED", async () => {

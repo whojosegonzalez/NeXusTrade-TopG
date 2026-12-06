@@ -259,6 +259,28 @@ export function deriveEvidenceSecrets(
   urls: readonly string[],
   additional: readonly string[],
 ): readonly string[] {
+  return deriveWithRoles(urls, additional).secrets;
+}
+
+/**
+ * T3 revision 4: the explicit endpoint-detection input for `sanitizeEvidenceBytes`, from the same
+ * inputs as `deriveEvidenceSecrets`. A configured URL is listed only when its value has no other
+ * secret role: it is not also a supplied additional secret, and no configured URL derives it as a
+ * user name, password, query value or path segment (raw or decoded). A value with another role
+ * keeps the existing 8-character detection rule. Input is validated as in `deriveEvidenceSecrets`.
+ */
+export function deriveEvidenceEndpointDetection(
+  urls: readonly string[],
+  additional: readonly string[],
+): EvidenceEndpointDetection {
+  const { endpointOnly } = deriveWithRoles(urls, additional);
+  return Object.freeze({ configuredUrls: Object.freeze(endpointOnly) });
+}
+
+function deriveWithRoles(
+  urls: readonly string[],
+  additional: readonly string[],
+): { readonly secrets: readonly string[]; readonly endpointOnly: string[] } {
   const u = readStringArray(urls, L.maxUrls);
   if (u === null) throw inputError(`urls must be an array of at most ${L.maxUrls} strings`);
   const a = readStringArray(additional, L.maxAdditional);
@@ -266,6 +288,12 @@ export function deriveEvidenceSecrets(
     throw inputError(`additional must be an array of at most ${L.maxAdditional} strings`);
   }
   const secrets = new Set<string>();
+  // Values with a secret role other than "the whole configured URL".
+  const otherRole = new Set<string>();
+  const derive = (v: string) => {
+    secrets.add(v);
+    otherRole.add(v);
+  };
   for (const raw of u) {
     if (raw.length === 0 || raw.length > L.maxSecretChars) {
       throw inputError(`each url must be 1..${L.maxSecretChars} characters`);
@@ -281,28 +309,28 @@ export function deriveEvidenceSecrets(
       // User name and password at any length (as reviewed), raw and strictly decoded.
       for (const component of [parsed.username, parsed.password]) {
         if (component) {
-          secrets.add(component);
+          derive(component);
           const decoded = decodeComponent(component);
-          if (decoded) secrets.add(decoded);
+          if (decoded) derive(decoded);
         }
       }
       // Query values: decoded (as reviewed) and raw encoded, each when it qualifies.
       for (const v of parsed.searchParams.values()) {
-        if (v.length >= L.minQueryValueChars) secrets.add(v);
+        if (v.length >= L.minQueryValueChars) derive(v);
       }
       for (const pair of parsed.search.slice(1).split("&")) {
         const eq = pair.indexOf("=");
         const rawValue = eq === -1 ? "" : pair.slice(eq + 1);
         const decoded = decodeComponent(rawValue.replace(/\+/g, " "));
-        if (rawValue.length >= L.minQueryValueChars) secrets.add(rawValue);
-        if (decoded.length >= L.minQueryValueChars) secrets.add(decoded);
+        if (rawValue.length >= L.minQueryValueChars) derive(rawValue);
+        if (decoded.length >= L.minQueryValueChars) derive(decoded);
       }
       // Path segments: qualifying raw segments and their strictly decoded forms.
       for (const seg of parsed.pathname.split("/")) {
         if (seg.length >= L.minPathSegmentChars) {
-          secrets.add(seg);
+          derive(seg);
           const decoded = decodeComponent(seg);
-          if (decoded) secrets.add(decoded);
+          if (decoded) derive(decoded);
         }
       }
     }
@@ -313,7 +341,7 @@ export function deriveEvidenceSecrets(
         `each additional secret must be ${L.minSuppliedSecretChars}..${L.maxSecretChars} characters`,
       );
     }
-    secrets.add(s);
+    derive(s);
   }
   if (secrets.size === 0) throw inputError("at least one credential must be supplied");
   if (secrets.size > L.maxSecrets)
@@ -323,7 +351,10 @@ export function deriveEvidenceSecrets(
       throw inputError(`each derived secret must be at most ${L.maxSecretChars} characters`);
     }
   }
-  return Object.freeze([...secrets].sort((x, y) => y.length - x.length));
+  return {
+    secrets: Object.freeze([...secrets].sort((x, y) => y.length - x.length)),
+    endpointOnly: [...new Set(u)].filter((url) => !otherRole.has(url)),
+  };
 }
 
 // ---------------------------------------------------------------------------------------------

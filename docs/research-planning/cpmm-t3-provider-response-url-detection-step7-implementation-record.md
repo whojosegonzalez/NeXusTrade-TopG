@@ -90,3 +90,29 @@ All run against a detached worktree at `788214c` with linked dependencies, then 
 5. **V4 plan digest.** The V4 dry-run plan line now names the detection policy and schema `3`, so
    the V4 plan digest changes. V1 to V3 plans are unchanged.
 6. **Display.** The policy line is printed after the security role line; it is not a Q input.
+
+## 5. Review fixes (after `5211def`)
+
+1. **A configured URL with another secret role keeps the legacy rule.** The sanitizer now records
+   each derived value's roles. The new `deriveEvidenceEndpointDetection(urls, additional)` lists a
+   configured URL only when its value is not also a supplied additional secret and is not derived
+   from any configured URL as a user name, password, query value or path segment (raw or decoded).
+   The schema 3 sealer passes that list instead of every configured URL, so an overlapping value
+   keeps its first-8-character detection (and is still redacted wherever it appears).
+   `deriveEvidenceSecrets` and the default `sanitizeEvidenceBytes` path are unchanged.
+   - `T3R4-OVERLAP` (Stage 4b): the helper's lists; an ordinary link is retained with the RPC URL
+     as endpoint only, and withheld (`WITHHELD_SANITIZER`) when the RPC URL is also supplied as an
+     additional secret or derived from another configured URL's query value or path segment.
+   - `T3R4-OVERLAP (Q)` (composition): with the RPC URL also supplied as a secret, the link body is
+     withheld and Q is `NOT_QUALIFIED` (`MISSING_REQUIRED_EVIDENCE:RUGCHECK:BODY_WITHHELD`); with the
+     endpoint role alone the same body is retained and Q qualifies. The CLI rehearsal A02 to A04
+     (endpoint role only) still qualify.
+2. **`DETECTION_POLICY_UNRECOGNIZED` in the security role.** The active-window security role now
+   names `DETECTION_POLICY_UNRECOGNIZED` from the Stage 4b integrity problems, as it does
+   `SECURITY_POLICY_UNRECOGNIZED`. `T3R4-V` verifies whole results rebound to a resealed bundle
+   with an altered policy id, and to one relabelled schema `2` that still carries the policy: the
+   role is `FAILED` with `DETECTION_POLICY_UNRECOGNIZED` and `STAGE4B_INTEGRITY_FAILED`, and Q is
+   `NOT_EVALUABLE`.
+3. **Compatibility re-checked.** Captures 01 to 04 and the five schema 2 rehearsal bundles verify
+   with output byte-identical to `788214c`. The default sanitizer corpus (102 cases) and derivation
+   for five overlapping input sets are identical to `788214c`.
