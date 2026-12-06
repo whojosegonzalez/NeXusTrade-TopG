@@ -86,8 +86,10 @@ shortlist candidates for screen 1. They never pass or exclude a candidate.
 
 ## 4. Screen 2: recent activity (second)
 
-This screen is applied only to screen-1 passes, in margin order, as close to the planned capture
-as practical. Its request is counted separately from screen 1.
+This screen is applied only to candidates with a **fully reproduced `PASS`** from screen 1 (the
+LP screen's `--verify` exits `0`, recomputation `REPRODUCED`, recorded and recomputed result both
+`PASS`; LP-screen contract §5.3), in margin order, as close to the planned capture as practical.
+A `PASS` that is redacted, withheld or not reproduced does not admit a candidate. Its request is counted separately from screen 1.
 
 **What establishes it**: one `getSignaturesForAddress` page of `20` (`confirmed`) through the
 existing, reviewed `cpmm-pool-activity-check.ts`, unchanged. The page is sealed, and `--verify`
@@ -150,9 +152,9 @@ capture re-establishes the LP, authorities and providers at its own `D`, and onl
 2. Implement the LP screen offline, with synthetic credentials and an injected or blocked fetch,
    and review it.
 3. With separate approval, refresh the candidate list from public metadata (shortlist clues only).
-4. With separate approval, run screen 1 on the shortlist. Keep `QUALIFIED` results and rank them
-   by margin.
-5. With separate approval, run screen 2 on the passes in margin order, shortly before a planned
+4. With separate approval, run screen 1 on the shortlist. Verify each bundle without credentials,
+   keep only fully reproduced `PASS` results, and rank them offline by margin.
+5. With separate approval, run screen 2 on those passes in margin order, shortly before a planned
    capture.
 6. Prepare a V4 packet for one pool that passed both screens, for review and separate approval.
 
