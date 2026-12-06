@@ -1752,6 +1752,8 @@ export function verifyCpmmActiveWindowResult(
 
 /** What the asynchronous verifier takes from the one synchronous pass (never re-read). */
 interface CoreCapture {
+  /** The manifest's version, once its kind and version are recognized (before any other file). */
+  manifestVersion?: 1 | 2 | 3;
   manifest?: unknown;
   lifecycle?: unknown;
   observationSessionLedger?: CpmmObservationSessionLedger | null;
@@ -1808,6 +1810,7 @@ function verifyResultCore(
       codes.add("MANIFEST_INVALID");
       return done("INTEGRITY_FAILED", manifestSha256, outcome, null);
     }
+    if (capture !== null) capture.manifestVersion = version;
     const files = arr(own(manifest, "files"));
     const docs: Record<string, unknown> = {};
     if (files.length !== CONTENT_FILES.length) codes.add("MANIFEST_FILES_INVALID");
@@ -2178,7 +2181,7 @@ export interface CpmmActiveWindowSecurityCheck {
 export interface CpmmActiveWindowResultSecurityVerification extends CpmmActiveWindowResultVerification {
   /** Null for manifest versions 1 and 2 (and when the manifest could not be read). */
   readonly security: CpmmActiveWindowSecurityCheck | null;
-  /** Q: null exactly when `security` is null; computed on verification, never sealed. */
+  /** Q: null for versions 1 and 2 (and an unrecognized manifest); computed on verification, never sealed. */
   readonly qualification: CpmmCombinedQualification | null;
 }
 
@@ -2201,8 +2204,21 @@ export async function verifyCpmmActiveWindowResultWithSecurity(
   const freeze = (
     v: CpmmActiveWindowResultSecurityVerification,
   ): CpmmActiveWindowResultSecurityVerification => Object.freeze(v);
-  if (own(capture.manifest, "version") !== 3) {
+  if (capture.manifestVersion !== 3) {
     return freeze({ ...base, security: null, qualification: null });
+  }
+  // A recognized version 3 manifest whose result files failed integrity before the documents
+  // were read: no security bundle is read (security stays null); Q reports the failure (row 3).
+  if (own(capture.manifest, "version") !== 3) {
+    let qualification: CpmmCombinedQualification;
+    try {
+      qualification = classifyCpmmCombinedQualification(
+        buildCpmmQualificationProjection(base, base.recomputed, capture, null),
+      );
+    } catch {
+      qualification = qualificationThrew();
+    }
+    return freeze({ ...base, security: null, qualification });
   }
   const codes = new Set(base.codes);
   let check: CpmmActiveWindowSecurityCheck;
@@ -2679,10 +2695,10 @@ function buildCpmmQualificationProjection(
   },
   recomputed: CpmmActiveWindowVerifiedSection | null,
   capture: CoreCapture,
-  check: CpmmActiveWindowSecurityCheck,
+  check: CpmmActiveWindowSecurityCheck | null,
 ): CpmmQualificationProjection {
   const manifest = capture.manifest;
-  const version = own(manifest, "version");
+  const version = capture.manifestVersion ?? null;
   const section = capture.section ?? null;
   const consistent = section?.decisionStateChecks?.status === "CONSISTENT";
   const state = capture.decisionState;
@@ -2718,80 +2734,88 @@ function buildCpmmQualificationProjection(
           ? { decidedAtMs, cutoff: { slot: cutoffSlot, retrievedAtMs: cutoffAt } }
           : null,
     },
-    security: {
-      role: r === null ? "INVALID" : r.status,
-      absenceReason: r?.status === "ABSENT" ? r.reason : null,
-      check: check.status,
-      recordedManifestSha256: r?.status === "PRESENT" ? r.manifestSha256 : null,
-      readManifestSha256: bound?.manifestSha256 ?? null,
-      integrity: v?.integrity.status ?? null,
-      plan: bound?.plan ?? null,
-      contextAvailable: bound !== null && bound.context !== null,
-      scoped:
-        scoped === null
-          ? null
-          : {
-              status: scoped.status,
-              reasons: [...scoped.reasons],
-              lpAndAuthoritiesSatisfied: scoped.lpAndAuthoritiesSatisfied,
-              parts: Object.fromEntries(
-                Q_PARTS.map(([name, key, okKey]) => {
-                  const part = own(scoped, key);
-                  return [
-                    name,
-                    isRec(part)
-                      ? {
-                          status: String(part.status),
-                          code: strOrNull(part.code),
-                          ok: part[okKey] === true,
-                          basis: part.basis === "METADATA" ? "METADATA" : "FULL",
-                        }
-                      : null,
-                  ];
-                }),
-              ) as NonNullable<
-                NonNullable<CpmmQualificationProjection["security"]>["scoped"]
-              >["parts"],
-              contextSlots: { lp: scoped.slots.lpContextSlot, mint: scoped.slots.mintContextSlot },
-            },
-      components:
-        retention === null
-          ? null
-          : (Object.fromEntries(
-              Q_COMPONENTS.map((c) => {
-                const kept = own(retention, c);
-                const rc = recomputation?.[c] ?? null;
-                const entry = owned(c);
-                const reason = own(kept, "reason");
-                return [
-                  c,
-                  {
-                    presence: own(kept, "presence") === "EXCHANGE" ? "EXCHANGE" : "ABSENT",
-                    absentReason:
-                      reason === "DECLINED" || reason === "NOT_REQUESTED" ? reason : null,
-                    response: strOrNull(own(kept, "response")),
-                    recomputation: rc?.status ?? null,
-                    basis: rc?.basis ?? null,
-                    request:
-                      entry === null || entry.ownership !== "OWNED"
-                        ? null
-                        : {
-                            seq: entry.seq,
-                            requestedIdentity: entry.requestedIdentity,
-                            jsonRpcId: entry.jsonRpcId,
-                            dispatchedAtMs: entry.dispatchedAtMs,
-                            completedAtMs: entry.completedAtMs,
-                            httpStatus: entry.httpStatus,
-                            bodyComplete: entry.bodyComplete,
-                            error: entry.error,
-                          },
+    security:
+      check === null
+        ? null
+        : {
+            role: r === null ? "INVALID" : r.status,
+            absenceReason: r?.status === "ABSENT" ? r.reason : null,
+            check: check.status,
+            recordedManifestSha256: r?.status === "PRESENT" ? r.manifestSha256 : null,
+            readManifestSha256: bound?.manifestSha256 ?? null,
+            integrity: v?.integrity.status ?? null,
+            plan: bound?.plan ?? null,
+            contextAvailable: bound !== null && bound.context !== null,
+            scoped:
+              scoped === null
+                ? null
+                : {
+                    status: scoped.status,
+                    reasons: [...scoped.reasons],
+                    lpAndAuthoritiesSatisfied: scoped.lpAndAuthoritiesSatisfied,
+                    parts: Object.fromEntries(
+                      Q_PARTS.map(([name, key, okKey]) => {
+                        const part = own(scoped, key);
+                        return [
+                          name,
+                          isRec(part)
+                            ? {
+                                status: String(part.status),
+                                code: strOrNull(part.code),
+                                ok: part[okKey] === true,
+                                basis: part.basis === "METADATA" ? "METADATA" : "FULL",
+                              }
+                            : null,
+                        ];
+                      }),
+                    ) as NonNullable<
+                      NonNullable<CpmmQualificationProjection["security"]>["scoped"]
+                    >["parts"],
+                    contextSlots: {
+                      lp: scoped.slots.lpContextSlot,
+                      mint: scoped.slots.mintContextSlot,
+                    },
                   },
-                ];
-              }),
-            ) as NonNullable<NonNullable<CpmmQualificationProjection["security"]>["components"]>),
-      ownedTimingUndetermined:
-        v?.transport.missingTiming.some((m) => m.ownedInvolved === true) ?? false,
-    },
+            components:
+              retention === null
+                ? null
+                : (Object.fromEntries(
+                    Q_COMPONENTS.map((c) => {
+                      const kept = own(retention, c);
+                      const rc = recomputation?.[c] ?? null;
+                      const entry = owned(c);
+                      const reason = own(kept, "reason");
+                      return [
+                        c,
+                        {
+                          presence: own(kept, "presence") === "EXCHANGE" ? "EXCHANGE" : "ABSENT",
+                          absentReason:
+                            reason === "DECLINED" || reason === "NOT_REQUESTED" ? reason : null,
+                          response: strOrNull(own(kept, "response")),
+                          recomputation: rc?.status ?? null,
+                          basis: rc?.basis ?? null,
+                          request:
+                            entry === null || entry.ownership !== "OWNED"
+                              ? null
+                              : {
+                                  seq: entry.seq,
+                                  requestedIdentity: entry.requestedIdentity,
+                                  jsonRpcId: entry.jsonRpcId,
+                                  dispatchedAtMs: entry.dispatchedAtMs,
+                                  completedAtMs: entry.completedAtMs,
+                                  httpStatus: entry.httpStatus,
+                                  bodyComplete: entry.bodyComplete,
+                                  error: entry.error,
+                                },
+                        },
+                      ];
+                    }),
+                  ) as NonNullable<
+                    NonNullable<CpmmQualificationProjection["security"]>["components"]
+                  >),
+            ownedTimingUndetermined:
+              v?.transport.missingTiming.some((m) => m.ownedInvolved === true) ?? false,
+          },
   };
   return deepFreezeQ(JSON.parse(JSON.stringify(projection)) as CpmmQualificationProjection);
 }

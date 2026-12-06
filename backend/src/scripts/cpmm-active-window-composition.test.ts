@@ -3727,6 +3727,77 @@ describe("Q: combined paper qualification on verification (Q01-Q16)", () => {
     expect(classifyCpmmCombinedQualification(q(a).projection!)).toEqual(q(a));
   }, 300_000);
 
+  it("Q18: a recognized V3 manifest with a missing or corrupt result file is NOT_EVALUABLE; no bundle is read", async () => {
+    const { h, r } = genuine;
+    const missingBundle = path.join(freshRoot(), "no-such-security-bundle");
+    // The control: a verified result with that directory fails the role, so a read would show.
+    const control = await verifyCpmmActiveWindowResultWithSecurity(resultDir(r), {
+      sources: sourcesOf(h, r),
+      analysisSecrets: ANALYSIS,
+      securityDir: missingBundle,
+    });
+    expect(control.status).toBe("SOURCE_FAILED");
+    expect(control.security?.status).toBe("FAILED");
+    const cases: [string, (dir: string) => void, string][] = [
+      [
+        "missing lifecycle",
+        (dir) => rmSync(path.join(dir, f.lifecycle)),
+        `FILE_UNREADABLE:${f.lifecycle}`,
+      ],
+      [
+        "corrupt decision state",
+        (dir) => {
+          const p = path.join(dir, f.decisionState);
+          const bytes = readFileSync(p);
+          bytes[10] = bytes[10]! ^ 1;
+          writeFileSync(p, bytes);
+        },
+        `FILE_DIGEST_MISMATCH:${f.decisionState}`,
+      ],
+    ];
+    for (const [name, damage, code] of cases) {
+      const dir = copyDir(resultDir(r));
+      damage(dir);
+      const sync = verifyResult(h, r, dir);
+      expect(sync.status, name).toBe("INTEGRITY_FAILED");
+      expect(sync.codes).toEqual([code]);
+      for (const securityDir of [securityDirOf(h, r)!, missingBundle]) {
+        const v = await verifyCpmmActiveWindowResultWithSecurity(dir, {
+          sources: sourcesOf(h, r),
+          analysisSecrets: ANALYSIS,
+          securityDir,
+        });
+        // The existing status, codes and security result are unchanged.
+        expect(v).toMatchObject({ ...sync, security: null });
+        expect(brief(v), name).toEqual({
+          status: "NOT_EVALUABLE",
+          primaryClass: "VERIFICATION",
+          reasons: ["RESULT_NOT_VERIFIED:INTEGRITY_FAILED", code].sort(),
+        });
+        expect(q(v).projection).toMatchObject({
+          result: { manifestVersion: 3, status: "INTEGRITY_FAILED", codes: [code] },
+          security: null,
+        });
+        expect(Object.values(q(v).flags).every((x) => x === false)).toBe(true);
+      }
+    }
+  }, 300_000);
+
+  it("Q18b: V1 and V2 results with a missing result file keep qualification null", async () => {
+    for (const over of [{}, { limits: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2 }]) {
+      const { h, r } = await compose({ ...ACTIVE, over });
+      const dir = copyDir(resultDir(r));
+      rmSync(path.join(dir, f.lifecycle));
+      const sync = verifyResult(h, r, dir);
+      expect(sync.status).toBe("INTEGRITY_FAILED");
+      const v = await verifyCpmmActiveWindowResultWithSecurity(dir, {
+        sources: sourcesOf(h, r),
+        analysisSecrets: ANALYSIS,
+      });
+      expect(v).toEqual({ ...sync, security: null, qualification: null });
+    }
+  }, 300_000);
+
   it("Q16: a pending unrelated predecessor resealed into the ledger stops upstream (row 3)", async () => {
     const { h, r } = genuine;
     const dir = resealFiles(h, r, (_d, read, write) => {

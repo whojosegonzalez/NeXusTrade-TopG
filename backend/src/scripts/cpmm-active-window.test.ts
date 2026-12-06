@@ -3010,5 +3010,38 @@ describe("Stage 4c CLI: --profile v3 and --security-dir (real CLI, synthetic tra
       primaryClass: "VERIFICATION",
       reasons: ["RESULT_NOT_VERIFIED:SOURCE_FAILED", "SOURCE_MISSING:SECURITY"],
     });
+    // A missing result file: still exit 4 with the same verifier fields and no security
+    // section; Q reports the integrity failure.
+    const dir = path.join(h.root, "data", "research", "cpmm-active-window-results", "aw-1");
+    const copy = `${dir}-missing-lifecycle`;
+    cpSync(dir, copy, { recursive: true });
+    rmSync(path.join(copy, CPMM_ACTIVE_WINDOW_RESULT_FILES.lifecycle));
+    const damagedArgs = verifyArgs(h, r);
+    damagedArgs[1] = path.relative(h.root, copy);
+    const damaged = verifyDeps(h);
+    const bad = await runCpmmActiveWindowCli(
+      [...damagedArgs, "--analysis-credentials"],
+      damaged.deps,
+    );
+    expect(bad.exitCode).toBe(X.EVIDENCE_NOT_VERIFIED);
+    const badRep = reportOf(bad);
+    expect(badRep.verifier).toMatchObject({
+      status: "INTEGRITY_FAILED",
+      codes: [`FILE_UNREADABLE:${CPMM_ACTIVE_WINDOW_RESULT_FILES.lifecycle}`],
+    });
+    expect("security" in badRep).toBe(false);
+    expect(badRep.qualification).toEqual({
+      status: "NOT_EVALUABLE",
+      primaryClass: "VERIFICATION",
+      reasons: [
+        `FILE_UNREADABLE:${CPMM_ACTIVE_WINDOW_RESULT_FILES.lifecycle}`,
+        "RESULT_NOT_VERIFIED:INTEGRITY_FAILED",
+      ],
+    });
+    expect(damaged.lines.some((l) => l.startsWith("[VERIFY] Security role"))).toBe(false);
+    expect(damaged.lines.some((l) => l.startsWith("[VERIFY] Qualification: NOT_EVALUABLE"))).toBe(
+      true,
+    );
+    rmSync(copy, { recursive: true, force: true });
   });
 });
