@@ -1773,10 +1773,12 @@ export async function verifyLpScreenEvidence(
       contradiction("MISMATCH:DISCOVERY");
     }
     if (pathKind === "RETAINED" && screen.discovery !== null) contradiction("MISMATCH:DISCOVERY");
-    if (inputs !== null) {
-      const expectedBatchInputs = batchEntry === null ? null : inputs;
-      if (canon(screen.batchInputs) !== canon(expectedBatchInputs))
-        contradiction("MISMATCH:BATCH_INPUTS");
+    // The recorded batch inputs are those of a dispatched batch only: with no batch entry they must
+    // be explicitly `null`, whether or not the discovery could be rebuilt (or was sent at all).
+    if (batchEntry === null) {
+      if (screen.batchInputs !== null) contradiction("MISMATCH:BATCH_INPUTS");
+    } else if (inputs !== null && canon(screen.batchInputs) !== canon(inputs)) {
+      contradiction("MISMATCH:BATCH_INPUTS");
     }
     const S = screen.S;
     const cancelAt = screen.cancelRequestedAtMs;

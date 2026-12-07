@@ -438,6 +438,10 @@ consistency checks only: evaluation still requires inputs rebuilt independently 
 discovery bytes, so a consistent evaluated bundle stays `2` (`BATCH_INPUTS_NOT_REBUILT`) and a
 consistent cancelled bundle keeps its `CANCELLED:*` outcome (exit `6`).
 
+Conversely, with no batch entry in the ledger, `screen.json`'s `batchInputs` must be explicitly
+`null` (a missing key is refused too), whether or not the discovery could be rebuilt, was classified
+or was sent at all: anything else is `MISMATCH:BATCH_INPUTS` (exit `4`).
+
 ### 7.4 Request binding (evidence contradictions only)
 
 For each exchange and its ledger entry, all of the following must hold:
@@ -606,6 +610,7 @@ Every result also states these limitations:
 | LV3  | Plan `requests` edited and resealed (keys, a dropped, reordered or extra request, commitment, method, a declared discovery floor, a retained floor, vault or LP mint, or the acquisition alone): `PLAN:REQUESTS`                                          |
 | LV4  | Redacted discovery bundles (`EVALUATED` and `NO_BATCH:DEADLINE_BEFORE_DISPATCH`) whose recorded rebuild inputs are missing, keyed wrongly or malformed: `DISCOVERY_REBUILD_INPUTS_INVALID:<FIELD>`, exit `4`. Well-formed inputs stay `2`, gate closed    |
 | LV5  | Redacted discovery with a sent batch (evaluated or cancelled): rebuild inputs whose vault or slot differ from `batchInputs`, or records that differ from the batch request (vault, slot, id), are exit `4`. Consistent bundles stay `2` or `6`            |
+| LV6  | No-batch bundles (redacted, classified, rebuilt or no discovery; limited, no-result or cancelled) with populated, other or missing `batchInputs`: `MISMATCH:BATCH_INPUTS`, exit `4`. Untampered bundles keep exit `2`, `3` or `6`                         |
 
 **Local review check (not in CI)**: evaluate capture 05's retained LP batch body
 (`cpmm-active-window-05-security/exchanges/lp-batch.json`) offline with its own recorded inputs,

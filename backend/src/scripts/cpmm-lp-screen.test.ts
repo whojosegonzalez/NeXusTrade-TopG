@@ -2258,6 +2258,100 @@ describe("CPMM LP screen: verifier review gaps (discovery timing, limited eviden
       }
     }
   }, 60_000);
+
+  it("LV6: with no batch entry the recorded batch inputs must be explicitly null", async () => {
+    const redacted = () =>
+      harness({
+        discovery: (q) => ({
+          body: discoveryBody(q.id, poolBytes(), CPMM_PROGRAM, `echo-${SECRET}`),
+        }),
+      });
+    const sent = redacted();
+    const sr = await live(sent, discoveryArgs());
+    const noBatch = (outcome: string) => () => {
+      const dir = copyBundle(sent, sr);
+      dropBatch(dir);
+      recordOutcome(dir, outcome);
+      return dir;
+    };
+    const between = redacted();
+    const bw = await live(between, discoveryArgs(), {
+      createSession: sessionHooks({
+        afterDispatch: (purpose) => {
+          if (purpose === LP_SCREEN_PURPOSES.discovery) between.signals.emit("SIGINT");
+        },
+      }),
+    });
+    const failed = harness({ discovery: () => ({ status: 500, body: "<html>err</html>" }) });
+    const fr = await live(failed, discoveryArgs());
+    const early = harness();
+    const controller = new AbortController();
+    controller.abort();
+    const er = await live(early, discoveryArgs(), { signal: controller.signal });
+    const rebuilt = harness();
+    const rr = await live(rebuilt, discoveryArgs());
+    const rebuiltNoBatch = () => {
+      const dir = copyBundle(rebuilt, rr);
+      dropBatch(dir);
+      recordOutcome(dir, "NO_BATCH:DEADLINE_BEFORE_DISPATCH");
+      return dir;
+    };
+
+    // [name, bundle factory, exit of the untampered bundle]
+    const bundles: [string, () => string, number][] = [
+      ["redacted, deadline", noBatch("NO_BATCH:DEADLINE_BEFORE_DISPATCH"), X.EVIDENCE_LIMITED],
+      [
+        "redacted, budget refusal",
+        noBatch("NO_BATCH:DISPATCH_REFUSED:BUDGET_MANAGER_DENIED"),
+        X.EVIDENCE_LIMITED,
+      ],
+      ["redacted, cancelled between requests", () => copyBundle(between, bw), X.CANCELLED],
+      ["classified discovery (500)", () => copyBundle(failed, fr), X.NO_SCREEN_RESULT],
+      ["no discovery entry (cancelled first)", () => copyBundle(early, er), X.CANCELLED],
+      ["rebuilt discovery, deadline", rebuiltNoBatch, X.NO_SCREEN_RESULT],
+    ];
+    expect([bw.run!.outcome, fr.run!.outcome, er.run!.outcome]).toEqual([
+      "CANCELLED:BETWEEN_REQUESTS",
+      "NO_BATCH:DISCOVERY_HTTP:500",
+      "CANCELLED:BEFORE_DISPATCH",
+    ]);
+    const populated = {
+      requestedAddresses: [POOL, VAULT0, VAULT1, LP_MINT],
+      minContextSlot: DISC_SLOT,
+    };
+    const withBatchInputs = (make: () => string, edit: (s: Json) => void): string => {
+      const dir = make();
+      const screen = readJson(dir, "screen.json");
+      expect(
+        readJson(dir, "ledger.json").entries.some(
+          (e: Json) => e.purpose === LP_SCREEN_PURPOSES.batch,
+        ),
+      ).toBe(false);
+      expect(screen.batchInputs).toBeNull();
+      edit(screen);
+      writeJson(dir, "screen.json", screen);
+      reseal(dir);
+      return dir;
+    };
+
+    for (const [name, make, exit] of bundles) {
+      // Control: the untampered no-batch bundle keeps its exit, and never admits activity screening.
+      const c = await verifyDir(withBatchInputs(make, () => undefined));
+      expect([c.exitCode, c.failure, lpScreenGateAdmits(c)], name).toEqual([exit, null, false]);
+      for (const [edit, label] of [
+        [(s: Json) => (s.batchInputs = populated), "populated"],
+        [(s: Json) => (s.batchInputs = { ...populated, minContextSlot: DISC_SLOT + 1 }), "other"],
+        [(s: Json) => delete s.batchInputs, "missing"],
+      ] as const) {
+        const v = await verifyDir(withBatchInputs(make, edit));
+        expect([v.exitCode, v.failure, lpScreenGateAdmits(v)], `${name}: ${label}`).toEqual([
+          X.CONTRADICTION,
+          "MISMATCH:BATCH_INPUTS",
+          false,
+        ]);
+      }
+    }
+  }, 60_000);
 });
 
 // Keeps the helper type referenced for readers of failing assertions.
