@@ -198,6 +198,14 @@ export const ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER = Object.freeze([
   // (Step 7; docs/research-planning/cpmm-security-evidence-sealing-step7-stage4b-contract.md).
   "backend/src/scripts/cpmm-security-evidence.ts",
   "backend/src/scripts/cpmm-security-evidence.test.ts",
+  // The shared request-session dispatch deadline guard tests (Step 7; Appendix A of
+  // docs/research-planning/cpmm-lp-screen-step7-contract.md).
+  "backend/src/candidate-scanner/PaperRequestSession.test.ts",
+  // The offline bounded CPMM LP screen, its component pins and its synthetic tests
+  // (Step 7; docs/research-planning/cpmm-lp-screen-step7-contract.md, revision 4).
+  "backend/src/scripts/cpmm-lp-screen.ts",
+  "backend/src/scripts/cpmm-lp-screen-components.ts",
+  "backend/src/scripts/cpmm-lp-screen.test.ts",
 ]);
 
 export interface ReviewedTreeEntry {

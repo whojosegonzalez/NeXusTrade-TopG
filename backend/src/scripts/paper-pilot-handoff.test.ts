@@ -1259,6 +1259,10 @@ describe("Watched-evidence handoff (offline integration)", () => {
       "backend/src/candidate-scanner/CpmmPaperSecurityContext.test.ts",
       "backend/src/scripts/cpmm-security-evidence.ts",
       "backend/src/scripts/cpmm-security-evidence.test.ts",
+      "backend/src/candidate-scanner/PaperRequestSession.test.ts",
+      "backend/src/scripts/cpmm-lp-screen.ts",
+      "backend/src/scripts/cpmm-lp-screen-components.ts",
+      "backend/src/scripts/cpmm-lp-screen.test.ts",
     ];
     // The wrapper and its sequence core are pinned (compared with the pinned commit, clean).
     expect(PIN_PATHS).toContain("scripts/paper-pilot-sequence.ps1");
@@ -1460,6 +1464,21 @@ describe("Watched-evidence handoff (offline integration)", () => {
       "backend/src/candidate-scanner/cpmm-security-evidence.ts",
       "backend/src/scripts/cpmm-security-evidence",
       "scripts/cpmm-security-evidence.ts",
+      "backend/src/candidate-scanner/PaperRequestSession.test-support.ts",
+      "backend/src/candidate-scanner/PaperRequestSession.fixtures.ts",
+      "backend/src/candidate-scanner/PaperRequestSession.test.js",
+      "backend/src/candidate-scanner/PaperRequestSession.test.ts/extra.ts",
+      "backend/src/scripts/PaperRequestSession.test.ts",
+      "backend/src/scripts/cpmm-lp-screen.test-support.ts",
+      "backend/src/scripts/cpmm-lp-screen.fixtures.ts",
+      "backend/src/scripts/cpmm-lp-screen-loader.ts",
+      "backend/src/scripts/cpmm-lp-screen.js",
+      "backend/src/scripts/cpmm-lp-screen-components.js",
+      "backend/src/scripts/cpmm-lp-screen.ts/extra.ts",
+      "backend/src/scripts/fixtures/cpmm-lp-screen.ts",
+      "backend/src/candidate-scanner/cpmm-lp-screen.ts",
+      "backend/src/scripts/cpmm-lp-screen",
+      "scripts/cpmm-lp-screen.ts",
     ]) {
       expect(pinWith(`A\t${extra}`), extra).toEqual([
         `REVIEWED_RUNNER_DEPENDENCY_CHANGED:${extra}`,
