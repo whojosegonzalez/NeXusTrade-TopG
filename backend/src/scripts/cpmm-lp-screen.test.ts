@@ -54,6 +54,7 @@ import {
   lpScreenDiscoveryRequestBody,
   lpScreenGateAdmits,
   lpScreenPlanDigest,
+  lpScreenSection,
   rankLpScreenPasses,
   reconstructBatchInputs,
   runCpmmLpScreenCli,
@@ -742,8 +743,16 @@ describe("CPMM LP screen: inert modes, retained path and the acquisition depende
     const acq = installAcquisition(h);
     const r = await live(h, retainedArgs(acq));
     for (const edit of [
-      (p: Json) => (p.acquisition.contextSlot = ACQ_SLOT - 1),
-      (p: Json) => (p.acquisition.vault0 = OTHER_VAULT),
+      // The declared requests are edited with the acquisition, so the plan stays canonical
+      // and the edit reaches the acquisition binding (an incoherent edit is PLAN:REQUESTS, LV3).
+      (p: Json) => {
+        p.acquisition.contextSlot = ACQ_SLOT - 1;
+        p.requests[0].minContextSlot = ACQ_SLOT - 1;
+      },
+      (p: Json) => {
+        p.acquisition.vault0 = OTHER_VAULT;
+        p.requests[0].keys[1] = OTHER_VAULT;
+      },
     ]) {
       const dir = copyBundle(h, r);
       const plan = readJson(dir, "plan.json");
@@ -1847,6 +1856,190 @@ describe("CPMM LP screen: run directory, threshold, gate, precedence, ranking an
         encoding: "utf8",
       }).trim();
       expect(resolved, `${key}:${src}`).toBe(expected);
+    }
+  });
+});
+
+describe("CPMM LP screen: verifier review gaps (discovery timing, limited evidence, declared requests)", () => {
+  /** Rewrites the recorded screen for another outcome with no screen instant, then reseals. */
+  function recordOutcome(dir: string, outcome: string, edit?: (screen: Json) => void): void {
+    const screen = readJson(dir, "screen.json");
+    screen.outcome = outcome;
+    screen.S = null;
+    screen.cancelRequestedAtMs = null;
+    screen.batchInputs = null;
+    screen.screen = lpScreenSection(null, null, screen.deadlineMs, outcome);
+    edit?.(screen);
+    writeJson(dir, "screen.json", screen);
+    reseal(dir);
+  }
+  /** Removes the batch entry and its exchange, as if no batch had been sent. */
+  function dropBatch(dir: string): void {
+    const ledger = readJson(dir, "ledger.json");
+    ledger.entries = ledger.entries.slice(0, 1);
+    writeJson(dir, "ledger.json", ledger);
+    rmSync(path.join(dir, "exchanges", "lp-batch.json"));
+  }
+  const verifyDir = (dir: string, acquisitionDir: string | null = null) =>
+    verifyLpScreenEvidence(dir, { acquisitionDir });
+
+  it("LV1: discovery must complete at or before the batch dispatch", async () => {
+    const h = harness();
+    const r = await live(h, discoveryArgs());
+    expect((await verifyRun(h, r)).exitCode).toBe(X.OK);
+    const batchDispatch = r.run!.ledger[1]!.dispatchedAtMs;
+    const withDiscovery = (edit: (e: Json) => void) => {
+      const dir = copyBundle(h, r);
+      const ledger = readJson(dir, "ledger.json");
+      edit(ledger.entries[0]);
+      writeJson(dir, "ledger.json", ledger);
+      const ex = readJson(dir, "exchanges/discovery.json");
+      edit(ex);
+      writeJson(dir, "exchanges/discovery.json", ex);
+      reseal(dir);
+      return dir;
+    };
+    // Completion after the batch dispatch, and no completion at all, are refused.
+    for (const edit of [
+      (e: Json) => (e.completedAtMs = batchDispatch + 1),
+      (e: Json) => {
+        e.completedAtMs = null;
+        e.bodyComplete = false;
+        e.error = "REQUEST_TIMED_OUT";
+      },
+    ]) {
+      const v = await verifyDir(withDiscovery(edit));
+      expect([v.exitCode, v.failure]).toEqual([
+        X.CONTRADICTION,
+        "LEDGER:DISCOVERY_NOT_COMPLETE_BEFORE_BATCH",
+      ]);
+    }
+    // Completion exactly at the batch dispatch is accepted and still reproduces.
+    const boundary = await verifyDir(withDiscovery((e) => (e.completedAtMs = batchDispatch)));
+    expect([boundary.exitCode, boundary.failure, boundary.computedStatus]).toEqual([
+      X.OK,
+      null,
+      "REPRODUCED",
+    ]);
+  });
+
+  it("LV2: an unrebuildable discovery is limited only when the outcome agrees with the ledger", async () => {
+    const h = harness({
+      discovery: (q) => ({
+        body: discoveryBody(q.id, poolBytes(), CPMM_PROGRAM, `echo-${SECRET}`),
+      }),
+    });
+    const r = await live(h, discoveryArgs());
+    expect(readJson(runDir(h, r), "exchanges/discovery.json").response.state).not.toBe("ORIGINAL");
+    expect((await verifyRun(h, r)).exitCode).toBe(X.EVIDENCE_LIMITED);
+
+    // Controls: coherent no-batch outcomes over the same redacted discovery stay limited (exit 2).
+    for (const outcome of [
+      "NO_BATCH:DEADLINE_BEFORE_DISPATCH",
+      "NO_BATCH:DISPATCH_REFUSED:BUDGET_MANAGER_DENIED",
+    ]) {
+      const dir = copyBundle(h, r);
+      dropBatch(dir);
+      recordOutcome(dir, outcome);
+      const v = await verifyDir(dir);
+      expect([v.exitCode, v.failure], outcome).toEqual([X.EVIDENCE_LIMITED, null]);
+    }
+
+    const cases: [string, (dir: string) => void, string][] = [
+      // No batch, but an outcome that only a classified (rules 1 to 3) discovery can give.
+      [
+        "classified outcome",
+        (dir) => {
+          dropBatch(dir);
+          recordOutcome(dir, "NO_BATCH:DISCOVERY_HTTP:500");
+        },
+        "DISCOVERY_OUTCOME_CONTRADICTED",
+      ],
+      // No batch and a refusal outcome, while the recorded derivation rebuilt inputs.
+      [
+        "refusal over a recorded rebuild",
+        (dir) => {
+          dropBatch(dir);
+          recordOutcome(dir, "DISCOVERY_REFUSED:LP_MINT_NOT_PDA");
+        },
+        "DISCOVERY_OUTCOME_CONTRADICTED",
+      ],
+      // A batch entry with a no-batch outcome.
+      [
+        "batch with a no-batch outcome",
+        (dir) => recordOutcome(dir, "NO_BATCH:DEADLINE_BEFORE_DISPATCH"),
+        "BATCH_WITHOUT_VALID_DISCOVERY",
+      ],
+      // A batch entry with a discovery refusal outcome.
+      [
+        "batch with a refusal outcome",
+        (dir) =>
+          recordOutcome(dir, "DISCOVERY_REFUSED:LP_MINT_NOT_PDA", (s) => {
+            s.discovery = { classification: null, rebuild: { ok: false, code: "LP_MINT_NOT_PDA" } };
+          }),
+        "BATCH_WITHOUT_VALID_DISCOVERY",
+      ],
+      // A pre-dispatch no-batch outcome whose recorded derivation refused.
+      [
+        "no-batch over a recorded refusal",
+        (dir) => {
+          dropBatch(dir);
+          recordOutcome(dir, "NO_BATCH:DEADLINE_BEFORE_DISPATCH", (s) => {
+            s.discovery = { classification: null, rebuild: { ok: false, code: "LP_MINT_NOT_PDA" } };
+          });
+        },
+        "BATCH_WITHOUT_VALID_DISCOVERY",
+      ],
+      // The recorded derivation claims a classification the ledger entry does not give.
+      [
+        "recorded classification",
+        (dir) => {
+          const screen = readJson(dir, "screen.json");
+          screen.discovery = { classification: "DISCOVERY_HTTP:500", rebuild: null };
+          writeJson(dir, "screen.json", screen);
+          reseal(dir);
+        },
+        "MISMATCH:DISCOVERY",
+      ],
+    ];
+    for (const [name, tamper, failure] of cases) {
+      const dir = copyBundle(h, r);
+      tamper(dir);
+      const v = await verifyDir(dir);
+      expect([v.exitCode, v.failure], name).toEqual([X.CONTRADICTION, failure]);
+    }
+  });
+
+  it("LV3: the plan's declared requests must equal the canonical request plan", async () => {
+    const h = harness();
+    const acq = installAcquisition(h);
+    const retained = await live(h, retainedArgs(acq, "cpmm-lp-screen-01"));
+    const discovery = await live(h, discoveryArgs("cpmm-lp-screen-02"));
+    expect((await verifyRun(h, retained, acq)).exitCode).toBe(X.OK);
+    expect((await verifyRun(h, discovery)).exitCode).toBe(X.OK);
+    const cases: [LpScreenRunResult, string | null, string, (p: Json) => void][] = [
+      [discovery, null, "discovery keys", (p) => (p.requests[0].keys = [OTHER_VAULT])],
+      [discovery, null, "discovery dropped", (p) => (p.requests = [p.requests[1]])],
+      [discovery, null, "requests reordered", (p) => p.requests.reverse()],
+      [discovery, null, "extra request", (p) => p.requests.push(p.requests[1])],
+      [discovery, null, "commitment", (p) => (p.requests[1].options.commitment = "finalized")],
+      [discovery, null, "method", (p) => (p.requests[1].rpcMethod = "getAccountInfo")],
+      [discovery, null, "floor declared", (p) => (p.requests[1].minContextSlot = DISC_SLOT)],
+      [retained, acq, "retained floor only", (p) => (p.requests[0].minContextSlot = ACQ_SLOT - 1)],
+      [retained, acq, "retained vault only", (p) => (p.requests[0].keys[2] = OTHER_VAULT)],
+      [retained, acq, "retained LP mint", (p) => (p.requests[0].keys[3] = OTHER_VAULT)],
+      [retained, acq, "acquisition only", (p) => (p.acquisition.vault1 = OTHER_VAULT)],
+      [retained, acq, "discovery added", (p) => p.requests.unshift({ ...p.requests[0] })],
+    ];
+    for (const [run, acqRel, name, edit] of cases) {
+      const dir = copyBundle(h, run);
+      const plan = readJson(dir, "plan.json");
+      edit(plan);
+      writeJson(dir, "plan.json", plan);
+      resealPlan(dir);
+      reseal(dir);
+      const v = await verifyDir(dir, acqRel === null ? null : acqPath(h, acqRel));
+      expect([v.exitCode, v.failure], name).toEqual([X.CONTRADICTION, "PLAN:REQUESTS"]);
     }
   });
 });

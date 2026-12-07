@@ -1378,6 +1378,14 @@ function checkLedger(
   ) {
     fail("PACING");
   }
+  // The batch inputs come from the settled discovery response, so discovery must have completed
+  // at or before the batch dispatch.
+  if (entries.length === 2) {
+    const discoveryCompletedAt = entries[0]!.completedAtMs;
+    if (discoveryCompletedAt === null || discoveryCompletedAt > entries[1]!.dispatchedAtMs) {
+      fail("DISCOVERY_NOT_COMPLETE_BEFORE_BATCH");
+    }
+  }
 }
 
 async function checkPlan(raw: Record<string, unknown>, dir: string): Promise<LpScreenPlanFile> {
@@ -1425,7 +1433,58 @@ async function checkPlan(raw: Record<string, unknown>, dir: string): Promise<LpS
   } else if (acq !== null) {
     fail("ACQUISITION");
   }
+  // The declared requests must be exactly the canonical request plan for this path and target.
+  const canonicalRequests = buildLpScreenPlan({
+    mode: "LIVE",
+    runId: raw.runId as string,
+    outDir: "",
+    poolAddress: t.poolAddress,
+    candidateMint: t.candidateMint,
+    lpMint: raw.lpMint as string,
+    path: raw.path as LpScreenPath,
+    acquisition: (acq ?? null) as LpScreenAcquisitionDependency | null,
+  }).requests;
+  if (canon(raw.requests) !== canon(canonicalRequests)) fail("REQUESTS");
   return raw as unknown as LpScreenPlanFile;
+}
+
+/**
+ * A discovery that §4.2 rules 1 to 3 did not classify, but whose body is redacted or withheld and
+ * so cannot be rebuilt. The recorded outcome must still match the ledger (a batch entry only with
+ * `EVALUATED` or a batch-phase cancellation; no batch entry only with a pre-dispatch `NO_BATCH`, a
+ * `DISCOVERY_REFUSED`, or a discovery-phase cancellation). The recorded derivation must be
+ * unclassified, with a refusal code equal to the outcome's, or with inputs when a batch was sent.
+ */
+function checkUnrebuildableDiscoveryOutcome(
+  outcome: string,
+  hasBatch: boolean,
+  cancelledAround: boolean,
+  recordedDiscovery: unknown,
+): void {
+  const refusedCode = outcome.startsWith("DISCOVERY_REFUSED:")
+    ? outcome.slice("DISCOVERY_REFUSED:".length)
+    : null;
+  const batchPhase =
+    outcome === "EVALUATED" ||
+    outcome === "CANCELLED:DURING_BATCH" ||
+    outcome === "CANCELLED:AFTER_BATCH_SETTLED";
+  const allowed = hasBatch
+    ? batchPhase
+    : isNoBatchBeforeDispatch(outcome) || refusedCode !== null || cancelledAround;
+  if (!allowed) {
+    contradiction(hasBatch ? "BATCH_WITHOUT_VALID_DISCOVERY" : "DISCOVERY_OUTCOME_CONTRADICTED");
+  }
+  const d = recordedDiscovery;
+  if (!isRecord(d) || d.classification !== null) contradiction("MISMATCH:DISCOVERY");
+  const rebuild = (d as Record<string, unknown>).rebuild;
+  if (cancelledAround && rebuild === null) return;
+  if (!isRecord(rebuild) || typeof rebuild.ok !== "boolean") contradiction("MISMATCH:DISCOVERY");
+  const r = rebuild as Record<string, unknown>;
+  if (refusedCode !== null) {
+    if (r.ok !== false || r.code !== refusedCode) contradiction("DISCOVERY_OUTCOME_CONTRADICTED");
+  } else if (hasBatch || isNoBatchBeforeDispatch(outcome)) {
+    if (r.ok !== true) contradiction("BATCH_WITHOUT_VALID_DISCOVERY");
+  }
 }
 
 const NOT_RECOMPUTED = "NOT_RECOMPUTED" as const;
@@ -1599,7 +1658,15 @@ export async function verifyLpScreenEvidence(
           contradiction("DISCOVERY_OUTCOME_CONTRADICTED");
         }
       } else if (ex.originalBytes === null) {
-        // Rule 4 needs the original bytes: a redacted or withheld body cannot be rebuilt.
+        // Rule 4 needs the original bytes: a redacted or withheld body cannot be rebuilt. The
+        // outcome must still agree with the ledger and the recorded derivation before the
+        // evidence is classified as limited.
+        checkUnrebuildableDiscoveryOutcome(
+          recordedOutcome,
+          batchEntry !== null,
+          cancelledAround,
+          screen.discovery,
+        );
         discoveryComputable = false;
         limitations.push(`DISCOVERY_BODY_${ex.state}`);
       } else {
