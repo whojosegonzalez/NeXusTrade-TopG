@@ -429,6 +429,15 @@ and `contextSlot` a positive safe integer. Anything else is exit `4`
 (`DISCOVERY_REBUILD_INPUTS_INVALID:<INPUTS|VAULT0|VAULT1|LP_MINT|CONTEXT_SLOT>`); a well-formed
 bundle stays `2` and never admits activity screening.
 
+When such a bundle also has a batch entry, the batch was built from those recorded inputs. The
+recorded `batchInputs` must equal `{ requestedAddresses: [pool, vault0, vault1, lpMint],
+minContextSlot: contextSlot }` exactly (`DISCOVERY_REBUILD_INPUTS_MISMATCH:BATCH_INPUTS`, exit `4`),
+and the batch request must be exactly `lpScreenBatchRequestBody` for those inputs with the ledger's
+`jsonRpcId` (`EXCHANGE_BINDING_FAILED:<seq>:REQUEST`, exit `4`). The recorded inputs serve these
+consistency checks only: evaluation still requires inputs rebuilt independently from the original
+discovery bytes, so a consistent evaluated bundle stays `2` (`BATCH_INPUTS_NOT_REBUILT`) and a
+consistent cancelled bundle keeps its `CANCELLED:*` outcome (exit `6`).
+
 ### 7.4 Request binding (evidence contradictions only)
 
 For each exchange and its ledger entry, all of the following must hold:
@@ -596,6 +605,7 @@ Every result also states these limitations:
 | LV2  | Redacted discovery bundles: coherent no-batch outcomes stay `2`. A classified or refusal outcome over a recorded rebuild, a batch with a no-batch or refusal outcome, or a recorded classification is exit `4`                                            |
 | LV3  | Plan `requests` edited and resealed (keys, a dropped, reordered or extra request, commitment, method, a declared discovery floor, a retained floor, vault or LP mint, or the acquisition alone): `PLAN:REQUESTS`                                          |
 | LV4  | Redacted discovery bundles (`EVALUATED` and `NO_BATCH:DEADLINE_BEFORE_DISPATCH`) whose recorded rebuild inputs are missing, keyed wrongly or malformed: `DISCOVERY_REBUILD_INPUTS_INVALID:<FIELD>`, exit `4`. Well-formed inputs stay `2`, gate closed    |
+| LV5  | Redacted discovery with a sent batch (evaluated or cancelled): rebuild inputs whose vault or slot differ from `batchInputs`, or records that differ from the batch request (vault, slot, id), are exit `4`. Consistent bundles stay `2` or `6`            |
 
 **Local review check (not in CI)**: evaluate capture 05's retained LP batch body
 (`cpmm-active-window-05-security/exchanges/lp-batch.json`) offline with its own recorded inputs,

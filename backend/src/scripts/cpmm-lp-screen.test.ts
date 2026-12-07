@@ -2119,6 +2119,145 @@ describe("CPMM LP screen: verifier review gaps (discovery timing, limited eviden
       }
     }
   }, 60_000);
+
+  it("LV5: a sent batch over an unrebuildable discovery is bound to the recorded rebuild inputs", async () => {
+    const redacted = () =>
+      harness({
+        discovery: (q) => ({
+          body: discoveryBody(q.id, poolBytes(), CPMM_PROGRAM, `echo-${SECRET}`),
+        }),
+      });
+    const evaluated = redacted();
+    const ev = await live(evaluated, discoveryArgs());
+    const duringBatch = redacted();
+    duringBatch.batch = () => ({ hang: true, onCall: () => duringBatch.signals.emit("SIGINT") });
+    const db = await live(duringBatch, discoveryArgs());
+    const afterBatch = redacted();
+    const ab = await live(afterBatch, discoveryArgs(), {
+      createSession: sessionHooks({
+        afterDispatch: (purpose) => {
+          if (purpose === LP_SCREEN_PURPOSES.batch) afterBatch.signals.emit("SIGINT");
+        },
+      }),
+    });
+    const between = redacted();
+    const bw = await live(between, discoveryArgs(), {
+      createSession: sessionHooks({
+        afterDispatch: (purpose) => {
+          if (purpose === LP_SCREEN_PURPOSES.discovery) between.signals.emit("SIGINT");
+        },
+      }),
+    });
+    const batchRuns: [string, Harness, LpScreenRunResult, number][] = [
+      ["EVALUATED", evaluated, ev, X.EVIDENCE_LIMITED],
+      ["CANCELLED:DURING_BATCH", duringBatch, db, X.CANCELLED],
+      ["CANCELLED:AFTER_BATCH_SETTLED", afterBatch, ab, X.CANCELLED],
+    ];
+    for (const [outcome, h, r] of batchRuns) {
+      expect(r.run!.outcome).toBe(outcome);
+      expect(readJson(runDir(h, r), "exchanges/discovery.json").response.state).not.toBe(
+        "ORIGINAL",
+      );
+    }
+
+    // Controls: consistent bundles keep their outcome; the evaluated one stays limited because its
+    // inputs were not rebuilt, and none of them admits activity screening.
+    for (const [outcome, h, r, exit] of batchRuns) {
+      const v = await verifyRun(h, r);
+      expect([v.exitCode, v.failure, lpScreenGateAdmits(v)], outcome).toEqual([exit, null, false]);
+      expect(v.limitations, outcome).toContain("DISCOVERY_BODY_REDACTED");
+    }
+    const evaluatedV = await verifyRun(evaluated, ev);
+    expect(evaluatedV.computedStatus).toBe("EVIDENCE_LIMITED");
+    expect(evaluatedV.limitations).toContain("BATCH_INPUTS_NOT_REBUILT");
+    expect(bw.run!.outcome).toBe("CANCELLED:BETWEEN_REQUESTS");
+    const bv = await verifyRun(between, bw);
+    expect([bv.exitCode, bv.failure, lpScreenGateAdmits(bv)]).toEqual([X.CANCELLED, null, false]);
+
+    const MISMATCH = "DISCOVERY_REBUILD_INPUTS_MISMATCH:BATCH_INPUTS";
+    const REQUEST = "EXCHANGE_BINDING_FAILED:2:REQUEST";
+    const rebuildInputs = (s: Json) => s.discovery.rebuild.inputs;
+    const requestOf = (dir: string) => readJson(dir, "exchanges/lp-batch.json");
+    const setRequest = (dir: string, body: string) => {
+      const ex = requestOf(dir);
+      ex.request = { body, sha256: sha(body) };
+      writeJson(dir, "exchanges/lp-batch.json", ex);
+    };
+    const cases: [string, (s: Json, dir: string, id: number) => void, string][] = [
+      // Well-formed recorded inputs that disagree with the recorded batch inputs.
+      ["vault0 disagrees", (s) => (rebuildInputs(s).vault0 = OTHER_VAULT), MISMATCH],
+      ["vault1 disagrees", (s) => (rebuildInputs(s).vault1 = OTHER_VAULT), MISMATCH],
+      ["slot disagrees", (s) => (rebuildInputs(s).contextSlot = DISC_SLOT - 1), MISMATCH],
+      ["batchInputs vault", (s) => (s.batchInputs.requestedAddresses[2] = OTHER_VAULT), MISMATCH],
+      ["batchInputs slot", (s) => (s.batchInputs.minContextSlot = DISC_SLOT + 1), MISMATCH],
+      ["batchInputs reordered", (s) => s.batchInputs.requestedAddresses.reverse(), MISMATCH],
+      ["batchInputs null", (s) => (s.batchInputs = null), MISMATCH],
+      // Records agree with each other, but not with the batch request actually sent.
+      [
+        "both records name another vault",
+        (s) => {
+          rebuildInputs(s).vault0 = OTHER_VAULT;
+          s.batchInputs.requestedAddresses[1] = OTHER_VAULT;
+        },
+        REQUEST,
+      ],
+      [
+        "both records name another slot",
+        (s) => {
+          rebuildInputs(s).contextSlot = DISC_SLOT - 1;
+          s.batchInputs.minContextSlot = DISC_SLOT - 1;
+        },
+        REQUEST,
+      ],
+      [
+        "request names another vault",
+        (_s, dir, id) =>
+          setRequest(
+            dir,
+            lpScreenBatchRequestBody(id, [POOL, VAULT0, OTHER_VAULT, LP_MINT], DISC_SLOT),
+          ),
+        REQUEST,
+      ],
+      [
+        "request names another slot",
+        (_s, dir, id) =>
+          setRequest(
+            dir,
+            lpScreenBatchRequestBody(id, [POOL, VAULT0, VAULT1, LP_MINT], DISC_SLOT + 1),
+          ),
+        REQUEST,
+      ],
+      [
+        "request carries another JSON-RPC id",
+        (_s, dir, id) =>
+          setRequest(
+            dir,
+            lpScreenBatchRequestBody(id + 1, [POOL, VAULT0, VAULT1, LP_MINT], DISC_SLOT),
+          ),
+        REQUEST,
+      ],
+    ];
+    for (const [outcome, h, r] of batchRuns) {
+      const id = r.run!.ledger[1]!.jsonRpcId as number;
+      // The untampered request is exactly the canonical one for the recorded inputs and ledger id.
+      expect(requestOf(runDir(h, r)).request.body, outcome).toBe(
+        lpScreenBatchRequestBody(id, [POOL, VAULT0, VAULT1, LP_MINT], DISC_SLOT),
+      );
+      for (const [name, edit, failure] of cases) {
+        const dir = copyBundle(h, r);
+        const screen = readJson(dir, "screen.json");
+        edit(screen, dir, id);
+        writeJson(dir, "screen.json", screen);
+        reseal(dir);
+        const v = await verifyDir(dir);
+        expect([v.exitCode, v.failure, lpScreenGateAdmits(v)], `${outcome}: ${name}`).toEqual([
+          X.CONTRADICTION,
+          failure,
+          false,
+        ]);
+      }
+    }
+  }, 60_000);
 });
 
 // Keeps the helper type referenced for readers of failing assertions.

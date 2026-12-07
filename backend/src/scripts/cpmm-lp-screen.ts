@@ -1455,14 +1455,19 @@ async function checkPlan(raw: Record<string, unknown>, dir: string): Promise<LpS
  * `DISCOVERY_REFUSED`, or a discovery-phase cancellation). The recorded derivation must be
  * unclassified, with a refusal code equal to the outcome's, or with inputs when a batch was sent.
  * A recorded successful rebuild must carry well-formed inputs (checkRecordedRebuildInputs).
+ *
+ * Returns the batch plan those recorded inputs describe, or `null` when no rebuild succeeded. The
+ * plan is for consistency checks only (the recorded batch inputs and the exact batch request); it is
+ * never evaluated, because evaluation requires inputs rebuilt independently from the original bytes.
  */
 function checkUnrebuildableDiscoveryOutcome(
   outcome: string,
   hasBatch: boolean,
   cancelledAround: boolean,
   recordedDiscovery: unknown,
+  pool: string,
   expectedLpMint: string,
-): void {
+): LpScreenBatchPlan | null {
   const refusedCode = outcome.startsWith("DISCOVERY_REFUSED:")
     ? outcome.slice("DISCOVERY_REFUSED:".length)
     : null;
@@ -1479,7 +1484,7 @@ function checkUnrebuildableDiscoveryOutcome(
   const d = recordedDiscovery;
   if (!isRecord(d) || d.classification !== null) contradiction("MISMATCH:DISCOVERY");
   const rebuild = (d as Record<string, unknown>).rebuild;
-  if (cancelledAround && rebuild === null) return;
+  if (cancelledAround && rebuild === null) return null;
   if (!isRecord(rebuild) || typeof rebuild.ok !== "boolean") contradiction("MISMATCH:DISCOVERY");
   const r = rebuild as Record<string, unknown>;
   if (refusedCode !== null) {
@@ -1487,7 +1492,13 @@ function checkUnrebuildableDiscoveryOutcome(
   } else if (hasBatch || isNoBatchBeforeDispatch(outcome)) {
     if (r.ok !== true) contradiction("BATCH_WITHOUT_VALID_DISCOVERY");
   }
-  if (r.ok === true) checkRecordedRebuildInputs(r.inputs, expectedLpMint);
+  if (r.ok !== true) return null;
+  checkRecordedRebuildInputs(r.inputs, expectedLpMint);
+  const i = r.inputs as Record<string, string | number>;
+  return {
+    requestedAddresses: [pool, i.vault0 as string, i.vault1 as string, i.lpMint as string],
+    minContextSlot: i.contextSlot as number,
+  };
 }
 
 const REBUILD_INPUT_KEYS = ["contextSlot", "lpMint", "vault0", "vault1"] as const;
@@ -1633,6 +1644,8 @@ export async function verifyLpScreenEvidence(
 
     // 5. Batch inputs.
     let inputs: LpScreenBatchPlan | null = null;
+    // Recorded (not rebuilt) inputs of an unrebuildable discovery: consistency checks only.
+    let recordedBatchPlan: LpScreenBatchPlan | null = null;
     let computedDiscovery: LpScreenDiscoveryDerivation | null = null;
     let discoveryComputable = true;
     if (pathKind === "RETAINED") {
@@ -1683,13 +1696,22 @@ export async function verifyLpScreenEvidence(
         // Rule 4 needs the original bytes: a redacted or withheld body cannot be rebuilt. The
         // outcome must still agree with the ledger and the recorded derivation before the
         // evidence is classified as limited.
-        checkUnrebuildableDiscoveryOutcome(
+        const recordedPlan = checkUnrebuildableDiscoveryOutcome(
           recordedOutcome,
           batchEntry !== null,
           cancelledAround,
           screen.discovery,
+          pool,
           plan.lpMint,
         );
+        // A sent batch was built from those inputs: the recorded batch inputs must be exactly them,
+        // and step 6 binds the batch request to them with the ledger's JSON-RPC id.
+        if (batchEntry !== null) {
+          if (canon(screen.batchInputs) !== canon(recordedPlan)) {
+            contradiction("DISCOVERY_REBUILD_INPUTS_MISMATCH:BATCH_INPUTS");
+          }
+          recordedBatchPlan = recordedPlan;
+        }
         discoveryComputable = false;
         limitations.push(`DISCOVERY_BODY_${ex.state}`);
       } else {
@@ -1724,18 +1746,20 @@ export async function verifyLpScreenEvidence(
       }
     }
 
-    // 6. Batch binding against the exact canonical request.
+    // 6. Batch binding against the exact canonical request: from the rebuilt inputs, or, for an
+    // unrebuildable discovery, from the validated recorded inputs (binding only, never evaluated).
     if (batchEntry !== null) {
       const ex = exchanges.get(LP_SCREEN_PURPOSES.batch)!;
+      const bound = inputs ?? recordedBatchPlan;
       bindExchange(
         ex,
         batchEntry,
-        inputs === null
+        bound === null
           ? null
           : lpScreenBatchRequestBody(
               batchEntry.jsonRpcId,
-              inputs.requestedAddresses,
-              inputs.minContextSlot,
+              bound.requestedAddresses,
+              bound.minContextSlot,
             ),
       );
     }
