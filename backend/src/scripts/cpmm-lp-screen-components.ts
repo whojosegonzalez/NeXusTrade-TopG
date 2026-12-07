@@ -14,6 +14,7 @@ export const CPMM_LP_SCREEN_COMPONENT_VERSIONS: Readonly<Record<string, string>>
   requestSession: "67f91e5",
   poolAccountResponse: "fd88749",
   poolParser: "d087f94",
+  screen: "54a0282",
 });
 
 export const CPMM_LP_SCREEN_COMPONENT_SOURCES: Readonly<Record<string, string>> = Object.freeze({
@@ -25,4 +26,5 @@ export const CPMM_LP_SCREEN_COMPONENT_SOURCES: Readonly<Record<string, string>> 
   requestSession: "backend/src/candidate-scanner/PaperRequestSession.ts",
   poolAccountResponse: "backend/src/candidate-scanner/CpmmPoolAccountAcquisition.ts",
   poolParser: "backend/src/research/pilot/RaydiumCpmmParser.ts",
+  screen: "backend/src/scripts/cpmm-lp-screen.ts",
 });
