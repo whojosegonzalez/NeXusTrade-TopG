@@ -87,11 +87,14 @@ runs used a scratch project root that holds an empty `data/research/cpmm-lp-scre
 the `cpmm-active-window-05` acquisition. The real `data/research` has no LP-screen root, and none
 was created.
 
-| Plan                                          | Digest                                                             |
-| --------------------------------------------- | ------------------------------------------------------------------ |
-| `--help` template (`DISCOVERY`, placeholders) | `3556c242eab2e70925383316610f3fc40894b03dd6369831d656f25f1aae9443` |
-| Dry run, discovery path                       | `000e9c0882efd6edd5b951a692f3a5e7400f3f292a852994fed23627fc71910b` |
-| Dry run, retained path (AW05 acquisition)     | `d5c16504c2f30cce4eb40b3971cc1164039954436d4d895a45675c01f3b1dfc2` |
+| Plan                                          | At `c612ed8` (screen pin `54a0282`)                                | Current, at `895fbc2` (screen pin `f160d80`, §7)                   |
+| --------------------------------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| `--help` template (`DISCOVERY`, placeholders) | `3556c242eab2e70925383316610f3fc40894b03dd6369831d656f25f1aae9443` | `16c5787e3794c798d403b740f95a7ee8cf8653a8b762976a1f8f7caa50e74873` |
+| Dry run, discovery path                       | `000e9c0882efd6edd5b951a692f3a5e7400f3f292a852994fed23627fc71910b` | `b828fbf39acaeb68f63a163979879aa6448f21052b5cedcc40361028b0317b61` |
+| Dry run, retained path (AW05 acquisition)     | `d5c16504c2f30cce4eb40b3971cc1164039954436d4d895a45675c01f3b1dfc2` | `09ddd19a33f2a1995d13b7e07084816abe9144893bb14cfdd42bbee18e6b45d8` |
+
+The LP plan digests changed only because the `screen` pin moved. The plan content is otherwise
+unchanged.
 
 Active window and observation plans. These are dry runs for `cpmm-active-window-06` and
 `cpmm-observation-05`. They changed only because the `requestSession` pin moved from `bebe191` to
@@ -121,6 +124,9 @@ A new plan digest is never a substitute for a capture digest. Historical bundles
 against their own recorded plans (§6).
 
 ## 5. Deviations and clarifications
+
+Items 2 to 8 and 11 are now reconciled in the contract text (contract §0, "Implementation
+reconciliation"). Item 12 is resolved (§7).
 
 1. **Pins in a third file.** `cpmm-lp-screen-components.ts` holds `CPMM_LP_SCREEN_COMPONENT_VERSIONS`
    and `_SOURCES`. If the screen's pin lived in `cpmm-lp-screen.ts`, pinning would change the file
@@ -158,7 +164,7 @@ against their own recorded plans (§6).
     with comments removed, because the header comment names what is excluded.
 11. **Appendix A status.** The guard is applied at `67f91e5`. The contract text, including "for
     review, not applied", was left as reviewed. This record is where the change is recorded.
-12. **Open: the paper-pilot runner pin refuses the guard.** `PaperRequestSession.ts` is a reviewed
+12. **Resolved in §7: the paper-pilot runner pin refused the guard.** `PaperRequestSession.ts` is a reviewed
     runner dependency. Since `67f91e5`, `git diff --name-status` from `REVIEWED_RUNNER_COMMIT`
     shows `M backend/src/candidate-scanner/PaperRequestSession.ts`. `checkPin` therefore reports
     `REVIEWED_RUNNER_DEPENDENCY_CHANGED` for any pinned commit at or after the guard, and handoff
@@ -223,3 +229,68 @@ guard regressions.
 - `.tmp/virtual-wallet.json` is `7f2c2353…020ed9`.
 - There are six `.tmp/review-*` entries, untouched.
 - No operator script was run.
+
+## 7. Review follow-up (after `37b48eb`)
+
+Independent review accepted the shared deadline guard at `67f91e5` and named three LP verifier
+gaps. All of this work is offline and local.
+
+| Commit      | Change                                                                                                                                                                                                                                                                                                                                              |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `458ff6c`   | The reviewed `PaperRequestSession.ts` blob `4a54ca656f814117dc3e996cd0368b9b0ee405db` (mode `100644`, type `blob`) is recorded in `REVIEWED_TREE_MODIFICATIONS`. The file stays under the runner pin. The new test H-17 is listed below. H-02, H-13 and H-14 now use `GlobalResourceBudgetManager.ts` as their example of an unreviewed dependency. |
+| `f160d80`   | The three verifier fixes and the regressions LV1 to LV3. LS06 now edits the acquisition and its declared request together.                                                                                                                                                                                                                          |
+| `895fbc2`   | Pin refresh: `screen` `54a0282` → `f160d80`.                                                                                                                                                                                                                                                                                                        |
+| This commit | Contract reconciliation (§0, §5.2, §6.1, §6.2, §6.4, §7.1–§7.3, §8.1, §10, §11, Appendix A) and this section.                                                                                                                                                                                                                                       |
+
+**H-17** accepts only the reviewed blob. It refuses each of the following:
+
+- the pre-guard runner blob `1e3fb47384df5ae9ba066ad354cbddf4b1ac4331`, an arbitrary blob and a
+  near-miss blob;
+- the file missing, deleted or re-added;
+- the reviewed object id with mode `100755`, `120000`, `040000`, `160000`, or with type `tree`;
+- duplicate entries (`REVIEWED_RUNNER_COMPARISON_FAILED`);
+- changes to its budget manager, its stream helpers or near-miss siblings;
+- the guard test as a modification rather than an addition.
+
+H-17 also reads `git ls-tree` on this repository: `HEAD` holds exactly the reviewed blob, and the
+reviewed runner held `1e3fb473…`. A mutation check that records a wrong blob fails H-17. H-12
+still passes in that case, because its tree listing comes from the map itself.
+
+**Verifier gaps.** Each regression was also run against the previous verifier (`37b48eb`), where
+it fails:
+
+| Gap                                                                               | Fix                                                                                                                                                                                                    | Regression | Previous verifier |
+| --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------- | ----------------- |
+| Discovery completion at or before the batch dispatch                              | Ledger step: `LEDGER:DISCOVERY_NOT_COMPLETE_BEFORE_BATCH` for a later or `null` completion. Exact equality is accepted                                                                                 | LV1        | Exit `0`          |
+| Outcome and ledger consistency before a redacted or withheld discovery is limited | Step 5 checks the outcome against the batch entry and the recorded derivation (classification `null`, refusal code, inputs) before adding `DISCOVERY_BODY_<state>`. Coherent no-batch bundles stay `2` | LV2        | Exit `2`          |
+| Declared requests against the canonical request plan                              | Plan step: `requests` must equal `buildLpScreenPlan(...).requests` for the plan's path, target, LP mint and acquisition, giving `PLAN:REQUESTS`                                                        | LV3        | Exit `0`          |
+
+The LP suite now has 47 tests (LS01–LS43, the rebuild unit test, the pin test and LV1–LV3).
+
+**Commands** (repository root; `TEMP`, `TMP` and `TMPDIR` set to `.tmp/isolated` and `HUSKY=0`,
+as in `scripts/verify-isolated.mjs`):
+
+| Command                                                                                                           | Exit                                                              |
+| ----------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| `node node_modules/vitest/vitest.mjs run --config scripts/vitest.cpmm-scripts.config.ts`                          | `1`, `1`, then `0` (18 files, 870 tests); see below               |
+| `node node_modules/vitest/vitest.mjs run --config scripts/vitest.handoff-watch.config.ts`                         | `0` (28 tests, H-12 and H-17 included)                            |
+| Standalone active-window and observation pin check (read-only `git log` comparison)                               | `0` (29 pins, 0 stale; the LP-screen pin test passes with 9 pins) |
+| `tsc --noEmit -p backend/tsconfig.json`, `eslint` and `prettier --check` on the changed files, `git diff --check` | `0`                                                               |
+| LP plan digests and the AW05 local check (§3.4, §4.1), unchanged result: `BELOW_THRESHOLD`, burned `0`, `FAIL`    | `0`                                                               |
+
+**Isolated-temp timeouts (open, environmental).** The first two full `cpmm-scripts` runs under
+`.tmp/isolated` each failed on a timeout in a file this work does not touch:
+
+- SE04 in `cpmm-security-evidence.test.ts` hit its 5,000 ms test limit. That file passed alone
+  (72 of 72).
+- The `afterAll` cleanup in `cpmm-pool-observation-evidence.test.ts` (`rmSync` of its own temp
+  folder) hit the 10,000 ms hook limit. All 870 tests passed in that run.
+
+The third full run passed (exit `0`). The observation file run alone passed all 107 tests but hit
+the same cleanup timeout. On this host, `.tmp/isolated` is on drive `U:` and already holds 188 MB
+of earlier runs' fixtures, which were left in place as the verify script requires. The
+non-isolated run at `37b48eb` (§6) passed both files. Windows and Ubuntu CI should show whether
+the timeouts belong to this host.
+
+The full isolated verification (`node scripts/verify-isolated.mjs`) and the Windows and Ubuntu CI
+have not been run. The candidate stays local for review first.

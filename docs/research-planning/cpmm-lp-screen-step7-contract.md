@@ -1,13 +1,32 @@
 # CPMM Bounded LP Screen (Step 7, Contract Revision 4, For Review)
 
-**Status**: design only, for review before implementation. Implementation is **blocked** on the
-review of one narrow change to the shared `PaperRequestSession` (§4.4, Appendix A). Nothing is
-implemented, wired, requested, approved or authorized. No live run, packet or approval exists. Accepted modules,
-limits, profiles, policies, thresholds and pins are unchanged. Every qualification and admission
+**Status**: implemented offline as a local candidate for review
+([`cpmm-lp-screen-step7-implementation-record.md`](cpmm-lp-screen-step7-implementation-record.md)).
+Independent review accepted the shared `PaperRequestSession` deadline guard (§4.4, Appendix A). It
+is implemented at `67f91e5`, and its exact blob is recorded in the paper-pilot runner pin. This
+text was reconciled with the implementation (§0). Nothing is wired, requested, approved or
+authorized. No live run, packet or approval exists. Accepted modules, limits, profiles, policies
+and thresholds are unchanged. Every qualification and admission
 flag stays `false`, and PAPER_SIMULATION remains the only mode. This contract serves screen 1 of
 [`cpmm-target-selection-step7-proposal.md`](cpmm-target-selection-step7-proposal.md).
 
 ## 0. Revisions
+
+**Implementation reconciliation** (after the review of the implementation; revision 4 rules are
+unchanged except where listed):
+
+| Topic                     | Text now                                                                                                                                            |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Shared-session guard      | Accepted by review and implemented at `67f91e5`. Pins refreshed in `09377b0`. Exact blob recorded in the runner pin (Appendix A)                    |
+| Discovery timing          | The discovery entry must have completed at or before the batch dispatch (§6.2, `LEDGER:DISCOVERY_NOT_COMPLETE_BEFORE_BATCH`)                        |
+| Unrebuildable discovery   | A redacted or withheld discovery body is classified as limited only after the outcome agrees with the ledger and the recorded derivation (§7.3)     |
+| Declared requests         | `plan.json`'s `requests` must equal the canonical request plan for its path, target and acquisition (§7.1 step 2, `PLAN:REQUESTS`)                  |
+| Dependency flag           | The verifier decides the `--acquisition-dir` usage rule (exit `1`) right after the plan step, before the ledger (§7.2)                              |
+| Dispatch refused          | A request the session refuses for a reason other than the deadline is `NO_BATCH:DISPATCH_REFUSED:<code>` (§8.1)                                     |
+| `notEvaluatedReason`      | A late `S` takes precedence over `EVALUATOR_REFUSED:<code>` (§5.2)                                                                                  |
+| Run directory and dry run | A dry run also requires the existing root and never creates it. `--live` sets up configuration and signal handlers before the single `mkdir` (§6.1) |
+| Recorded batch inputs     | `screen.json`'s `batchInputs` are those of a dispatched batch, otherwise `null` (§6.4)                                                              |
+| Pins                      | Kept in `cpmm-lp-screen-components.ts`; `requestSession`, `poolAccountResponse` and `poolParser` are pinned as well (§6.4)                          |
 
 **Revision 4** answers the review of revision 3 (`b17f389`):
 
@@ -228,7 +247,7 @@ The recorded `screen` section keeps the evaluator's `status`, `code`, `binding`,
 | Field                    | Rule                                                                                                                                                                 |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `screenResult`           | `PASS` for `QUALIFIED` and `FAIL` for `BELOW_THRESHOLD`, both only with `S < T0 + 25,000`. Otherwise `NOT_EVALUATED`, for any `REFUSED` code, a late `S` or no batch |
-| `notEvaluatedReason`     | `null`, `EVALUATOR_REFUSED:<code>`, `SCREEN_INSTANT_AFTER_DEADLINE`, or the outcome (§8.1)                                                                           |
+| `notEvaluatedReason`     | `null`, `EVALUATOR_REFUSED:<code>`, `SCREEN_INSTANT_AFTER_DEADLINE`, or the outcome (§8.1). A late `S` takes precedence over `EVALUATOR_REFUSED:<code>`              |
 | `burnedShare`            | `{ burned, issued }` as decimal strings from `facts`, or `null`                                                                                                      |
 | `burnedShareBasisPoints` | `floor(10,000 * burned / issued)`, exact bigint, or `null`; for display only                                                                                         |
 | `marginBasisPoints`      | `burnedShareBasisPoints - 9,000` for `PASS`, otherwise `null`                                                                                                        |
@@ -265,6 +284,10 @@ tool creates the run directory with one exclusive, non-recursive `mkdir` and enf
 - an existing run directory, or any entry already at that path, refuses the run (exit `1`);
 - files are created inside the run directory with exclusive create only.
 
+A dry run checks the run ID, the path and the existing root in the same way, and never creates
+the root or the run directory. `--live` loads configuration and installs its signal handlers before
+the single `mkdir`, so a configuration failure leaves nothing behind.
+
 **Numbering in sequence is left to the operator packet.** The tool checks only the format and that
 the directory does not exist. It does not scan for the next number.
 
@@ -288,9 +311,11 @@ Each entry must satisfy all of these:
 - `httpStatus` is an integer in `100..599` or `null`.
 - `bodyComplete` is a boolean, and `error` is `null` or a session code.
 
-On the discovery path the batch also needs both of these:
+On the discovery path the batch also needs all of these:
 
 - it was dispatched at least `2,500 ms` after the discovery dispatch;
+- the discovery entry has a `completedAtMs` that is at or before the batch's `dispatchedAtMs`.
+  Otherwise the ledger fails with `LEDGER:DISCOVERY_NOT_COMPLETE_BEFORE_BATCH` (exit `4`);
 - the discovery entry settled `COMPLETE` with `httpStatus` `200` and `error` `null`, and the
   rebuild succeeded.
 
@@ -333,14 +358,15 @@ retained in both).
 
 ### 6.4 Other files
 
-| File                     | Content                                                                                                                                                                                  |
-| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `plan.json`              | Run ID, inputs, path (`RETAINED` or `DISCOVERY`), the acquisition dependency (retained: relative path, manifest SHA-256, slot `A`, vault addresses), limits, component pins, plan digest |
-| `screen.json`            | Outcome (§8.1); `T0`, `deadlineMs`, `cancelRequestedAtMs` (or `null`), `S` (or `null`) and the seal start time; the `screen` section (§5.2); flags and non-certifications                |
-| `evidence-manifest.json` | Kind `CPMM_LP_SCREEN_MANIFEST`, version `1`, the SHA-256 and size of every other file                                                                                                    |
+| File                     | Content                                                                                                                                                                                                                                                            |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `plan.json`              | Run ID, inputs, path (`RETAINED` or `DISCOVERY`), the acquisition dependency (retained: relative path, manifest SHA-256, slot `A`, vault addresses), the declared `requests` (the canonical request plan), limits, component pins, plan digest                     |
+| `screen.json`            | Outcome (§8.1); `T0`, `deadlineMs`, `cancelRequestedAtMs` (or `null`), `S` (or `null`) and the seal start time; the discovery derivation; `batchInputs` (a dispatched batch's inputs, otherwise `null`); the `screen` section (§5.2); flags and non-certifications |
+| `evidence-manifest.json` | Kind `CPMM_LP_SCREEN_MANIFEST`, version `1`, the SHA-256 and size of every other file                                                                                                                                                                              |
 
-Component pins: `lpEvidence`, `poolStateAdapter`, `mintParser`, `acquisitionEvidence`,
-`sanitizer` and the screen itself.
+Component pins (in `cpmm-lp-screen-components.ts`, so pinning the screen does not change the
+pinned file): `lpEvidence`, `poolStateAdapter`, `mintParser`, `acquisitionEvidence`, `sanitizer`,
+`requestSession`, `poolAccountResponse`, `poolParser` and the screen itself.
 
 ## 7. Verification (`--verify`, credential-free)
 
@@ -349,7 +375,9 @@ Component pins: `lpEvidence`, `poolStateAdapter`, `mintParser`, `acquisitionEvid
 The verifier runs these steps in order, and the first failure decides the result:
 
 1. Integrity: manifest, sizes, digests and the file set (§6.3, §6.4).
-2. Plan: shape, digest and run-ID format.
+2. Plan: shape, digest and run-ID format, and the declared `requests` equal the canonical
+   request plan for the plan's path, target, LP mint and acquisition (`PLAN:REQUESTS`). The
+   dependency flag (§7.2, exit `1`) is decided here, as soon as the path is known.
 3. Ledger validity (§6.2) and `deadlineMs = T0 + 25,000`.
 4. Byte accounting for every exchange (§7.5).
 5. Batch inputs:
@@ -364,7 +392,8 @@ The verifier runs these steps in order, and the first failure decides the result
 `--verify <dir> --acquisition-dir <acq>` is required when the plan's path is `RETAINED`.
 
 - Without `--acquisition-dir` the verifier exits `1` with `ACQUISITION_DEPENDENCY_REQUIRED`. It
-  never locates the acquisition from the plan.
+  never locates the acquisition from the plan. This usage rule is decided right after the plan
+  step (§7.1), before the ledger.
 - It calls `verifyCpmmPoolAcquisitionForBinding(acq)` and requires integrity `VERIFIED`, computed
   `ACQUIRED_REPRODUCED` and a non-null context. Otherwise it exits `4` with
   `ACQUISITION_NOT_VERIFIED`.
@@ -382,12 +411,12 @@ The discovery exchange's request must first pass §7.4, so that the request sent
 known. The verifier then applies `reconstructBatchInputs` to the retained response bytes, with the
 ledger's `jsonRpcId`, `--pool` and `--mint`:
 
-| Discovery state                                                                                              | Rebuild result | Recorded outcome must be                                                                                                                       | Otherwise                                                                 |
-| ------------------------------------------------------------------------------------------------------------ | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
-| `COMPLETE`, `ORIGINAL`                                                                                       | Inputs         | A batch, or `NO_BATCH:DEADLINE_BEFORE_DISPATCH`, or `CANCELLED:*`                                                                              | `4` (`DISCOVERY_OUTCOME_CONTRADICTED`)                                    |
-| `COMPLETE`, `ORIGINAL`                                                                                       | Refusal code   | `DISCOVERY_REFUSED:<same code>` with no batch: a provider refusal                                                                              | `4` (`DISCOVERY_OUTCOME_CONTRADICTED` or `BATCH_WITHOUT_VALID_DISCOVERY`) |
-| `COMPLETE`, `REDACTED` or `WITHHELD`                                                                         | Not possible   | Any                                                                                                                                            | `2` (evidence limited)                                                    |
-| Classified by §4.2 rules 1 to 3 (no status, non-`200`, incomplete or erroring body), whatever the body holds | Not applied    | `NO_BATCH:DISCOVERY_<rule>:<detail>` exactly as §4.2 gives it (or `CANCELLED:*`), with no batch entry: a provider refusal or transport failure | `4` (`DISCOVERY_OUTCOME_CONTRADICTED`)                                    |
+| Discovery state                                                                                              | Rebuild result | Recorded outcome must be                                                                                                                                                                                                                                                                                                                                                                                                     | Otherwise                                                                                                                                           |
+| ------------------------------------------------------------------------------------------------------------ | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `COMPLETE`, `ORIGINAL`                                                                                       | Inputs         | A batch, or `NO_BATCH:DEADLINE_BEFORE_DISPATCH`, or `CANCELLED:*`                                                                                                                                                                                                                                                                                                                                                            | `4` (`DISCOVERY_OUTCOME_CONTRADICTED`)                                                                                                              |
+| `COMPLETE`, `ORIGINAL`                                                                                       | Refusal code   | `DISCOVERY_REFUSED:<same code>` with no batch: a provider refusal                                                                                                                                                                                                                                                                                                                                                            | `4` (`DISCOVERY_OUTCOME_CONTRADICTED` or `BATCH_WITHOUT_VALID_DISCOVERY`)                                                                           |
+| `COMPLETE`, `REDACTED` or `WITHHELD`                                                                         | Not possible   | With a batch entry: `EVALUATED`, `CANCELLED:DURING_BATCH` or `CANCELLED:AFTER_BATCH_SETTLED`. Without: `NO_BATCH:DEADLINE_BEFORE_DISPATCH`, `NO_BATCH:DISPATCH_REFUSED:<code>`, `DISCOVERY_REFUSED:<code>`, `CANCELLED:DURING_DISCOVERY` or `CANCELLED:BETWEEN_REQUESTS`. The recorded derivation must be unclassified, with a refusal code equal to the outcome's, and with inputs for a batch or a pre-dispatch `NO_BATCH` | `4` (`DISCOVERY_OUTCOME_CONTRADICTED`, `BATCH_WITHOUT_VALID_DISCOVERY` or `MISMATCH:DISCOVERY`); only a consistent bundle is `2` (evidence limited) |
+| Classified by §4.2 rules 1 to 3 (no status, non-`200`, incomplete or erroring body), whatever the body holds | Not applied    | `NO_BATCH:DISCOVERY_<rule>:<detail>` exactly as §4.2 gives it (or `CANCELLED:*`), with no batch entry: a provider refusal or transport failure                                                                                                                                                                                                                                                                               | `4` (`DISCOVERY_OUTCOME_CONTRADICTED`)                                                                                                              |
 
 The verifier applies the §4.2 classification to the bound ledger entry **before** looking at the
 body, exactly as the live run did; only rule 4 reaches the rebuild. Only after this step is the
@@ -447,12 +476,12 @@ into a refusal.
 
 ### 8.1 Recorded outcomes
 
-| Outcome                    | When                                                                                                                                                                              | Ledger and exchanges                                            |
-| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| `EVALUATED`                | A batch was dispatched and settled, no cancellation was recorded before `S`, `S` was taken and the evaluator ran                                                                  | Full ledger for the path; one file per entry                    |
-| `DISCOVERY_REFUSED:<code>` | Discovery settled `COMPLETE`, `200`, but the rebuild refused                                                                                                                      | `[DISCOVERY]`; `discovery.json`                                 |
-| `NO_BATCH:<reason>`        | No batch was sent: `DEADLINE_BEFORE_DISPATCH`, or the first §4.2 rule that applied: `DISCOVERY_TRANSPORT:<error>`, `DISCOVERY_HTTP:<status>`, `DISCOVERY_BODY_INCOMPLETE:<error>` | `[]` or `[DISCOVERY]`; matching files                           |
-| `CANCELLED:<phase>`        | A cancellation was recorded before `S`: `BEFORE_DISPATCH`, `DURING_DISCOVERY`, `BETWEEN_REQUESTS`, `DURING_BATCH` or `AFTER_BATCH_SETTLED`                                        | Whatever was dispatched, settled by the session; matching files |
+| Outcome                    | When                                                                                                                                                                                                                                                                                        | Ledger and exchanges                                            |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `EVALUATED`                | A batch was dispatched and settled, no cancellation was recorded before `S`, `S` was taken and the evaluator ran                                                                                                                                                                            | Full ledger for the path; one file per entry                    |
+| `DISCOVERY_REFUSED:<code>` | Discovery settled `COMPLETE`, `200`, but the rebuild refused                                                                                                                                                                                                                                | `[DISCOVERY]`; `discovery.json`                                 |
+| `NO_BATCH:<reason>`        | No batch was sent: `DEADLINE_BEFORE_DISPATCH`, `DISPATCH_REFUSED:<session code>` (the session refused the request for a reason other than the deadline), or the first §4.2 rule that applied: `DISCOVERY_TRANSPORT:<error>`, `DISCOVERY_HTTP:<status>`, `DISCOVERY_BODY_INCOMPLETE:<error>` | `[]` or `[DISCOVERY]`; matching files                           |
+| `CANCELLED:<phase>`        | A cancellation was recorded before `S`: `BEFORE_DISPATCH`, `DURING_DISCOVERY`, `BETWEEN_REQUESTS`, `DURING_BATCH` or `AFTER_BATCH_SETTLED`                                                                                                                                                  | Whatever was dispatched, settled by the session; matching files |
 
 Once the run directory exists, every outcome is sealed and then verified, including partial and
 cancelled runs.
@@ -556,6 +585,9 @@ Every result also states these limitations:
 | LS41 | A `500` discovery bundle whose outcome is edited to a batch run (batch entry and file added) or to `DISCOVERY_REFUSED`, resealed                                                                                                                          | `DISCOVERY_OUTCOME_CONTRADICTED`, exit `4`                                                                                                                                                                                                                                                       |
 | LS42 | **Deadline crossing**: injected clock reads `deadline - 1` at the session's final admission check and `deadline` at the dispatch timestamp, for the retained batch and for each discovery-path request                                                    | `0` fetches, `0` new ledger entries, `LIFETIME_EXPIRED` and a stopped session; outcome `NO_BATCH:DEADLINE_BEFORE_DISPATCH` (or no discovery entry), exit `3`. Requires Appendix A                                                                                                                |
 | LS43 | Dispatch timestamp at `deadline - 1`                                                                                                                                                                                                                      | Dispatched normally; `dispatchedAtMs = deadline - 1`                                                                                                                                                                                                                                             |
+| LV1  | Discovery bundle whose discovery `completedAtMs` is moved after the batch dispatch, or set to `null` with a timeout: `LEDGER:DISCOVERY_NOT_COMPLETE_BEFORE_BATCH`. Completion exactly at the batch dispatch still verifies                                |
+| LV2  | Redacted discovery bundles: coherent no-batch outcomes stay `2`. A classified or refusal outcome over a recorded rebuild, a batch with a no-batch or refusal outcome, or a recorded classification is exit `4`                                            |
+| LV3  | Plan `requests` edited and resealed (keys, a dropped, reordered or extra request, commitment, method, a declared discovery floor, a retained floor, vault or LP mint, or the acquisition alone): `PLAN:REQUESTS`                                          |
 
 **Local review check (not in CI)**: evaluate capture 05's retained LP batch body
 (`cpmm-active-window-05-security/exchanges/lp-batch.json`) offline with its own recorded inputs,
@@ -564,14 +596,30 @@ sealed evidence must not be modified.
 
 ## 11. Open questions
 
-1. Review of the shared-session change in Appendix A. Implementation of this contract starts only
-   after it is accepted (or a different way to meet §4.4 is chosen).
+None. Review accepted the shared-session change in Appendix A, which is implemented at `67f91e5`.
 
 Revision 2's two questions are resolved in §0. Nothing in this contract authorizes a request.
 Each screen run needs its own operator packet and explicit approval, after the implementation has
 been reviewed.
 
-## Appendix A. Proposed shared-session change (for review, not applied)
+## Appendix A. Shared-session change (accepted by review, implemented at `67f91e5`)
+
+**Status**: implemented as proposed below. The guard sits right after the dispatch timestamp
+read and before budget accounting.
+
+- `67f91e5` adds the guard and `PaperRequestSession.test.ts`, which holds the five proposed tests.
+  Those are: a crossing on the first dispatch, a timestamp past the deadline, a crossing after an
+  earlier dispatch (fetch count, ledger and budget unchanged), and the `deadline - 1` controls
+  with and without an earlier dispatch.
+- `09377b0` refreshes the `session` / `requestSession` pins (`bebe191` → `67f91e5`).
+- Review accepted the exact blob `4a54ca656f814117dc3e996cd0368b9b0ee405db` (mode `100644`). It is
+  recorded in the paper-pilot runner pin's reviewed-modification map (`REVIEWED_TREE_MODIFICATIONS`).
+  The file stays under the runner pin. Handoff test H-17 accepts only that version and refuses
+  any other, including the pre-guard blob `1e3fb473…`.
+- The V1 to V4 and observation plan digests changed with the pin refresh. The AW05 digests stay
+  historical facts of that run (implementation record §4).
+
+The text below is the reviewed proposal, kept as reviewed.
 
 **Problem**: `PaperRequestSession.dispatch` (`backend/src/candidate-scanner/PaperRequestSession.ts`,
 last changed in `bebe191`) checks the deadline in `refusalOf` and then reads the clock again for
@@ -615,7 +663,7 @@ transaction tool, the AMM v4 precheck, watch and retrospective tools, the rollin
 the single-candidate coordinator. Sealed evidence is not re-run by verification, so historical
 bundles are unaffected.
 
-**Pins**: the session is pinned as `session` / `requestSession` `bebe191` (CL12, in
+**Pins** (as proposed; done in `09377b0`): the session was pinned as `session` / `requestSession` `bebe191` (CL12, in
 `cpmm-active-window.ts` and `cpmm-pool-observation.ts`). The change would need a pin refresh in a
 following commit, which changes the V1 to V4 dry-run and live plan digests, as earlier pin refreshes
 did. The AW05 plan digests recorded in the assessment stay historical facts of that run.
