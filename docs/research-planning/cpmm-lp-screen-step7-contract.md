@@ -422,6 +422,13 @@ The verifier applies the §4.2 classification to the bound ledger entry **before
 body, exactly as the live run did; only rule 4 reaches the rebuild. Only after this step is the
 batch request checked, against the rebuilt inputs.
 
+When the body is `REDACTED` or `WITHHELD`, the verifier cannot rebuild, so a recorded successful
+rebuild (`rebuild.ok = true`) must still carry exactly the four inputs, well formed: `vault0` and
+`vault1` canonical base58 addresses, `lpMint` equal to the plan's (itself `PDA(pool_lp_mint, pool)`)
+and `contextSlot` a positive safe integer. Anything else is exit `4`
+(`DISCOVERY_REBUILD_INPUTS_INVALID:<INPUTS|VAULT0|VAULT1|LP_MINT|CONTEXT_SLOT>`); a well-formed
+bundle stays `2` and never admits activity screening.
+
 ### 7.4 Request binding (evidence contradictions only)
 
 For each exchange and its ledger entry, all of the following must hold:
@@ -588,6 +595,7 @@ Every result also states these limitations:
 | LV1  | Discovery bundle whose discovery `completedAtMs` is moved after the batch dispatch, or set to `null` with a timeout: `LEDGER:DISCOVERY_NOT_COMPLETE_BEFORE_BATCH`. Completion exactly at the batch dispatch still verifies                                |
 | LV2  | Redacted discovery bundles: coherent no-batch outcomes stay `2`. A classified or refusal outcome over a recorded rebuild, a batch with a no-batch or refusal outcome, or a recorded classification is exit `4`                                            |
 | LV3  | Plan `requests` edited and resealed (keys, a dropped, reordered or extra request, commitment, method, a declared discovery floor, a retained floor, vault or LP mint, or the acquisition alone): `PLAN:REQUESTS`                                          |
+| LV4  | Redacted discovery bundles (`EVALUATED` and `NO_BATCH:DEADLINE_BEFORE_DISPATCH`) whose recorded rebuild inputs are missing, keyed wrongly or malformed: `DISCOVERY_REBUILD_INPUTS_INVALID:<FIELD>`, exit `4`. Well-formed inputs stay `2`, gate closed    |
 
 **Local review check (not in CI)**: evaluate capture 05's retained LP batch body
 (`cpmm-active-window-05-security/exchanges/lp-batch.json`) offline with its own recorded inputs,

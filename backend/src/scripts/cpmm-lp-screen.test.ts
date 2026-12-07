@@ -2042,6 +2042,83 @@ describe("CPMM LP screen: verifier review gaps (discovery timing, limited eviden
       expect([v.exitCode, v.failure], name).toEqual([X.CONTRADICTION, "PLAN:REQUESTS"]);
     }
   });
+
+  it("LV4: an unrebuildable discovery's recorded successful rebuild must carry well-formed inputs", async () => {
+    const h = harness({
+      discovery: (q) => ({
+        body: discoveryBody(q.id, poolBytes(), CPMM_PROGRAM, `echo-${SECRET}`),
+      }),
+    });
+    const r = await live(h, discoveryArgs());
+    expect(readJson(runDir(h, r), "exchanges/discovery.json").response.state).not.toBe("ORIGINAL");
+    // The two recorded outcomes that claim a successful rebuild over a redacted discovery body.
+    const bundles: [string, () => string][] = [
+      ["EVALUATED", () => copyBundle(h, r)],
+      [
+        "NO_BATCH:DEADLINE_BEFORE_DISPATCH",
+        () => {
+          const dir = copyBundle(h, r);
+          dropBatch(dir);
+          recordOutcome(dir, "NO_BATCH:DEADLINE_BEFORE_DISPATCH");
+          return dir;
+        },
+      ],
+    ];
+    const withInputs = (make: () => string, edit: (rebuild: Json) => void): string => {
+      const dir = make();
+      const screen = readJson(dir, "screen.json");
+      expect(screen.discovery.rebuild.ok).toBe(true);
+      edit(screen.discovery.rebuild);
+      writeJson(dir, "screen.json", screen);
+      reseal(dir);
+      return dir;
+    };
+
+    // Controls: well-formed recorded inputs stay evidence-limited and never admit activity screening.
+    for (const [outcome, make] of bundles) {
+      const v = await verifyDir(withInputs(make, () => undefined));
+      expect([v.exitCode, v.failure, lpScreenGateAdmits(v)], outcome).toEqual([
+        X.EVIDENCE_LIMITED,
+        null,
+        false,
+      ]);
+      expect(v.limitations, outcome).toContain("DISCOVERY_BODY_REDACTED");
+    }
+
+    const set = (field: string, value: unknown) => (b: Json) => (b.inputs[field] = value);
+    const cases: [string, (b: Json) => void, string][] = [
+      ["inputs missing", (b) => delete b.inputs, "INPUTS"],
+      ["inputs null", (b) => (b.inputs = null), "INPUTS"],
+      ["inputs array", (b) => (b.inputs = []), "INPUTS"],
+      ["extra key", set("pool", OTHER_VAULT), "INPUTS"],
+      ["contextSlot missing", (b) => delete b.inputs.contextSlot, "INPUTS"],
+      ["vault0 missing", (b) => delete b.inputs.vault0, "INPUTS"],
+      ["vault0 number", set("vault0", 7), "VAULT0"],
+      ["vault0 null", set("vault0", null), "VAULT0"],
+      ["vault0 empty", set("vault0", ""), "VAULT0"],
+      ["vault0 non-base58", set("vault0", "0OIl".repeat(11)), "VAULT0"],
+      ["vault1 too short", set("vault1", "DezXAZ8z7Pnrn"), "VAULT1"],
+      ["vault1 non-base58", set("vault1", `${OTHER_VAULT.slice(0, -1)}0`), "VAULT1"],
+      ["lpMint other address", set("lpMint", OTHER_VAULT), "LP_MINT"],
+      ["lpMint null", set("lpMint", null), "LP_MINT"],
+      ["contextSlot zero", set("contextSlot", 0), "CONTEXT_SLOT"],
+      ["contextSlot negative", set("contextSlot", -DISC_SLOT), "CONTEXT_SLOT"],
+      ["contextSlot string", set("contextSlot", String(DISC_SLOT)), "CONTEXT_SLOT"],
+      ["contextSlot fraction", set("contextSlot", DISC_SLOT + 0.5), "CONTEXT_SLOT"],
+      ["contextSlot unsafe", set("contextSlot", Number.MAX_SAFE_INTEGER + 1), "CONTEXT_SLOT"],
+      ["contextSlot null", set("contextSlot", null), "CONTEXT_SLOT"],
+    ];
+    for (const [outcome, make] of bundles) {
+      for (const [name, edit, field] of cases) {
+        const v = await verifyDir(withInputs(make, edit));
+        expect([v.exitCode, v.failure, lpScreenGateAdmits(v)], `${outcome}: ${name}`).toEqual([
+          X.CONTRADICTION,
+          `DISCOVERY_REBUILD_INPUTS_INVALID:${field}`,
+          false,
+        ]);
+      }
+    }
+  }, 60_000);
 });
 
 // Keeps the helper type referenced for readers of failing assertions.

@@ -259,13 +259,16 @@ still passes in that case, because its tree listing comes from the map itself.
 **Verifier gaps.** Each regression was also run against the previous verifier (`37b48eb`), where
 it fails:
 
-| Gap                                                                               | Fix                                                                                                                                                                                                    | Regression | Previous verifier |
-| --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------- | ----------------- |
-| Discovery completion at or before the batch dispatch                              | Ledger step: `LEDGER:DISCOVERY_NOT_COMPLETE_BEFORE_BATCH` for a later or `null` completion. Exact equality is accepted                                                                                 | LV1        | Exit `0`          |
-| Outcome and ledger consistency before a redacted or withheld discovery is limited | Step 5 checks the outcome against the batch entry and the recorded derivation (classification `null`, refusal code, inputs) before adding `DISCOVERY_BODY_<state>`. Coherent no-batch bundles stay `2` | LV2        | Exit `2`          |
-| Declared requests against the canonical request plan                              | Plan step: `requests` must equal `buildLpScreenPlan(...).requests` for the plan's path, target, LP mint and acquisition, giving `PLAN:REQUESTS`                                                        | LV3        | Exit `0`          |
+| Gap                                                                               | Fix                                                                                                                                                                                                                                                     | Regression | Previous verifier |
+| --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- | ----------------- |
+| Discovery completion at or before the batch dispatch                              | Ledger step: `LEDGER:DISCOVERY_NOT_COMPLETE_BEFORE_BATCH` for a later or `null` completion. Exact equality is accepted                                                                                                                                  | LV1        | Exit `0`          |
+| Outcome and ledger consistency before a redacted or withheld discovery is limited | Step 5 checks the outcome against the batch entry and the recorded derivation (classification `null`, refusal code, inputs) before adding `DISCOVERY_BODY_<state>`. Coherent no-batch bundles stay `2`                                                  | LV2        | Exit `2`          |
+| Declared requests against the canonical request plan                              | Plan step: `requests` must equal `buildLpScreenPlan(...).requests` for the plan's path, target, LP mint and acquisition, giving `PLAN:REQUESTS`                                                                                                         | LV3        | Exit `0`          |
+| Recorded rebuild inputs when the discovery body is unavailable                    | When the body is `REDACTED` or `WITHHELD` and the record claims `rebuild.ok = true`, step 5 requires exactly `vault0`, `vault1`, `lpMint` and `contextSlot`, well formed, with `lpMint` equal to the plan's: `DISCOVERY_REBUILD_INPUTS_INVALID:<FIELD>` | LV4        | Exit `2`          |
 
-The LP suite now has 47 tests (LS01–LS43, the rebuild unit test, the pin test and LV1–LV3).
+The LP suite now has 48 tests (LS01–LS43, the rebuild unit test, the pin test and LV1–LV4). LV4
+was added in the follow-up branch `codex/step7-cpmm-lp-screen-rebuild-inputs`; its previous verifier
+is `5e5d7fc`.
 
 **Commands** (repository root; `TEMP`, `TMP` and `TMPDIR` set to `.tmp/isolated` and `HUSKY=0`,
 as in `scripts/verify-isolated.mjs`):

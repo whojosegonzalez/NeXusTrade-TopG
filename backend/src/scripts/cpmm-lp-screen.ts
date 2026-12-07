@@ -1454,12 +1454,14 @@ async function checkPlan(raw: Record<string, unknown>, dir: string): Promise<LpS
  * `EVALUATED` or a batch-phase cancellation; no batch entry only with a pre-dispatch `NO_BATCH`, a
  * `DISCOVERY_REFUSED`, or a discovery-phase cancellation). The recorded derivation must be
  * unclassified, with a refusal code equal to the outcome's, or with inputs when a batch was sent.
+ * A recorded successful rebuild must carry well-formed inputs (checkRecordedRebuildInputs).
  */
 function checkUnrebuildableDiscoveryOutcome(
   outcome: string,
   hasBatch: boolean,
   cancelledAround: boolean,
   recordedDiscovery: unknown,
+  expectedLpMint: string,
 ): void {
   const refusedCode = outcome.startsWith("DISCOVERY_REFUSED:")
     ? outcome.slice("DISCOVERY_REFUSED:".length)
@@ -1485,6 +1487,26 @@ function checkUnrebuildableDiscoveryOutcome(
   } else if (hasBatch || isNoBatchBeforeDispatch(outcome)) {
     if (r.ok !== true) contradiction("BATCH_WITHOUT_VALID_DISCOVERY");
   }
+  if (r.ok === true) checkRecordedRebuildInputs(r.inputs, expectedLpMint);
+}
+
+const REBUILD_INPUT_KEYS = ["contextSlot", "lpMint", "vault0", "vault1"] as const;
+
+/**
+ * The body is unavailable, so the verifier cannot rebuild; a recorded successful rebuild must still
+ * carry exactly the four inputs, well formed: both vaults canonical base58 addresses, the LP mint
+ * equal to the plan's (already checked to be PDA(pool_lp_mint, pool)), and a positive safe-integer
+ * context slot. Anything else is `DISCOVERY_REBUILD_INPUTS_INVALID:<FIELD>` (exit 4).
+ */
+function checkRecordedRebuildInputs(inputs: unknown, expectedLpMint: string): void {
+  const fail = (field: string): never => contradiction(`DISCOVERY_REBUILD_INPUTS_INVALID:${field}`);
+  if (!isRecord(inputs)) fail("INPUTS");
+  const i = inputs as Record<string, unknown>;
+  if (canon(Object.keys(i).sort()) !== canon([...REBUILD_INPUT_KEYS])) fail("INPUTS");
+  if (typeof i.vault0 !== "string" || !isSolanaAddress(i.vault0)) fail("VAULT0");
+  if (typeof i.vault1 !== "string" || !isSolanaAddress(i.vault1)) fail("VAULT1");
+  if (i.lpMint !== expectedLpMint) fail("LP_MINT");
+  if (!isPositiveSafeInteger(i.contextSlot)) fail("CONTEXT_SLOT");
 }
 
 const NOT_RECOMPUTED = "NOT_RECOMPUTED" as const;
@@ -1666,6 +1688,7 @@ export async function verifyLpScreenEvidence(
           batchEntry !== null,
           cancelledAround,
           screen.discovery,
+          plan.lpMint,
         );
         discoveryComputable = false;
         limitations.push(`DISCOVERY_BODY_${ex.state}`);
