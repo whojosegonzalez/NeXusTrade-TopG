@@ -30,6 +30,7 @@ export default defineConfig({
       "src/scripts/cpmm-retrospective-transaction.test.ts",
       "src/scripts/cpmm-window-reconciliation.test.ts",
       "src/scripts/evidence-credential-sanitizer.test.ts",
+      "src/scripts/cpmm-lp-screen.test.ts",
       "src/candidate-scanner/PaperRequestSession.test.ts",
       "src/candidate-scanner/RaydiumCpmmLpEvidence.test.ts",
       "src/candidate-scanner/CpmmPaperSecurityContext.test.ts",
