@@ -14,7 +14,7 @@ export const CPMM_LP_SCREEN_COMPONENT_VERSIONS: Readonly<Record<string, string>>
   requestSession: "67f91e5",
   poolAccountResponse: "fd88749",
   poolParser: "d087f94",
-  screen: "ca83b09",
+  screen: "779e567",
 });
 
 export const CPMM_LP_SCREEN_COMPONENT_SOURCES: Readonly<Record<string, string>> = Object.freeze({
