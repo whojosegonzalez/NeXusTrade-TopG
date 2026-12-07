@@ -273,6 +273,15 @@ export const REVIEWED_TREE_MODIFICATIONS: Readonly<Record<string, ReviewedTreeEn
     ...REVIEWED_ENDPOINT_MODIFICATIONS,
     ...REVIEWED_LOCKFILE_MODIFICATIONS,
     ...REVIEWED_TEST_FIXTURE_MODIFICATIONS,
+    // The shared request-session dispatch deadline guard (67f91e5), accepted by independent
+    // review: a dispatch whose own timestamp reaches the session deadline is refused with
+    // LIFETIME_EXPIRED before budget accounting. The file stays under the runner pin; only this
+    // exact blob, as an ordinary file with mode 100644, is accepted.
+    "backend/src/candidate-scanner/PaperRequestSession.ts": Object.freeze({
+      mode: "100644",
+      type: "blob",
+      oid: "4a54ca656f814117dc3e996cd0368b9b0ee405db",
+    }),
   });
 /** One wait at most, never longer than the window's lower bound. */
 export const MAX_WAIT_MS = PLANNING_START_WINDOW.minAgeSec * 1000;

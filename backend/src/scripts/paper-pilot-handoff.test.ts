@@ -71,6 +71,11 @@ afterEach(() => {
 });
 
 const PINNED = "a".repeat(40);
+/** The shared request-session deadline guard, accepted by independent review at 67f91e5. */
+const SESSION_GUARD = "backend/src/candidate-scanner/PaperRequestSession.ts";
+const SESSION_GUARD_OID = "4a54ca656f814117dc3e996cd0368b9b0ee405db";
+/** The same file at the reviewed runner (and before the guard). */
+const SESSION_RUNNER_OID = "1e3fb47384df5ae9ba066ad354cbddf4b1ac4331";
 const PRECHECK = "data/research/prechecks/handoff";
 const PILOT = "data/research/single-candidate/pilot-01-test";
 const RUNNER_OPEN_SEC = Math.floor(MATCH_PAIR_CREATED_AT_MS / 1000);
@@ -246,10 +251,10 @@ describe("Stage A -> Stage B conditional handoff (offline)", () => {
         fakeGit({
           nameStatus: {
             status: 0,
-            stdout: "M\tbackend/src/candidate-scanner/PaperRequestSession.ts",
+            stdout: "M\tbackend/src/research/prospective/GlobalResourceBudgetManager.ts",
           },
         }).git,
-        "REVIEWED_RUNNER_DEPENDENCY_CHANGED:backend/src/candidate-scanner/PaperRequestSession.ts",
+        "REVIEWED_RUNNER_DEPENDENCY_CHANGED:backend/src/research/prospective/GlobalResourceBudgetManager.ts",
       ],
       [
         "unexpected addition",
@@ -1484,17 +1489,23 @@ describe("Watched-evidence handoff (offline integration)", () => {
         `REVIEWED_RUNNER_DEPENDENCY_CHANGED:${extra}`,
       ]);
     }
-    // Other runner dependencies (not in REVIEWED_ENDPOINT_MODIFICATIONS) are refused when modified.
-    expect(pinWith("M\tbackend/src/candidate-scanner/PaperRequestSession.ts")).toEqual([
-      "REVIEWED_RUNNER_DEPENDENCY_CHANGED:backend/src/candidate-scanner/PaperRequestSession.ts",
+    // Other runner dependencies (not in REVIEWED_TREE_MODIFICATIONS) are refused when modified.
+    expect(pinWith("M\tbackend/src/research/prospective/GlobalResourceBudgetManager.ts")).toEqual([
+      "REVIEWED_RUNNER_DEPENDENCY_CHANGED:backend/src/research/prospective/GlobalResourceBudgetManager.ts",
     ]);
+    // The reviewed session guard is accepted only as its exact reviewed blob (its own cases: H-17).
+    expect(pinWith(`M\t${SESSION_GUARD}`)).toEqual([]);
 
     // Exact-version exceptions: reviewed endpoint modifications are accepted when matching.
     const reviewedModFiles = Object.keys(REVIEWED_ENDPOINT_MODIFICATIONS);
     // The reviewed lockfile entry is present in every valid pinned tree (its own cases: H-14).
     const REVIEWED_LOCK_TREE_LINE = `100644 blob ${REVIEWED_LOCKFILE_MODIFICATIONS["pnpm-lock.yaml"]!.oid}\tpnpm-lock.yaml`;
-    // ... and so are the reviewed test-fixture entries (their own cases: H-15, H-16).
-    const REVIEWED_FIXTURE_TREE_LINES = Object.entries(REVIEWED_TEST_FIXTURE_MODIFICATIONS)
+    // ... and so are the reviewed test-fixture entries (their own cases: H-15, H-16) and the
+    // reviewed session guard entry (its own cases: H-17).
+    const REVIEWED_OTHER_TREE_LINES = [
+      ...Object.entries(REVIEWED_TEST_FIXTURE_MODIFICATIONS),
+      [SESSION_GUARD, REVIEWED_TREE_MODIFICATIONS[SESSION_GUARD]!] as const,
+    ]
       .map(([f, e]) => `${e.mode} ${e.type} ${e.oid}\t${f}`)
       .join("\n");
     expect(pinWith(reviewedModFiles.map((f) => `M\t${f}`).join("\n"))).toEqual([]);
@@ -1509,7 +1520,7 @@ describe("Watched-evidence handoff (offline integration)", () => {
           "100644 blob e5cf0d3dfe1c71e1cebfea46c24ab0bd516120ab\tbackend/src/scripts/paper-single-candidate-diagnostic.test.ts\n" +
           REVIEWED_LOCK_TREE_LINE +
           "\n" +
-          REVIEWED_FIXTURE_TREE_LINES,
+          REVIEWED_OTHER_TREE_LINES,
       }),
     ).toEqual([
       "REVIEWED_RUNNER_DEPENDENCY_CHANGED:backend/src/scripts/paper-single-candidate-diagnostic.ts",
@@ -1524,7 +1535,7 @@ describe("Watched-evidence handoff (offline integration)", () => {
           "100644 blob e5cf0d3dfe1c71e1cebfea46c24ab0bd516120ab\tbackend/src/scripts/paper-single-candidate-diagnostic.test.ts\n" +
           REVIEWED_LOCK_TREE_LINE +
           "\n" +
-          REVIEWED_FIXTURE_TREE_LINES,
+          REVIEWED_OTHER_TREE_LINES,
       }),
     ).toEqual([
       "REVIEWED_RUNNER_DEPENDENCY_CHANGED:backend/src/scripts/paper-single-candidate-diagnostic.ts",
@@ -1539,7 +1550,7 @@ describe("Watched-evidence handoff (offline integration)", () => {
           "100644 blob e5cf0d3dfe1c71e1cebfea46c24ab0bd516120ab\tbackend/src/scripts/paper-single-candidate-diagnostic.test.ts\n" +
           REVIEWED_LOCK_TREE_LINE +
           "\n" +
-          REVIEWED_FIXTURE_TREE_LINES,
+          REVIEWED_OTHER_TREE_LINES,
       }),
     ).toEqual([
       "REVIEWED_RUNNER_DEPENDENCY_CHANGED:backend/src/scripts/paper-single-candidate-diagnostic.ts",
@@ -1553,7 +1564,7 @@ describe("Watched-evidence handoff (offline integration)", () => {
           "100644 blob e5cf0d3dfe1c71e1cebfea46c24ab0bd516120ab\tbackend/src/scripts/paper-single-candidate-diagnostic.test.ts\n" +
           REVIEWED_LOCK_TREE_LINE +
           "\n" +
-          REVIEWED_FIXTURE_TREE_LINES,
+          REVIEWED_OTHER_TREE_LINES,
       }),
     ).toEqual([
       "REVIEWED_RUNNER_DEPENDENCY_CHANGED:backend/src/scripts/paper-single-candidate-diagnostic.ts",
@@ -1581,7 +1592,7 @@ describe("Watched-evidence handoff (offline integration)", () => {
       "100644 blob e5cf0d3dfe1c71e1cebfea46c24ab0bd516120ab\tbackend/src/scripts/paper-single-candidate-diagnostic.test.ts\n" +
       REVIEWED_LOCK_TREE_LINE +
       "\n" +
-      REVIEWED_FIXTURE_TREE_LINES;
+      REVIEWED_OTHER_TREE_LINES;
     expect(
       pinWith(reviewedModFiles.map((f) => `M\t${f}`).join("\n"), {
         status: 0,
@@ -1674,6 +1685,7 @@ describe("Watched-evidence handoff (offline integration)", () => {
       ...REVIEWED_ENDPOINT_MODIFICATIONS,
       ...REVIEWED_LOCKFILE_MODIFICATIONS,
       ...REVIEWED_TEST_FIXTURE_MODIFICATIONS,
+      [SESSION_GUARD]: { mode: "100644", type: "blob", oid: SESSION_GUARD_OID },
     });
     expect(Object.keys(REVIEWED_ENDPOINT_MODIFICATIONS)).toEqual([
       "backend/src/scripts/paper-single-candidate-diagnostic.ts",
@@ -1688,9 +1700,11 @@ describe("Watched-evidence handoff (offline integration)", () => {
     const endpointLines = Object.entries(REVIEWED_ENDPOINT_MODIFICATIONS).map(
       ([f, e]) => `${e.mode} ${e.type} ${e.oid}\t${f}`,
     );
-    const fixtureLines = Object.entries(REVIEWED_TEST_FIXTURE_MODIFICATIONS).map(
-      ([f, e]) => `${e.mode} ${e.type} ${e.oid}\t${f}`,
-    );
+    // The reviewed fixture entries and the reviewed session guard entry (H-15 to H-17).
+    const fixtureLines = [
+      ...Object.entries(REVIEWED_TEST_FIXTURE_MODIFICATIONS),
+      [SESSION_GUARD, REVIEWED_TREE_MODIFICATIONS[SESSION_GUARD]!] as const,
+    ].map(([f, e]) => `${e.mode} ${e.type} ${e.oid}\t${f}`);
     const tree = (lockLine?: string) => ({
       status: 0,
       stdout: [
@@ -1763,7 +1777,8 @@ describe("Watched-evidence handoff (offline integration)", () => {
       "backend/pnpm-lock.yaml",
       "shared/pnpm-lock.yaml",
       "pnpm-lock.yml",
-      "backend/src/candidate-scanner/PaperRequestSession.ts",
+      // A runner dependency without a reviewed exception (the session guard has one: H-17).
+      "backend/src/research/prospective/GlobalResourceBudgetManager.ts",
     ]) {
       expect(pinWith(changes(`M\t${LOCK}`, `M\t${other}`), tree(reviewedLock)), other).toEqual([
         `REVIEWED_RUNNER_DEPENDENCY_CHANGED:${other}`,
@@ -1826,6 +1841,7 @@ describe("Watched-evidence handoff (offline integration)", () => {
       ...Object.keys(REVIEWED_ENDPOINT_MODIFICATIONS),
       "pnpm-lock.yaml",
       ...Object.keys(REVIEWED_TEST_FIXTURE_MODIFICATIONS),
+      SESSION_GUARD,
     ]);
     expect(ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER).not.toContain(FIXTURE);
 
@@ -1935,6 +1951,120 @@ describe("Watched-evidence handoff (offline integration)", () => {
         "backend/vitest.measurement-analysis.config.ts",
       ],
     );
+  });
+
+  it("H-17: only the reviewed session deadline-guard blob is accepted; the file stays pinned and any other version refuses", () => {
+    const REFUSED = `REVIEWED_RUNNER_DEPENDENCY_CHANGED:${SESSION_GUARD}`;
+    // One exact-version entry in the existing reviewed-modification map; nothing else widened.
+    expect(REVIEWED_TREE_MODIFICATIONS[SESSION_GUARD]).toEqual({
+      mode: "100644",
+      type: "blob",
+      oid: SESSION_GUARD_OID,
+    });
+    expect(Object.isFrozen(REVIEWED_TREE_MODIFICATIONS)).toBe(true);
+    expect(Object.isFrozen(REVIEWED_TREE_MODIFICATIONS[SESSION_GUARD])).toBe(true);
+    expect(REVIEWED_RUNNER_COMMIT).toBe("6855efb0e4ab5023e2c556030c42613a0ee86f53");
+    expect(REVIEWED_ENDPOINT_MODIFICATIONS).not.toHaveProperty(SESSION_GUARD);
+    expect(REVIEWED_LOCKFILE_MODIFICATIONS).not.toHaveProperty(SESSION_GUARD);
+    expect(REVIEWED_TEST_FIXTURE_MODIFICATIONS).not.toHaveProperty(SESSION_GUARD);
+    // The file stays under the runner pin and is not an allowed addition.
+    expect(SESSION_GUARD.startsWith(`${RUNNER_DEPENDENCY_PATHS[0]}/`)).toBe(true);
+    expect(PIN_PATHS).toContain("backend");
+    expect(ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER).not.toContain(SESSION_GUARD);
+
+    const otherLines = Object.entries(REVIEWED_TREE_MODIFICATIONS)
+      .filter(([f]) => f !== SESSION_GUARD)
+      .map(([f, e]) => `${e.mode} ${e.type} ${e.oid}\t${f}`);
+    const tree = (sessionLine?: string) => ({
+      status: 0,
+      stdout: [...otherLines, ...(sessionLine === undefined ? [] : [sessionLine])].join("\n"),
+    });
+    const reviewed = `100644 blob ${SESSION_GUARD_OID}\t${SESSION_GUARD}`;
+    const changes = (...extra: string[]) =>
+      [
+        ...ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER.map((f) => `A\t${f}`),
+        ...Object.keys(REVIEWED_TREE_MODIFICATIONS)
+          .filter((f) => f !== SESSION_GUARD)
+          .map((f) => `M\t${f}`),
+        ...extra,
+      ].join("\n");
+    const pinWith = (nameStatus: string, lsTree: GitAnswer) =>
+      checkPin(PINNED, fakeGit({ nameStatus: { status: 0, stdout: nameStatus }, lsTree }).git);
+
+    // The reviewed version passes.
+    expect(pinWith(changes(`M\t${SESSION_GUARD}`), tree(reviewed))).toEqual([]);
+    // A different version refuses: the runner's (pre-guard) blob, an arbitrary blob, a near miss.
+    for (const oid of [SESSION_RUNNER_OID, "1".repeat(40), SESSION_GUARD_OID.replace(/.$/, "0")]) {
+      expect(
+        pinWith(changes(`M\t${SESSION_GUARD}`), tree(`100644 blob ${oid}\t${SESSION_GUARD}`)),
+        oid,
+      ).toEqual([REFUSED]);
+    }
+    // The pre-guard file unchanged since the runner (absent from the diff) refuses too.
+    expect(pinWith(changes(), tree(`100644 blob ${SESSION_RUNNER_OID}\t${SESSION_GUARD}`))).toEqual(
+      [REFUSED],
+    );
+    // Missing, deleted or re-added.
+    expect(pinWith(changes(`D\t${SESSION_GUARD}`), tree())).toEqual([REFUSED]);
+    expect(pinWith(changes(`M\t${SESSION_GUARD}`), tree())).toEqual([REFUSED]);
+    expect(pinWith(changes(`A\t${SESSION_GUARD}`), tree(reviewed))).toEqual([REFUSED]);
+    // Incorrect mode or object type with the reviewed object id.
+    for (const [mode, type] of [
+      ["100755", "blob"],
+      ["120000", "blob"],
+      ["040000", "tree"],
+      ["160000", "commit"],
+      ["100644", "tree"],
+    ]) {
+      expect(
+        pinWith(
+          changes(`M\t${SESSION_GUARD}`),
+          tree(`${mode} ${type} ${SESSION_GUARD_OID}\t${SESSION_GUARD}`),
+        ),
+        `${mode} ${type}`,
+      ).toEqual([REFUSED]);
+    }
+    // Duplicate entries fail the comparison.
+    expect(pinWith(changes(`M\t${SESSION_GUARD}`), tree(`${reviewed}\n${reviewed}`))).toEqual([
+      "REVIEWED_RUNNER_COMPARISON_FAILED",
+    ]);
+    // Its budget manager, its stream helpers and its consumers still refuse when changed.
+    for (const other of [
+      "backend/src/research/prospective/GlobalResourceBudgetManager.ts",
+      "backend/src/candidate-scanner/RaydiumTransportObservationProbe.ts",
+      "backend/src/candidate-scanner/PaperRequestSession.test-support.ts",
+      "backend/src/candidate-scanner/PaperRequestSessionExtra.ts",
+    ]) {
+      expect(pinWith(changes(`M\t${SESSION_GUARD}`, `M\t${other}`), tree(reviewed)), other).toEqual(
+        [`REVIEWED_RUNNER_DEPENDENCY_CHANGED:${other}`],
+      );
+    }
+    // The guard's own test is an allowed addition, never an accepted modification.
+    expect(
+      pinWith(
+        changes(
+          `M\t${SESSION_GUARD}`,
+          "M\tbackend/src/candidate-scanner/PaperRequestSession.test.ts",
+        ),
+        tree(reviewed),
+      ),
+    ).toEqual([
+      "REVIEWED_RUNNER_DEPENDENCY_CHANGED:backend/src/candidate-scanner/PaperRequestSession.test.ts",
+    ]);
+    // A dirty or differing file inside the pinned backend path is still refused by the pin.
+    expect(checkPin(PINNED, fakeGit({ dirty: ["backend"] }).git)).toContain("RELEVANT_FILES_DIRTY");
+    expect(checkPin(PINNED, fakeGit({ changed: ["backend"] }).git)).toContain(
+      "CODE_OR_CONFIGURATION_CHANGED",
+    );
+
+    // Read-only git on this repository: the committed file is exactly the reviewed blob, and the
+    // reviewed runner held the pre-guard version.
+    const git = defaultGit(fileURLToPath(new URL("../../../", import.meta.url)));
+    const committed = git(["ls-tree", "HEAD", "--", SESSION_GUARD]);
+    expect(committed.status).toBe(0);
+    expect(committed.stdout.trim()).toBe(reviewed);
+    const atRunner = git(["ls-tree", REVIEWED_RUNNER_COMMIT, "--", SESSION_GUARD]);
+    expect(atRunner.stdout.trim()).toBe(`100644 blob ${SESSION_RUNNER_OID}\t${SESSION_GUARD}`);
   });
 
   it("H-13: the handoff CLI routes explicit precheck or watch inputs, refuses conflicts, and exits with its decision's code", async () => {
