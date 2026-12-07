@@ -57,6 +57,8 @@ test("the CPMM script suites are an explicit, guarded offline selection with env
     "src/scripts/cpmm-retrospective-transaction.test.ts",
     "src/scripts/cpmm-window-reconciliation.test.ts",
     "src/scripts/evidence-credential-sanitizer.test.ts",
+    "src/scripts/cpmm-lp-screen.test.ts",
+    "src/candidate-scanner/PaperRequestSession.test.ts",
     "src/candidate-scanner/RaydiumCpmmLpEvidence.test.ts",
     "src/candidate-scanner/CpmmPaperSecurityContext.test.ts",
     "src/scripts/cpmm-security-evidence.test.ts",
