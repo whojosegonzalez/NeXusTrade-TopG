@@ -109,8 +109,16 @@ interface Shape {
   readonly history?: Reply;
   /** The tracker reports itself busy (no lane use) until this time, delaying history's start. */
   readonly ownerBusyUntil?: number;
-  /** Tracker notifications (absolute virtual time) and their response delays. */
-  readonly notifications: readonly { at: number; reply: Reply; pauseAfterMs?: number }[];
+  /**
+   * Tracker notifications (absolute virtual time) and their response delays; `settleAfterMs`
+   * keeps the owner settling the account that long after the HTTP response.
+   */
+  readonly notifications: readonly {
+    at: number;
+    reply: Reply;
+    pauseAfterMs?: number;
+    settleAfterMs?: number;
+  }[];
   /** Lateness added to a callback armed with this delay and due at this time. */
   readonly late?: (ms: number, dueAt: number) => number;
 }
@@ -237,7 +245,6 @@ async function runShape(shape: Shape, v5: boolean): Promise<RunResult> {
           jsonRpcId: id,
         })
         .then((x) => {
-          owner.active--;
           if (x.entry !== undefined) trackerAt.push(x.entry.dispatchedAtMs);
           // The tracker's sealed evidence, as the observation bundle would hold it.
           trackerRecords.push({ signature, factKind: "RESOLVED_SWAPS" });
@@ -249,13 +256,18 @@ async function runShape(shape: Shape, v5: boolean): Promise<RunResult> {
                 : { state: "UNAVAILABLE" },
             );
           }
-          transitions.push({
-            seq: ++tseq,
-            kind: "ACCOUNT_SETTLED",
-            atMs: vt.now(),
-            signature,
-            receivedAtMs: n.at,
-          });
+          const settle = () => {
+            owner.active--;
+            transitions.push({
+              seq: ++tseq,
+              kind: "ACCOUNT_SETTLED",
+              atMs: vt.now(),
+              signature,
+              receivedAtMs: n.at,
+            });
+          };
+          if (n.settleAfterMs === undefined) settle();
+          else vt.later(n.settleAfterMs, settle);
         });
       if (n.pauseAfterMs !== undefined) vt.pause(n.pauseAfterMs);
     });
@@ -533,5 +545,28 @@ describe("V5 paired harness (S8; lab shapes inside revision 5.2's window)", () =
     const diff = v5.trackerDispatchedAtMs[0]! - v4.trackerDispatchedAtMs[0]!;
     expect(diff).toBe(2_420);
     expect(diff).toBeLessThan(row.holdOverlapMs as number);
+  });
+
+  it("revision 5.3b: the scheduler yields after the tracker's HTTP response while the owner still settles; the yield is CONSISTENT", async () => {
+    // The tracker's exchange ends at T_ACK − 700; the owner settles at T_ACK + 200.
+    const { v5 } = await pair({
+      page: 1,
+      notifications: [{ at: T_ACK - 900, reply: { delay: 200 }, settleAfterMs: 900 }],
+    });
+    const [tracker] = v5.ledger.filter((e) => e.purpose === CPMM_TX_PURPOSE);
+    expect(tracker!.completedAtMs).toBe(T_ACK - 700);
+    const settled = v5.transitions.find((t) => t.kind === "ACCOUNT_SETTLED")!;
+    expect(settled.atMs).toBe(T_ACK + 200);
+    const report = v5.report!;
+    const yielded = report.attempts.find((a) => a.kind === "YIELD")!;
+    expect(yielded.atMs).toBeGreaterThan(tracker!.completedAtMs!);
+    expect(yielded.atMs).toBeLessThan(settled.atMs as number);
+    expect(yielded.tier).toBe("CONSISTENT");
+    // History waited for the settlement, not for the HTTP response.
+    const [h] = historyOf(v5);
+    expect(h!.dispatchedAtMs).toBeGreaterThanOrEqual(T_ACK + 200);
+    expect(report.findings).toEqual([]);
+    expect(report.coverage).toBe("AVAILABLE");
+    reportOnly(report);
   });
 });

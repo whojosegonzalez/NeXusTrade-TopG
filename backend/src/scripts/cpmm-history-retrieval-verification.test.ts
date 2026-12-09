@@ -773,6 +773,149 @@ describe("V5 history verification: tiers and the attempt log", () => {
       "UNSUPPORTED",
     ]);
   });
+
+  /**
+   * world(2) (history at T_ACK and T_ACK + 2,500) with one tracker notification between: its
+   * owner transitions (relative times; `kinds` in order) and its HTTP exchange, plus a yield
+   * logged at `yieldAt` (n 2).
+   */
+  const ownerWorld = (o: {
+    transitions: [string, number][];
+    exchange?: [number, number];
+    yieldAt: number;
+  }) => {
+    const w = world(2);
+    if (o.exchange !== undefined) {
+      const e = trackerEntry(5, "tracked", T_ACK + o.exchange[0]);
+      e.completedAtMs = T_ACK + o.exchange[1];
+      w.input.observationLedger!.entries.push(e);
+      w.input.observationLedger!.entries.sort((a, b) => a.seq - b.seq);
+    }
+    w.input.decisionState!.ownerQueue.transitionPrefixAsOfDecision = o.transitions.map(
+      ([kind, at], i) => ({
+        seq: i + 1,
+        kind,
+        atMs: T_ACK + at,
+        frameSequence: 1,
+        notificationSequence: 1,
+        signature: "tracked",
+        receivedAtMs: T_ACK + 590,
+      }),
+    );
+    w.scheduler.attempts.splice(1, 0, {
+      n: 2,
+      kind: "YIELD",
+      atMs: T_ACK + o.yieldAt,
+      rank: 2,
+      signature: sig(2),
+      reason: "HISTORY_YIELDED",
+      seq: null,
+    });
+    w.scheduler.attempts[2].n = 3;
+    return w;
+  };
+  const yieldOf = (w: World) => {
+    const v = run(w);
+    return { tier: v.attempts.find((a) => a.kind === "YIELD")!.tier, findings: v.findings };
+  };
+
+  it("a yield in the same millisecond as the tracker's zero-latency exchange and settlement is RECORDED_ONLY: the order is not recorded", () => {
+    // The owner started at +600; the exchange and the settlement both at +1,250, as the yield.
+    const tie = ownerWorld({
+      transitions: [
+        ["DIRECT_ACCOUNT_START", 600],
+        ["ACCOUNT_SETTLED", 1_250],
+      ],
+      exchange: [1_250, 1_250],
+      yieldAt: 1_250,
+    });
+    expect(yieldOf(tie)).toEqual({ tier: "RECORDED_ONLY", findings: [] });
+    // The owner starting in the yield's millisecond is just as ambiguous.
+    const start = ownerWorld({
+      transitions: [
+        ["DIRECT_ACCOUNT_START", 1_250],
+        ["ACCOUNT_SETTLED", 1_400],
+      ],
+      exchange: [1_300, 1_350],
+      yieldAt: 1_250,
+    });
+    expect(yieldOf(start)).toEqual({ tier: "RECORDED_ONLY", findings: [] });
+  });
+
+  it("a yield after the tracker's HTTP response but before the owner settles is CONSISTENT; queued work is busy too", () => {
+    // HTTP completion at +900 stays the exchange's completion; the owner settles at +1,400.
+    const gap = ownerWorld({
+      transitions: [
+        ["DIRECT_ACCOUNT_START", 600],
+        ["ACCOUNT_SETTLED", 1_400],
+      ],
+      exchange: [700, 900],
+      yieldAt: 1_100,
+    });
+    expect(yieldOf(gap)).toEqual({ tier: "CONSISTENT", findings: [] });
+    expect(run(gap).timing.tracker).toMatchObject([{ seq: 5, laneWaitMs: 100 }]);
+    // Queued, not yet started: the owner's queue is not idle either.
+    const queued = ownerWorld({
+      transitions: [
+        ["ENQUEUED", 600],
+        ["DEQUEUED_ACCOUNT_START", 1_200],
+        ["ACCOUNT_SETTLED", 1_350],
+      ],
+      exchange: [1_250, 1_300],
+      yieldAt: 900,
+    });
+    expect(yieldOf(queued)).toEqual({ tier: "CONSISTENT", findings: [] });
+    // With the transitions truncated, only the ledger is left: idleness cannot be shown.
+    gap.input.decisionState!.ownerQueue.transitionsTruncatedAtDecision = true;
+    expect(yieldOf(gap)).toEqual({ tier: "RECORDED_ONLY", findings: [] });
+  });
+
+  it("a yield while the tracker is provably idle is UNSUPPORTED; a history dispatch before the owner settles is a busy dispatch", () => {
+    const idle = ownerWorld({
+      transitions: [
+        ["DIRECT_ACCOUNT_START", 600],
+        ["ACCOUNT_SETTLED", 1_000],
+      ],
+      exchange: [700, 900],
+      yieldAt: 1_500,
+    });
+    expect(yieldOf(idle)).toEqual({
+      tier: "UNSUPPORTED",
+      findings: ["HISTORY_CLAIM_UNSUPPORTED:YIELD:2"],
+    });
+    // Queued work abandoned before the yield leaves the owner idle.
+    const abandoned = ownerWorld({
+      transitions: [
+        ["ENQUEUED", 600],
+        ["ABANDONED", 800],
+      ],
+      yieldAt: 1_000,
+    });
+    expect(yieldOf(abandoned)).toEqual({
+      tier: "UNSUPPORTED",
+      findings: ["HISTORY_CLAIM_UNSUPPORTED:YIELD:2"],
+    });
+    // History dispatching at +2,500 while the owner still settles (until +2,600) is busy; at
+    // the settlement's own millisecond it is ambiguous, not a finding.
+    const late = ownerWorld({
+      transitions: [
+        ["DIRECT_ACCOUNT_START", 600],
+        ["ACCOUNT_SETTLED", 2_600],
+      ],
+      exchange: [700, 900],
+      yieldAt: 1_100,
+    });
+    expect(run(late).findings).toEqual(["HISTORY_DISPATCH_WHILE_TRACKER_BUSY:11"]);
+    const atEdge = ownerWorld({
+      transitions: [
+        ["DIRECT_ACCOUNT_START", 600],
+        ["ACCOUNT_SETTLED", 2_500],
+      ],
+      exchange: [700, 900],
+      yieldAt: 1_100,
+    });
+    expect(run(atEdge).findings).toEqual([]);
+  });
 });
 
 describe("V5 history verification: the observed timing report", () => {

@@ -5600,6 +5600,32 @@ describe("V5: history retrieval in the composition (contract revision 5.3)", () 
     }
   }, 300_000);
 
+  it("revision 5.3b: a yield in the millisecond the tracker's zero-latency exchange runs and settles is RECORDED_ONLY", async () => {
+    const DUP: SyntheticHistoryRecord = {
+      signature: signatureOf(1),
+      slot: SLOT - 90,
+      blockTime: Math.floor(T0 / 1000) - 45,
+    };
+    const { h, r } = await compose(
+      v5({ bootstrapPage: [A, OLDER, DUP], arrivals: [{ n: 1, at: 1_000 }] }),
+    );
+    const dup = h.calls.filter(
+      (c) => c.method === "getTransaction" && c.params[0] === DUP.signature,
+    );
+    expect(dup).toHaveLength(1);
+    const hv = (await verifyV5(h, r)).history!;
+    // The scheduler yielded in the same millisecond as the tracker's exchange, which completed
+    // and settled within it: the sealed evidence cannot order them.
+    const yielded = hv.attempts.filter((a) => a.kind === "YIELD");
+    expect(yielded).toHaveLength(1);
+    expect(yielded[0]).toMatchObject({ atMs: dup[0]!.at, tier: "RECORDED_ONLY" });
+    expect(hv.findings).toEqual([]);
+    expect(hv.coverage).toBe("AVAILABLE");
+    expect(hv.classifications).toMatchObject([
+      { signature: DUP.signature, classification: "HISTORY_COVERED", tier: "VERIFIED" },
+    ]);
+  }, 300_000);
+
   it("the 22-retrieval ceiling: with H 8 the tracker is capped at 14; together never more than 22", async () => {
     const extra = Array.from({ length: 10 }, (_, i) => ({
       signature: syntheticSignature(300 + i),

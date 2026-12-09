@@ -51,6 +51,12 @@ const ENUMERATION_PURPOSES = new Set([
 ]);
 const RESERVE_KINDS = new Set(["ENQUEUED", "DIRECT_ACCOUNT_START"]);
 const START_KINDS = new Set(["DIRECT_ACCOUNT_START", "DEQUEUED_ACCOUNT_START"]);
+/** Owner work begins when a notification is queued or started directly (a dequeue continues it). */
+const OWNER_WORK_START_KINDS = new Set([
+  "ENQUEUED",
+  "DIRECT_ACCOUNT_START",
+  "DEQUEUED_ACCOUNT_START",
+]);
 const END_KINDS = new Set(["ACCOUNT_SETTLED", "ACCOUNT_THREW", "ACCOUNT_REJECTED", "ABANDONED"]);
 
 export const CPMM_HISTORY_ATTRIBUTION = Object.freeze({
@@ -698,14 +704,56 @@ export function verifyCpmmHistoryRetrieval(
       // Truncated transitions: the reservation is bounded above by the ledger dispatch only.
       return derived.transitions === "COMPLETE" ? false : null;
     };
-    const busyAt = (t: number): Tri => {
-      const ledgerBusy = tracker.some(
-        (e) => e.dispatchedAtMs <= t && (e.completedAtMs === null || e.completedAtMs > t),
-      );
-      if (ledgerBusy) return true;
+    /**
+     * The owner's queued and outstanding work (contract §4.1 condition 4, §8.1), from the sealed
+     * owner transitions, one interval per notification: from `ENQUEUED` or `DIRECT_ACCOUNT_START`
+     * until the owner settles it (`ACCOUNT_SETTLED`, `ACCOUNT_REJECTED`, `ACCOUNT_THREW`) or, while
+     * queued, `ABANDONED`. The scheduler's idle test is the owner's own queued and outstanding
+     * counts, so a tracker exchange's HTTP completion does not end it. An interval still open at
+     * the end of the prefix lasts through it. Null when the transitions are not complete or a
+     * time is not an integer.
+     */
+    const ownerWork = ((): { from: number; to: number | null }[] | null => {
       if (derived.transitions !== "COMPLETE") return null;
-      const sigs = new Set(transitions.map((x) => own(x, "signature") as string));
-      return [...sigs].some((s) => pendingAt(s, t) === true);
+      const open = new Map<string, number>();
+      const out: { from: number; to: number | null }[] = [];
+      for (const x of transitions) {
+        const kind = own(x, "kind") as string;
+        const at = own(x, "atMs");
+        if (!isInt(at)) return null;
+        const n = own(x, "notificationSequence");
+        const key = isInt(n) ? `N${n}` : `S${String(own(x, "signature"))}`;
+        if (OWNER_WORK_START_KINDS.has(kind)) {
+          if (!open.has(key)) open.set(key, at);
+        } else if (END_KINDS.has(kind)) {
+          const from = open.get(key);
+          if (from !== undefined) {
+            out.push({ from, to: at });
+            open.delete(key);
+          }
+        }
+      }
+      for (const from of open.values()) out.push({ from, to: null });
+      return out;
+    })();
+    /**
+     * Whether the tracker was busy at `t` (the scheduler's yield and dispatch conditions): true
+     * when an owner interval or a tracker exchange strictly covers `t`; null when one only starts
+     * or ends at `t` (the same millisecond: the order is not recorded) or when idleness cannot be
+     * shown (transitions truncated or missing); false when the tracker was provably idle.
+     */
+    const busyAt = (t: number): Tri => {
+      let tie = false;
+      const spans: { from: number; to: number | null }[] = [
+        ...tracker.map((e) => ({ from: e.dispatchedAtMs, to: e.completedAtMs })),
+        ...(ownerWork ?? []),
+      ];
+      for (const s of spans) {
+        if (s.from < t && (s.to === null || s.to > t)) return true;
+        if (s.from === t || s.to === t) tie = true;
+      }
+      if (ownerWork === null || tie) return null;
+      return false;
     };
 
     // --- Dispositions (contract §8.1), from L's values and bound content only. ---
