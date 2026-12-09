@@ -1199,6 +1199,52 @@ describe("V5 history verification: close-time reservations (revision 5.3c)", () 
       }),
     ).toEqual({ tier: "RECORDED_ONLY", findings: [] });
   });
+
+  it("complete transitions with no record beside a tracker exchange leave pending unknown (RECORDED_ONLY); truncated transitions keep the ledger fallback", () => {
+    // The tracker's exchange for the signature is in flight across the whole bracket.
+    const IN_FLIGHT = [-2_900, 8_800] as const;
+    const noRecord: Omit<CloseCase, "cls">[] = [
+      // No owner transition for the signature at all.
+      { spent: true, transitions: [], exchange: IN_FLIGHT },
+      // Only a call the ledger refused, which wrote no record.
+      {
+        spent: true,
+        transitions: [
+          START,
+          ["ACCOUNT_SETTLED", -2_990, { outcome: "CAPACITY_REFUSED", disposition: null }],
+        ],
+        exchange: IN_FLIGHT,
+      },
+    ];
+    for (const c of noRecord) {
+      for (const cls of ["HISTORY_TRACKER_RESERVED", "HISTORY_CAP"]) {
+        expect(judge({ ...c, cls })).toEqual({ tier: "RECORDED_ONLY", findings: [] });
+      }
+    }
+    // Budget left, too: neither the reserved nor the not-reached claim is decided.
+    for (const cls of ["HISTORY_TRACKER_RESERVED", "HISTORY_NOT_REACHED"]) {
+      expect(judge({ spent: false, cls, transitions: [], exchange: IN_FLIGHT })).toEqual({
+        tier: "RECORDED_ONLY",
+        findings: [],
+      });
+    }
+    // The control: the same ledger with the transitions truncated. The call may lie beyond the
+    // prefix, so the exchange in flight shows the record pending.
+    const truncated = { spent: true, transitions: [], exchange: IN_FLIGHT, truncated: true };
+    expect(judge({ ...truncated, cls: "HISTORY_TRACKER_RESERVED" })).toEqual({
+      tier: "VERIFIED",
+      findings: [],
+    });
+    expect(judge({ ...truncated, cls: "HISTORY_CAP" })).toEqual({
+      tier: "UNSUPPORTED",
+      findings: ["HISTORY_CLAIM_UNSUPPORTED:HISTORY_CAP:9"],
+    });
+    // And complete transitions with no record and no exchange still rule the record out.
+    expect(judge({ spent: true, cls: "HISTORY_CAP", transitions: [] })).toEqual({
+      tier: "VERIFIED",
+      findings: [],
+    });
+  });
 });
 
 describe("V5 history verification: the observed timing report", () => {

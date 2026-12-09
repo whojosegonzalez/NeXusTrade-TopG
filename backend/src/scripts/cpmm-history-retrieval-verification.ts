@@ -720,12 +720,15 @@ export function verifyCpmmHistoryRetrieval(
      * record is `PENDING` at `t` (contract §4.2, §8.4, revision 5.3c). The record turns final only
      * after the adapter's exchange for it has ended (the ledger's `completedAtMs`; an exchange that
      * never completed keeps it pending), and no later than the owner's `RECORDED` settlement. So:
-     * - false before the account call that writes it, after that settlement, or with no record;
+     * - false before the account call that writes it, after that settlement, or with no record and
+     *   no tracker exchange for the signature;
      * - true when it was written before `t` and an exchange for it is still in flight at `t`;
      * - null otherwise: between the exchange's end and the settlement the sealed evidence does not
      *   time the finalization, and a shared millisecond leaves the order unrecorded.
-     * Without the call in the transitions (truncated or missing), the record precedes the tracker's
-     * first ledger dispatch.
+     * Complete transitions with no call that wrote a record, beside a tracker exchange for the
+     * signature, disagree with the ledger: null, whatever the exchange's times. Only without the call
+     * in the transitions (truncated or missing) does the ledger alone decide: the record precedes the
+     * tracker's first ledger dispatch, and an exchange in flight shows it pending.
      */
     const pendingAt = (sig: string, t: number): Tri => {
       const exchanges = trackerOf(sig);
@@ -739,8 +742,10 @@ export function verifyCpmmHistoryRetrieval(
         const open = r.finalBy === null || r.finalBy > t;
         return r.at < t && finalAfter > t && open ? true : null;
       }
-      if (exchanges.length === 0) return r.state === "NO_RECORD" ? false : null;
-      // The ledger alone: an exchange in flight shows the record written and still pending.
+      if (r.state === "NO_RECORD") return exchanges.length === 0 ? false : null;
+      if (exchanges.length === 0) return null;
+      // Truncated or missing transitions: the ledger alone. An exchange in flight shows the record
+      // written and still pending.
       const writtenBy = Math.min(...exchanges.map((e) => e.dispatchedAtMs));
       return writtenBy < t && finalAfter > t ? true : null;
     };
