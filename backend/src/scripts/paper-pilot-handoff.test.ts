@@ -71,9 +71,12 @@ afterEach(() => {
 });
 
 const PINNED = "a".repeat(40);
-/** The shared request-session deadline guard, accepted by independent review at 67f91e5. */
+/**
+ * The shared request-session deadline guard, accepted by independent review at 67f91e5, with the
+ * V5 S1 opt-in dispatch window (d327301).
+ */
 const SESSION_GUARD = "backend/src/candidate-scanner/PaperRequestSession.ts";
-const SESSION_GUARD_OID = "4a54ca656f814117dc3e996cd0368b9b0ee405db";
+const SESSION_GUARD_OID = "cda4cc2a5457a307623537fc6bfe19d244b494da";
 /** The same file at the reviewed runner (and before the guard). */
 const SESSION_RUNNER_OID = "1e3fb47384df5ae9ba066ad354cbddf4b1ac4331";
 const PRECHECK = "data/research/prechecks/handoff";
@@ -1268,6 +1271,20 @@ describe("Watched-evidence handoff (offline integration)", () => {
       "backend/src/scripts/cpmm-lp-screen.ts",
       "backend/src/scripts/cpmm-lp-screen-components.ts",
       "backend/src/scripts/cpmm-lp-screen.test.ts",
+      "backend/src/candidate-scanner/PaperRequestSession.v4-baseline.test.ts",
+      "backend/src/candidate-scanner/PaperRequestSession.v4-baseline.test-support.ts",
+      "backend/src/candidate-scanner/__goldens__/paper-request-session-v4-baseline.json",
+      "backend/src/scripts/__goldens__/v4-s0-composition.json",
+      "backend/src/scripts/__goldens__/v4-s0-sealed-results.json",
+      "backend/src/scripts/cpmm-active-window-v4-sealed-goldens.test.ts",
+      "backend/src/candidate-scanner/PaperRequestSession.dispatch-window.test.ts",
+      "backend/src/candidate-scanner/CpmmHistoryRetrievalScheduler.ts",
+      "backend/src/candidate-scanner/CpmmHistoryRetrievalScheduler.test.ts",
+      "backend/src/scripts/cpmm-history-retrieval-evidence.ts",
+      "backend/src/scripts/cpmm-history-retrieval-evidence.test.ts",
+      "backend/src/scripts/cpmm-history-retrieval-verification.ts",
+      "backend/src/scripts/cpmm-history-retrieval-verification.test.ts",
+      "backend/src/scripts/cpmm-active-window-v5-paired.test.ts",
     ];
     // The wrapper and its sequence core are pinned (compared with the pinned commit, clean).
     expect(PIN_PATHS).toContain("scripts/paper-pilot-sequence.ps1");
@@ -1484,6 +1501,14 @@ describe("Watched-evidence handoff (offline integration)", () => {
       "backend/src/candidate-scanner/cpmm-lp-screen.ts",
       "backend/src/scripts/cpmm-lp-screen",
       "scripts/cpmm-lp-screen.ts",
+      // Near misses of the V5 foundation's additions.
+      "backend/src/candidate-scanner/CpmmHistoryRetrievalScheduler.test-support.ts",
+      "backend/src/candidate-scanner/CpmmHistoryRetrievalSchedulerExtra.ts",
+      "backend/src/scripts/cpmm-history-retrieval-verification-extra.ts",
+      "backend/src/scripts/cpmm-history-retrieval-evidence.test-support.ts",
+      "backend/src/scripts/cpmm-active-window-v5-paired.test-support.ts",
+      "backend/src/scripts/__goldens__/v5-s0-composition.json",
+      "backend/src/candidate-scanner/__goldens__/paper-request-session-v5-baseline.json",
     ]) {
       expect(pinWith(`A\t${extra}`), extra).toEqual([
         `REVIEWED_RUNNER_DEPENDENCY_CHANGED:${extra}`,

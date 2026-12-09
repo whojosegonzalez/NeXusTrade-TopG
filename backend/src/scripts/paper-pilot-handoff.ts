@@ -206,6 +206,25 @@ export const ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER = Object.freeze([
   "backend/src/scripts/cpmm-lp-screen.ts",
   "backend/src/scripts/cpmm-lp-screen-components.ts",
   "backend/src/scripts/cpmm-lp-screen.test.ts",
+  // The offline V5 foundation and its synthetic tests (docs/research-planning/
+  // cpmm-v5-history-retrieval-step8-contract.md, revision 5.3; cpmm-v5-implementation-plan.md):
+  // the V4 byte-identity goldens (S0), the request-session dispatch-window tests (S1), the history
+  // retrieval scheduler (S2, S4), the RETRIEVAL bundle and the history verifier (S5, S6) and the
+  // V4/V5 paired harness (S8). V5 live mode stays disabled.
+  "backend/src/candidate-scanner/PaperRequestSession.v4-baseline.test.ts",
+  "backend/src/candidate-scanner/PaperRequestSession.v4-baseline.test-support.ts",
+  "backend/src/candidate-scanner/__goldens__/paper-request-session-v4-baseline.json",
+  "backend/src/scripts/__goldens__/v4-s0-composition.json",
+  "backend/src/scripts/__goldens__/v4-s0-sealed-results.json",
+  "backend/src/scripts/cpmm-active-window-v4-sealed-goldens.test.ts",
+  "backend/src/candidate-scanner/PaperRequestSession.dispatch-window.test.ts",
+  "backend/src/candidate-scanner/CpmmHistoryRetrievalScheduler.ts",
+  "backend/src/candidate-scanner/CpmmHistoryRetrievalScheduler.test.ts",
+  "backend/src/scripts/cpmm-history-retrieval-evidence.ts",
+  "backend/src/scripts/cpmm-history-retrieval-evidence.test.ts",
+  "backend/src/scripts/cpmm-history-retrieval-verification.ts",
+  "backend/src/scripts/cpmm-history-retrieval-verification.test.ts",
+  "backend/src/scripts/cpmm-active-window-v5-paired.test.ts",
 ]);
 
 export interface ReviewedTreeEntry {
@@ -275,12 +294,13 @@ export const REVIEWED_TREE_MODIFICATIONS: Readonly<Record<string, ReviewedTreeEn
     ...REVIEWED_TEST_FIXTURE_MODIFICATIONS,
     // The shared request-session dispatch deadline guard (67f91e5), accepted by independent
     // review: a dispatch whose own timestamp reaches the session deadline is refused with
-    // LIFETIME_EXPIRED before budget accounting. The file stays under the runner pin; only this
-    // exact blob, as an ordinary file with mode 100644, is accepted.
+    // LIFETIME_EXPIRED before budget accounting; with the V5 S1 opt-in dispatch window
+    // (d327301), which a session without a window never consults. The file stays under the
+    // runner pin; only this exact blob, as an ordinary file with mode 100644, is accepted.
     "backend/src/candidate-scanner/PaperRequestSession.ts": Object.freeze({
       mode: "100644",
       type: "blob",
-      oid: "4a54ca656f814117dc3e996cd0368b9b0ee405db",
+      oid: "cda4cc2a5457a307623537fc6bfe19d244b494da",
     }),
   });
 /** One wait at most, never longer than the window's lower bound. */
