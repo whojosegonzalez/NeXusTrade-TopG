@@ -3572,3 +3572,21 @@ describe("T3 revision 4 A01-A05, A10: HTTPS links in provider bodies (real CLI a
     }, 300_000);
   }
 });
+
+describe("V5 CLI: live mode stays disabled (offline foundation)", () => {
+  it("--profile v5 is refused before anything is loaded, with or without --live, and for --help", async () => {
+    for (const args of [
+      [...ARGS(), "--profile", "v5", "--live"],
+      [...ARGS(), "--profile", "v5"],
+      ["--help", "--profile", "v5"],
+    ]) {
+      const h = harness({});
+      await expect(runCpmmActiveWindowCli(args, h.deps())).rejects.toThrow(
+        "--profile must be v1, v2, v3 or v4",
+      );
+      expect(h.used).toEqual({ loadEnvironment: 0, fetch: 0, ws: 0 });
+      expect(h.instances).toHaveLength(0);
+      expect(readdirSync(h.root)).toEqual([]);
+    }
+  });
+});

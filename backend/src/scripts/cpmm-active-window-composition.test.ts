@@ -109,6 +109,9 @@ import {
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL,
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4,
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4_LABEL,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V5,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V5_LABEL,
+  cpmmActiveWindowRunLimits,
   CPMM_RUGCHECK_ORIGIN,
   CPMM_SOLANA_TRACKER_ORIGIN,
   CPMM_PROVIDER_CREDENTIAL_MAX_CHARS,
@@ -129,7 +132,9 @@ import {
   type CpmmActiveWindowSourceRole,
   classifyCpmmCombinedQualification,
   type CpmmCombinedQualification,
+  cpmmActiveWindowProfileSha256,
 } from "./cpmm-active-window-result-evidence.js";
+import { CPMM_HISTORY_RETRIEVAL_PURPOSE } from "../candidate-scanner/CpmmHistoryRetrievalScheduler.js";
 
 // ---------------------------------------------------------------------------------------------
 // Fixtures (ported from the accepted run test)
@@ -5012,5 +5017,520 @@ describe("S0: V4 byte-identity goldens (V4-R3)", () => {
     }
     expect(existsSync(S0_GOLDEN)).toBe(true);
     expect(actual).toEqual(JSON.parse(readFileSync(S0_GOLDEN, "utf8")));
+  }, 300_000);
+});
+
+// ---------------------------------------------------------------------------------------------
+// V5: history retrieval in the composition (contract revision 5.3; offline, synthetic)
+// ---------------------------------------------------------------------------------------------
+
+const V5_OVER = { ...V4_OVER, limits: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V5 };
+interface HistoryScript {
+  /** Answers a history getTransaction; undefined gives the default transaction result. */
+  reply?: (sig: string, req: RpcRequest, h: Harness) => Promise<Response> | Response | undefined;
+}
+const historyResult = (req: RpcRequest, sig: string, rec?: SyntheticHistoryRecord) =>
+  new Response(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: txResult(sig, rec?.slot ?? SLOT - 50, rec?.blockTime ?? Math.floor(T0 / 1000) - 10),
+    }),
+    { status: 200 },
+  );
+/** V5: V4's providers and security, plus answers for the bootstrap page's signatures. */
+const v5 = (extra: Scenario = {}, script: SecurityScript = {}, history: HistoryScript = {}) => {
+  const page = Array.isArray(extra.bootstrapPage) ? extra.bootstrapPage : [A, OLDER];
+  const bySig = new Map(page.map((x) => [x.signature, x]));
+  const sec = securityRpc(script);
+  return {
+    ...ACTIVE,
+    provider: providerFetch(),
+    ...extra,
+    rpc: (req: RpcRequest, h: Harness) => {
+      const sig = req.params[0];
+      if (req.method === "getTransaction" && typeof sig === "string" && bySig.has(sig)) {
+        return history.reply?.(sig, req, h) ?? historyResult(req, sig, bySig.get(sig));
+      }
+      return extra.rpc?.(req, h) ?? sec(req, h);
+    },
+    over: { ...V5_OVER, ...extra.over },
+  } as Scenario;
+};
+const retrievalDirOf = (h: Harness, r: CpmmActiveWindowCompositionResult) =>
+  r.retrieval?.status === "PRESENT"
+    ? path.join(h.root, ...r.retrieval.relativeDir.split("/"))
+    : undefined;
+const verifyV5 = (
+  h: Harness,
+  r: CpmmActiveWindowCompositionResult,
+  dir = resultDir(r),
+  o: { retrievalDir?: string | null; sources?: Record<string, string> } = {},
+) => {
+  const securityDir = securityDirOf(h, r);
+  const retrievalDir =
+    o.retrievalDir === undefined ? retrievalDirOf(h, r) : (o.retrievalDir ?? undefined);
+  return verifyCpmmActiveWindowResultWithSecurity(dir, {
+    sources: o.sources ?? sourcesOf(h, r),
+    analysisSecrets: ANALYSIS,
+    ...(securityDir === undefined ? {} : { securityDir }),
+    ...(retrievalDir === undefined ? {} : { retrievalDir }),
+  });
+};
+const payloadOf = (text: string) => ({
+  originalBytes: Buffer.byteLength(text),
+  originalSha256: sha(text),
+  storedEncoding: "utf8",
+  stored: text,
+  storedSha256: sha(text),
+  payloadRedacted: false,
+  redactions: 0,
+  withheldReason: null,
+});
+describe("V5: history retrieval in the composition (contract revision 5.3)", () => {
+  beforeAll(async () => {
+    const [pda] = await PublicKey.findProgramAddress(
+      [Buffer.from(CPMM_LP_MINT_SEED_PINNED), new PublicKey(FIXTURE_CPMM_POOL_ADDRESS).toBytes()],
+      new PublicKey(RAYDIUM_CPMM_PROGRAM_ID),
+    );
+    LP_MINT = pda.toBase58();
+  });
+  const f = CPMM_ACTIVE_WINDOW_RESULT_FILES;
+  const V5 = PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V5;
+  const PAGE = new Set([A.signature, OLDER.signature]);
+  const historyCallsOf = (h: Harness, sigs: ReadonlySet<string> = PAGE) =>
+    h.calls.filter((c) => c.method === "getTransaction" && sigs.has(c.params[0] as string));
+  const trackerCallsOf = (h: Harness, sigs: ReadonlySet<string> = PAGE) =>
+    h.calls.filter((c) => c.method === "getTransaction" && !sigs.has(c.params[0] as string));
+  /**
+   * A copy of the RETRIEVAL bundle with edited exchange documents (and optionally the scheduler
+   * record), consistently resealed, with the result's manifest and lifecycle rebound to it.
+   */
+  const forgeRetrieval = (
+    h: Harness,
+    r: CpmmActiveWindowCompositionResult,
+    edit: (docs: Doc[]) => Doc[],
+    scheduler?: (d: Doc) => void,
+  ) => {
+    const src = retrievalDirOf(h, r)!;
+    const dir = path.join(freshRoot(), path.basename(src));
+    cpSync(src, dir, { recursive: true });
+    const write = (rel: string, doc: unknown) => {
+      const t = `${JSON.stringify(doc, null, 2)}\n`;
+      writeFileSync(path.join(dir, ...rel.split("/")), t);
+      return t;
+    };
+    const mf = readJson(dir, "retrieval-manifest.json");
+    const docs = (mf.exchanges as Doc[]).map((x) => readJson(dir, x.path as string));
+    for (const x of mf.exchanges as Doc[]) rmSync(path.join(dir, ...(x.path as string).split("/")));
+    if (scheduler !== undefined) {
+      const s = readJson(dir, "history-scheduler.json");
+      scheduler(s);
+      write("history-scheduler.json", s);
+    }
+    const schedText = readFileSync(path.join(dir, "history-scheduler.json"), "utf8");
+    const files: Doc[] = [
+      {
+        path: "history-scheduler.json",
+        bytes: Buffer.byteLength(schedText),
+        sha256: sha(schedText),
+      },
+    ];
+    const index: Doc[] = [];
+    mkdirSync(path.join(dir, "exchanges"), { recursive: true });
+    for (const d of edit(docs)) {
+      const p = `exchanges/${String(d.seq).padStart(6, "0")}.json`;
+      const t = write(p, d);
+      files.push({ path: p, bytes: Buffer.byteLength(t), sha256: sha(t) });
+      index.push({ seq: d.seq, path: p });
+    }
+    mf.exchanges = index;
+    mf.files = files;
+    const digest = sha(write("retrieval-manifest.json", mf));
+    const once = tamper(resultDir(r), f.manifest, (m) => {
+      m.retrieval.manifestSha256 = digest;
+      m.retrieval.schedulerRecordSha256 = sha(schedText);
+      m.profile.schedulerRecordSha256 = sha(schedText);
+    });
+    const twice = tamper(once, f.lifecycle, (l) => {
+      l.history.role.manifestSha256 = digest;
+      l.history.role.schedulerRecordSha256 = sha(schedText);
+    });
+    return { resultDir: twice, retrievalDir: dir };
+  };
+
+  let present: { h: Harness; r: CpmmActiveWindowCompositionResult };
+  let pair: { h: Harness; r: CpmmActiveWindowCompositionResult };
+  beforeAll(async () => {
+    present = await compose(v5());
+    pair = await compose(v4());
+  }, 300_000);
+
+  it("V5-P01: V5 is V4 plus the history member; the run core gets V4's exact limits", () => {
+    const { history, ...rest } = V5;
+    expect(rest).toEqual(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4);
+    expect(history).toEqual({
+      maxDispatches: 8,
+      selectionLookbackMs: 240_000,
+      requestTimeoutMs: 5_000,
+      dispatchEndBeforeEnumerationMs: 20_000,
+      close: "AT_ENUMERATION_START",
+      maxOutstanding: 1,
+      selectOnlyWhenTrackerIdle: true,
+      skipWithUsableTrackerEvidence: true,
+      retryCompletedTrackerFailures: true,
+      revisitSkipped: false,
+      returnUnusedToTracker: false,
+      purpose: CPMM_HISTORY_RETRIEVAL_PURPOSE,
+    });
+    expect(Object.isFrozen(V5.history)).toBe(true);
+    expect(cpmmActiveWindowRunLimits(V5)).toEqual(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4);
+    expect(cpmmActiveWindowRunLimits(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4)).toBe(
+      PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4,
+    );
+    expect(checkCpmmActiveWindowProfile(V5, true, true, true)).toEqual([]);
+    const changed = { ...V5, history: { ...V5.history, maxDispatches: 22 } };
+    expect(checkCpmmActiveWindowProfile(changed, true, true, true)).toContain(
+      "PROFILE_INSUFFICIENT:HISTORY",
+    );
+    const margin = { ...V5, history: { ...V5.history, dispatchEndBeforeEnumerationMs: 4_999 } };
+    expect(checkCpmmActiveWindowProfile(margin, true, true, true)).toContain(
+      "PROFILE_INSUFFICIENT:HISTORY",
+    );
+    // V4's digest is not V5's: a V4 result can never be read as V5.
+    expect(cpmmActiveWindowProfileSha256(V5)).not.toBe(
+      cpmmActiveWindowProfileSha256(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4),
+    );
+  });
+
+  it("V5 setup: V5 requires security retrieval and the provider credential; a changed history constant is not V5", async () => {
+    const refused = async (s: Scenario) => {
+      const { h, r } = await compose(s);
+      expect(r.outcome).toBe("SETUP_REFUSED");
+      expect(h.calls).toHaveLength(0);
+      expect(h.providerCalls).toHaveLength(0);
+      expect(h.instances).toHaveLength(0);
+      return r.firstFailure?.code;
+    };
+    expect(
+      await refused({
+        ...ACTIVE,
+        over: { limits: V5, windowSemantics: CPMM_WINDOW_SCOPED_FAILURES },
+      }),
+    ).toBe("PROFILE_V5_REQUIRES_SECURITY_RETRIEVAL");
+    const { providerCredentials: _pc, ...noKey } = V5_OVER;
+    void _pc;
+    expect(await refused({ ...ACTIVE, over: noKey })).toBe(
+      "PROFILE_V5_REQUIRES_PROVIDER_CREDENTIAL",
+    );
+    // A history constant changed (digest no longer V5's) is refused before anything opens.
+    expect(
+      await refused(
+        v5({
+          over: {
+            ...V5_OVER,
+            limits: { ...V5, history: { ...V5.history, requestTimeoutMs: 4_000 } },
+          } as never,
+        }),
+      ),
+    ).toBeTypeOf("string");
+  }, 300_000);
+
+  it("V5-T19/V5-T31 (security PRESENT): version 5 with the binding; the inherited V4 provider and Q checks pass; history AVAILABLE and bound one-for-one", async () => {
+    const { h, r } = present;
+    expect(r.outcome).toBe("DECIDED_PAPER_FLOW_ELIGIBLE");
+    expect(r.outcome).toBe(pair.r.outcome);
+    expect(r.security?.status).toBe("PRESENT");
+    expect(r.retrieval?.status).toBe("PRESENT");
+    const m = readJson(resultDir(r), f.manifest);
+    expect(m.version).toBe(5);
+    expect(m.profile).toEqual({
+      label: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V5_LABEL,
+      profileSha256: cpmmActiveWindowProfileSha256(V5),
+      schedulerRecordSha256: (r.retrieval as Doc).schedulerRecordSha256,
+    });
+    expect(m.retrieval).toEqual(r.retrieval);
+    const lc = lifecycleOf(r);
+    expect(lc.profile.label).toBe(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V5_LABEL);
+    expect(lc.profile.limits).toEqual(V5);
+    expect(lc.history).toMatchObject({ H: 2, trackerCapacity: 20 });
+    const state = (r.decision as Doc).state as Doc;
+    expect(state.version).toBe(3);
+    expect(state.history).toMatchObject({ H: 2, dispatched: 2, complete: 2, inFlight: 0 });
+    const v = await verifyV5(h, r);
+    expect(v).toMatchObject({ status: "VERIFIED", codes: [], outcome: r.outcome });
+    // The inherited V4 provider and qualification checks, bound to V5's label and limits.
+    expect(v.security).toMatchObject({ status: "VERIFIED", findings: [] });
+    const q = v.qualification!;
+    const q4 = (await verifyV3(pair.h, pair.r)).qualification!;
+    expect(q.status).toBe("QUALIFIED");
+    expect(q.reasons).toEqual([]);
+    expect(q.projection!.result.manifestVersion).toBe(5);
+    expect({ ...q.gate11Inputs!, decisionTimeMs: 0 }).toEqual({
+      ...q4.gate11Inputs!,
+      decisionTimeMs: 0,
+    });
+    // History: AVAILABLE, bound, two retrievals, attribution not established.
+    const hv = v.history!;
+    expect(hv.findings).toEqual([]);
+    expect(hv.coverage).toBe("AVAILABLE");
+    expect(hv.ledgerBinding).toEqual({ status: "BOUND", historyEntries: 2, bundleEntries: 2 });
+    expect(hv.derived).toMatchObject({ H: 2, trackerCapacity: 20, transitions: "COMPLETE" });
+    expect(hv.dispositions.map((d) => [d.signature, d.disposition])).toEqual([
+      [A.signature, "RETRIEVED"],
+      [OLDER.signature, "RETRIEVED"],
+    ]);
+    expect(Object.values(hv.attribution).every((x) => x === "NOT_ESTABLISHED")).toBe(true);
+    // The composition's own after-seal verification carries the same history report.
+    expect((r.resultBundle!.verification as typeof v).history).toEqual(hv);
+    // History stays out of the one-minute reconciliation: the synchronous verifier (which reads
+    // no retrieval bundle) recomputes the same section.
+    expect(verifyResult(h, r).recomputed).toEqual(v.recomputed);
+    // The 22-retrieval ceiling: history 2, the tracker at most 22 − 2.
+    expect(historyCallsOf(h)).toHaveLength(2);
+    expect(trackerCallsOf(h).length).toBeLessThanOrEqual(20);
+    // History dispatched inside [tAck, E − 20 s).
+    const tAck = h.ackAt!;
+    for (const c of historyCallsOf(h)) {
+      expect(c.at).toBeGreaterThanOrEqual(tAck);
+      expect(c.at).toBeLessThan(tAck + E_REL - 20_000);
+    }
+  }, 300_000);
+
+  it("V5-T31 (security ABSENT, the run stopped before security): the binding is present and verified; the flow result verifies", async () => {
+    const { h, r } = await compose(
+      v5({
+        over: {
+          ...V5_OVER,
+          testSeams: { holdSecurityRequest: (c: string) => c === "MINT_ACCOUNT" },
+        } as never,
+      }),
+    );
+    expect(r.security?.status).toBe("ABSENT");
+    const m = readJson(resultDir(r), f.manifest);
+    expect(m.version).toBe(5);
+    expect(m.profile.label).toBe(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V5_LABEL);
+    expect(m.profile.profileSha256).toBe(cpmmActiveWindowProfileSha256(V5));
+    const v = await verifyV5(h, r);
+    expect(v).toMatchObject({ status: "VERIFIED", codes: [], outcome: r.outcome });
+    expect(v.security).toMatchObject({
+      status: "ABSENT",
+      findings: ["SECURITY_CALL_UNRESOLVED:MINT_ACCOUNT"],
+    });
+    expect(v.qualification!.status).not.toBe("QUALIFIED");
+    expect(v.history!.findings).toEqual([]);
+    expect(v.history!.coverage).toBe("AVAILABLE");
+    // A wrong lifecycle label still fails the inherited profile binding with the role absent.
+    const forged = tamper(resultDir(r), f.lifecycle, (l) => {
+      l.profile.label = PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4_LABEL;
+    });
+    const out = await verifyV5(h, r, forged);
+    expect(out.codes).toEqual(["SECURITY_ROLE:PROFILE_LABEL"]);
+    expect(out.history!.findings).toContain("PROFILE_LABEL");
+    expect(out.recomputed).toEqual(v.recomputed);
+  }, 300_000);
+
+  it("V5-T32: binding mismatches are history findings; a version 4 result carrying history fails", async () => {
+    const { h, r } = present;
+    const control = await verifyV5(h, r);
+    const findingsOf = async (edit: (m: Doc) => void) => {
+      const out = await verifyV5(h, r, tamper(resultDir(r), f.manifest, edit));
+      // Report-only: the status, codes, recomputed section and Q are unchanged.
+      expect(out.status).toBe(control.status);
+      expect(out.codes).toEqual(control.codes);
+      expect(out.recomputed).toEqual(control.recomputed);
+      expect(out.qualification!.status).toBe(control.qualification!.status);
+      expect(out.history!.coverage).toBe("REFUSED");
+      return out.history!.findings;
+    };
+    // With security PRESENT, the V4 label also differs from the security role's V5 label.
+    expect(
+      await findingsOf(
+        (m) => (m.profile.label = PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4_LABEL),
+      ),
+    ).toEqual(["PROFILE_BINDING_MISMATCH", "PROFILE_LABEL"]);
+    expect(await findingsOf((m) => (m.profile.profileSha256 = "0".repeat(64)))).toEqual([
+      "PROFILE_BINDING_MISMATCH",
+    ]);
+    expect(await findingsOf((m) => (m.profile.schedulerRecordSha256 = "0".repeat(64)))).toEqual([
+      "HISTORY_SCHEDULER_EVIDENCE_MISSING",
+    ]);
+    // A version 4 result read with a retrieval bundle: the history evidence is out of place.
+    const v4 = await verifyV5(pair.h, pair.r, resultDir(pair.r), {
+      retrievalDir: retrievalDirOf(h, r)!,
+    });
+    expect(v4.status).toBe("SOURCE_FAILED");
+    expect(v4.codes).toContain("HISTORY_EVIDENCE_IN_V4_BUNDLE");
+    expect("history" in v4).toBe(false);
+  }, 300_000);
+
+  it("R1–R5 (V5-T54–V5-T57): the RETRIEVAL bundle binds one-for-one to the verified observation ledger", async () => {
+    const { h, r } = present;
+    const control = await verifyV5(h, r);
+    const [first, second] = control.history!.dispositions.map((d) => d.seq as number);
+    const check = async (x: { resultDir: string; retrievalDir: string }) => {
+      const out = await verifyV5(h, r, x.resultDir, { retrievalDir: x.retrievalDir });
+      expect(out.status).toBe(control.status);
+      expect(out.codes).toEqual(control.codes);
+      expect(out.recomputed).toEqual(control.recomputed);
+      expect(out.qualification!.status).toBe(control.qualification!.status);
+      return out.history!;
+    };
+    // A consistent reseal with nothing changed binds.
+    expect((await check(forgeRetrieval(h, r, (d) => d))).findings).toEqual([]);
+    // R1: an entry of L without its bundle entry.
+    const r1 = await check(forgeRetrieval(h, r, (d) => d.filter((x) => x.seq !== second)));
+    expect(r1.findings).toEqual([`RETRIEVAL_LEDGER_ENTRY_MISSING:${second}`]);
+    expect(r1.coverage).toBe("REFUSED");
+    expect(r1.ledgerBinding.status).toBe("FINDINGS");
+    // R2: a bundle entry with no entry of L.
+    const r2 = await check(
+      forgeRetrieval(h, r, (d) => [...d, { ...structuredClone(d[0]!), seq: 9_999 }]),
+    );
+    expect(r2.findings).toEqual(["RETRIEVAL_LEDGER_ENTRY_EXTRA:9999"]);
+    // R3: an altered field, an altered request body, a swapped transaction signature.
+    const r3a = await check(
+      forgeRetrieval(h, r, (d) => {
+        d[0]!.entry.dispatchedAtMs += 1;
+        return d;
+      }),
+    );
+    expect(r3a.findings).toEqual([`RETRIEVAL_LEDGER_ENTRY_ALTERED:${first}:dispatchedAtMs`]);
+    const r3b = await check(
+      forgeRetrieval(h, r, (d) => {
+        d[0]!.requestBody = payloadOf('{"jsonrpc":"2.0","id":1,"method":"getTransaction"}');
+        return d;
+      }),
+    );
+    expect(r3b.findings).toEqual([`RETRIEVAL_LEDGER_ENTRY_ALTERED:${first}:requestBody`]);
+    const r3c = await check(
+      forgeRetrieval(h, r, (d) => {
+        const body = JSON.parse(d[1]!.body.stored as string) as Doc;
+        body.result.transaction.signatures[0] = A.signature;
+        d[1]!.body = payloadOf(JSON.stringify(body));
+        return d;
+      }),
+    );
+    expect(r3c.findings).toEqual([`RETRIEVAL_LEDGER_ENTRY_ALTERED:${second}:responseIdentity`]);
+    expect(r3c.dispositions.map((x) => x.disposition)).toEqual(["RETRIEVED", "EVIDENCE_INVALID"]);
+    // R4: the bundle not supplied; a file altered without resealing.
+    const missing = await verifyV5(h, r, resultDir(r), { retrievalDir: null });
+    expect(missing.history!.findings).toContain("RETRIEVAL_BUNDLE_MISSING");
+    const altered = forgeRetrieval(h, r, (d) => d);
+    writeFileSync(path.join(altered.retrievalDir, "history-scheduler.json"), "{}\n");
+    const r4 = await check(altered);
+    expect(r4.findings).toContain("RETRIEVAL_BUNDLE_DIGEST_MISMATCH");
+    // R5 (revision 5.3): an unavailable verified observation ledger is unavailable coverage, with
+    // no ledger-binding finding.
+    const { observation: _obs, ...withoutObservation } = sourcesOf(h, r);
+    void _obs;
+    const r5 = await verifyV5(h, r, resultDir(r), { sources: withoutObservation });
+    expect(r5.history!.coverage).toBe("UNAVAILABLE");
+    expect(r5.history!.unavailable).toContain("RETRIEVAL_LEDGER_UNAVAILABLE");
+    expect(r5.history!.findings.filter((x) => x.startsWith("RETRIEVAL_"))).toEqual([]);
+    expect(r5.history!.ledgerBinding).toEqual({
+      status: "UNAVAILABLE",
+      historyEntries: null,
+      bundleEntries: null,
+    });
+  }, 300_000);
+
+  it("R3 (revision 5.3): complete HTTP errors, RPC errors and null results keep their own dispositions", async () => {
+    const errors = await compose(
+      v5(
+        {},
+        {},
+        {
+          reply: (sig, req) =>
+            sig === A.signature
+              ? new Response("busy", { status: 503 })
+              : new Response(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: req.id,
+                    error: { code: -32000, message: "x" },
+                  }),
+                  { status: 200 },
+                ),
+        },
+      ),
+    );
+    const e = (await verifyV5(errors.h, errors.r)).history!;
+    expect(e.findings).toEqual([]);
+    expect(e.coverage).toBe("AVAILABLE");
+    expect(e.dispositions.map((d) => d.disposition)).toEqual(["HTTP_ERROR", "RPC_ERROR"]);
+    const nulls = await compose(
+      v5(
+        {},
+        {},
+        {
+          reply: (_sig, req) =>
+            new Response(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: null }), {
+              status: 200,
+            }),
+        },
+      ),
+    );
+    const n = (await verifyV5(nulls.h, nulls.r)).history!;
+    expect(n.findings).toEqual([]);
+    expect(n.dispositions.map((d) => d.disposition)).toEqual(["NOT_FOUND", "NOT_FOUND"]);
+    // A provider transaction for another signature is not a retrieval of the requested one.
+    const wrong = await compose(
+      v5(
+        {},
+        {},
+        {
+          reply: (sig, req) =>
+            sig === OLDER.signature ? historyResult(req, A.signature) : undefined,
+        },
+      ),
+    );
+    const w = (await verifyV5(wrong.h, wrong.r)).history!;
+    const seq = w.dispositions[1]!.seq as number;
+    expect(w.findings).toEqual([`RETRIEVAL_LEDGER_ENTRY_ALTERED:${seq}:responseIdentity`]);
+    expect(w.dispositions.map((d) => d.disposition)).toEqual(["RETRIEVED", "EVIDENCE_INVALID"]);
+  }, 300_000);
+
+  it("revision 5.3: a verified ledger with zero history entries is AVAILABLE (H 0; the tracker keeps 22)", async () => {
+    const failed = { err: FAILED_ERR };
+    const { h, r } = await compose(
+      v5({
+        bootstrapPage: [
+          { ...A, ...failed },
+          { ...OLDER, ...failed },
+        ],
+      }),
+    );
+    expect(historyCallsOf(h)).toHaveLength(0);
+    expect(lifecycleOf(r).history).toMatchObject({ H: 0, trackerCapacity: 22 });
+    const v = await verifyV5(h, r);
+    expect(v.status).toBe("VERIFIED");
+    const hv = v.history!;
+    expect(hv.findings).toEqual([]);
+    expect(hv.coverage).toBe("AVAILABLE");
+    expect(hv.ledgerBinding).toEqual({ status: "BOUND", historyEntries: 0, bundleEntries: 0 });
+    expect(hv.dispositions).toEqual([]);
+    expect(hv.derived.H).toBe(0);
+  }, 300_000);
+
+  it("the 22-retrieval ceiling: with H 8 the tracker is capped at 14; together never more than 22", async () => {
+    const extra = Array.from({ length: 10 }, (_, i) => ({
+      signature: syntheticSignature(300 + i),
+      slot: SLOT - 55 - i,
+      blockTime: Math.floor(T0 / 1000) - 12 - i,
+    }));
+    const page = [A, ...extra, OLDER];
+    const sigs = new Set(page.map((x) => x.signature));
+    const arrivals = Array.from({ length: 18 }, (_, i) => ({ n: 1 + i, at: 1_000 + i * 2_600 }));
+    const { h, r } = await compose(v5({ bootstrapPage: page, arrivals }));
+    expect(lifecycleOf(r).history).toMatchObject({ H: 8, trackerCapacity: 14 });
+    const history = historyCallsOf(h, sigs);
+    const tracker = trackerCallsOf(h, sigs);
+    expect(history.length).toBeLessThanOrEqual(8);
+    expect(tracker.length).toBeLessThanOrEqual(14);
+    expect(history.length + tracker.length).toBeLessThanOrEqual(22);
+    const v = await verifyV5(h, r);
+    expect(v.history!.findings.filter((x) => x === "TRACKER_CAPACITY_EXCEEDED")).toEqual([]);
+    expect(v.history!.derived).toMatchObject({ H: 8, trackerCapacity: 14 });
   }, 300_000);
 });

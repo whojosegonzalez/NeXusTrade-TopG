@@ -35,6 +35,19 @@ import type {
 } from "../candidate-scanner/PaperRequestSession.js";
 import { CPMM_WINDOW_SCOPED_FAILURES } from "../candidate-scanner/CpmmWindowPlacement.js";
 import {
+  CPMM_HISTORY_RETRIEVAL_LIMIT_KEYS,
+  CPMM_HISTORY_RETRIEVAL_PURPOSE,
+  CpmmHistoryRetrievalScheduler,
+  cpmmHistoryRetrievalSet,
+  type CpmmHistoryRetrievalLimits,
+  type CpmmHistorySchedulerCounters,
+} from "../candidate-scanner/CpmmHistoryRetrievalScheduler.js";
+import {
+  CPMM_HISTORY_RETRIEVAL_ROOT_SEGMENTS,
+  sealCpmmHistoryRetrievalEvidence,
+} from "./cpmm-history-retrieval-evidence.js";
+import { analyzePoolActivityResponse } from "./cpmm-pool-activity-check.js";
+import {
   CPMM_HISTORY_COMPONENT_VERSION_KEYS,
   CPMM_HISTORY_EVIDENCE_ROOT_SEGMENTS,
   sealCpmmHistoryEvidence,
@@ -55,6 +68,7 @@ import {
 } from "./cpmm-security-evidence.js";
 import {
   CPMM_RUN_REVIEWED_PROVIDER_LANES,
+  CPMM_RUN_TRANSACTION_REQUEST,
   runCpmmPoolObservation,
   type CpmmObservationRunLimits,
   type CpmmObservationRunOptions,
@@ -80,6 +94,7 @@ import {
   type CpmmActiveWindowHistoryRole,
   type CpmmActiveWindowOutcome,
   type CpmmActiveWindowResultVerification,
+  type CpmmActiveWindowRetrievalRole,
   type CpmmActiveWindowSecurityRole,
   type CpmmActiveWindowSourceRole,
   type CpmmActiveWindowVerifiedSection,
@@ -188,6 +203,81 @@ export const PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4: CpmmObservationRunLi
 });
 
 /**
+ * V5 (contract docs/research-planning/cpmm-v5-history-retrieval-step8-contract.md §9, revision
+ * 5.2): V4's limits plus one member, `history`, which holds every history constant. Offline
+ * planning only: `--profile v5 --live` is refused (IR-5). The run core receives the limits without
+ * `history`, which are V4's exactly (IR-4).
+ */
+export const PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V5_LABEL =
+  "PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V5" as const;
+export type CpmmActiveWindowV5Limits = CpmmObservationRunLimits & {
+  readonly history: CpmmHistoryRetrievalLimits;
+};
+export const PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V5: CpmmActiveWindowV5Limits = deepFreeze({
+  ...PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4,
+  history: {
+    maxDispatches: 8,
+    selectionLookbackMs: 240_000,
+    requestTimeoutMs: 5_000,
+    dispatchEndBeforeEnumerationMs: 20_000,
+    close: "AT_ENUMERATION_START",
+    maxOutstanding: 1,
+    selectOnlyWhenTrackerIdle: true,
+    skipWithUsableTrackerEvidence: true,
+    retryCompletedTrackerFailures: true,
+    revisitSkipped: false,
+    returnUnusedToTracker: false,
+    purpose: CPMM_HISTORY_RETRIEVAL_PURPOSE,
+  },
+});
+
+/** IR-4: the limits the run core receives (every member but `history`). */
+export function cpmmActiveWindowRunLimits(
+  limits: CpmmObservationRunLimits,
+): CpmmObservationRunLimits {
+  if (!("history" in limits)) return limits;
+  const { history: _history, ...rest } = limits as CpmmActiveWindowV5Limits;
+  void _history;
+  return rest;
+}
+
+/** V5 only (S3): the history member's own relations; empty when they hold. */
+function historyProfileCodes(l: CpmmObservationRunLimits): string[] {
+  const h = (l as { history?: unknown }).history;
+  const C = CPMM_ACTIVE_WINDOW_CONSTANTS;
+  const keys: readonly string[] = CPMM_HISTORY_RETRIEVAL_LIMIT_KEYS;
+  if (
+    typeof h !== "object" ||
+    h === null ||
+    Object.keys(h).length !== keys.length ||
+    !keys.every((k) => Object.prototype.hasOwnProperty.call(h, k))
+  ) {
+    return ["PROFILE_INSUFFICIENT:HISTORY"];
+  }
+  const x = h as Record<string, unknown>;
+  const int = (v: unknown, min: number) =>
+    typeof v === "number" && Number.isSafeInteger(v) && v >= min;
+  const ok =
+    int(x.maxDispatches, 1) &&
+    (x.maxDispatches as number) <= l.adapter.maxTrackedSignatures - 1 &&
+    int(x.selectionLookbackMs, 1) &&
+    int(x.requestTimeoutMs, 1) &&
+    int(x.dispatchEndBeforeEnumerationMs, 0) &&
+    (x.dispatchEndBeforeEnumerationMs as number) >= (x.requestTimeoutMs as number) &&
+    // A non-empty dispatch window: historyDispatchEnd = E − margin must be after tAck.
+    (x.dispatchEndBeforeEnumerationMs as number) < C.windowMs + C.warmUpMarginMs &&
+    x.close === "AT_ENUMERATION_START" &&
+    x.maxOutstanding === 1 &&
+    x.selectOnlyWhenTrackerIdle === true &&
+    x.skipWithUsableTrackerEvidence === true &&
+    x.retryCompletedTrackerFailures === true &&
+    x.revisitSkipped === false &&
+    x.returnUnusedToTracker === false &&
+    x.purpose === CPMM_HISTORY_RETRIEVAL_PURPOSE;
+  return ok ? [] : ["PROFILE_INSUFFICIENT:HISTORY"];
+}
+
+/**
  * T3 §4.3: the reviewed provider origins and paths. Defined here, not imported from the bundler
  * capture tool (which imports the environment loader); a test checks the Solana Tracker origin
  * equals `SOLANA_TRACKER_DATA_API_BASE_URL`. No caller-supplied base URL exists.
@@ -235,6 +325,7 @@ export function checkCpmmActiveWindowProfile(
   limits: unknown,
   security = false,
   providers = false,
+  history = false,
 ): string[] {
   try {
     const l = limits as CpmmObservationRunLimits;
@@ -296,6 +387,7 @@ export function checkCpmmActiveWindowProfile(
         codes.push("PROFILE_INSUFFICIENT:PROVIDER_LANES");
       }
     }
+    if (history) codes.push(...historyProfileCodes(l));
     return codes;
   } catch {
     return ["LIMITS_INVALID"];
@@ -342,6 +434,21 @@ export type CpmmActiveWindowDecisionState = DecisionStateFields &
           readonly transitionsTruncatedAtDecision: boolean;
           readonly transitionPrefixAsOfDecision: readonly CpmmOwnerQueueTransition[];
         };
+      }
+    | {
+        /** V5 only (IR-6): version 2's owner queue plus the history counters at `D`. */
+        readonly version: 3;
+        readonly ownerQueue: {
+          readonly outstandingAtDecision: number;
+          readonly queuedAtDecision: number;
+          readonly enqueuedAsOfDecision: number;
+          readonly directStartsAsOfDecision: number;
+          readonly dequeuedAsOfDecision: number;
+          readonly lastTransitionSeqAsOfDecision: number;
+          readonly transitionsTruncatedAtDecision: boolean;
+          readonly transitionPrefixAsOfDecision: readonly CpmmOwnerQueueTransition[];
+        };
+        readonly history: CpmmHistorySchedulerCounters | null;
       }
   );
 
@@ -412,6 +519,8 @@ export interface CpmmActiveWindowCompositionResult {
   readonly nonCertifications: typeof CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS;
   /** V3 only: the security role recorded in the result (Stage 4c §9.1). */
   readonly security?: CpmmActiveWindowSecurityRole;
+  /** V5 only: the `RETRIEVAL` role recorded in the result (contract §9). */
+  readonly retrieval?: CpmmActiveWindowRetrievalRole;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -659,20 +768,44 @@ export async function runCpmmActiveWindowComposition(
       return false;
     }
   })();
+  // V5 (contract §9): recognized by the profile digest, which covers `history`.
+  const isV5Limits = ((): boolean => {
+    try {
+      return (
+        cpmmActiveWindowProfileSha256(runFields.limits) ===
+        cpmmActiveWindowProfileSha256(PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V5)
+      );
+    } catch {
+      return false;
+    }
+  })();
+  const historyEnabled = isV5Limits;
+  const providerProfile = isV4Limits || isV5Limits;
   const securityEnabled = securityVersions !== null;
-  if (providerCredentials !== undefined && !isV4Limits) {
+  if (providerCredentials !== undefined && !providerProfile) {
     return setup("PROVIDER_CREDENTIAL_REQUIRES_PROFILE_V4");
   }
-  if (securityEnabled && !isV3Limits && !isV4Limits) return setup("SECURITY_REQUIRES_PROFILE_V3");
+  if (securityEnabled && !isV3Limits && !providerProfile) {
+    return setup("SECURITY_REQUIRES_PROFILE_V3");
+  }
   if (securityEnabled && windowSemantics !== CPMM_WINDOW_SCOPED_FAILURES) {
     return setup("SECURITY_REQUIRES_WINDOW_SEMANTICS");
   }
   if (!securityEnabled && isV3Limits) return setup("PROFILE_V3_REQUIRES_SECURITY_RETRIEVAL");
   if (!securityEnabled && isV4Limits) return setup("PROFILE_V4_REQUIRES_SECURITY_RETRIEVAL");
+  if (!securityEnabled && isV5Limits) return setup("PROFILE_V5_REQUIRES_SECURITY_RETRIEVAL");
   if (isV4Limits && providerCredentials === undefined) {
     return setup("PROFILE_V4_REQUIRES_PROVIDER_CREDENTIAL");
   }
-  const profileCodes = checkCpmmActiveWindowProfile(runFields.limits, securityEnabled, isV4Limits);
+  if (isV5Limits && providerCredentials === undefined) {
+    return setup("PROFILE_V5_REQUIRES_PROVIDER_CREDENTIAL");
+  }
+  const profileCodes = checkCpmmActiveWindowProfile(
+    runFields.limits,
+    securityEnabled,
+    providerProfile,
+    historyEnabled,
+  );
   if (profileCodes.length > 0) return setup(profileCodes.join(","));
   const projectRoot = runFields.projectRoot;
   const runId = runFields.runId;
@@ -703,7 +836,7 @@ export async function runCpmmActiveWindowComposition(
     readonly RUGCHECK: { readonly url: string; readonly headers: Readonly<Record<string, string>> };
     readonly BUNDLER: { readonly url: string; readonly headers: Readonly<Record<string, string>> };
   } | null = null;
-  if (isV4Limits) {
+  if (providerProfile) {
     const mint = String(target.candidateMint);
     const checked = (component: "RUGCHECK" | "BUNDLER", origin: string): string | null => {
       try {
@@ -765,6 +898,7 @@ export async function runCpmmActiveWindowComposition(
   const bootstrapId = `${runId}-bootstrap`;
   const enumerationId = `${runId}-enumeration`;
   const securityId = `${runId}-security`;
+  const retrievalId = `${runId}-retrieval`;
   for (const [name, dir] of [
     ["BOOTSTRAP", path.join(projectRoot, ...CPMM_HISTORY_EVIDENCE_ROOT_SEGMENTS, bootstrapId)],
     ["ENUMERATION", path.join(projectRoot, ...CPMM_HISTORY_EVIDENCE_ROOT_SEGMENTS, enumerationId)],
@@ -772,6 +906,14 @@ export async function runCpmmActiveWindowComposition(
     ...(securityEnabled
       ? ([
           ["SECURITY", path.join(projectRoot, ...CPMM_SECURITY_EVIDENCE_ROOT_SEGMENTS, securityId)],
+        ] as const)
+      : []),
+    ...(historyEnabled
+      ? ([
+          [
+            "RETRIEVAL",
+            path.join(projectRoot, ...CPMM_HISTORY_RETRIEVAL_ROOT_SEGMENTS, retrievalId),
+          ],
         ] as const)
       : []),
   ] as const) {
@@ -797,6 +939,9 @@ export async function runCpmmActiveWindowComposition(
     enumerationStartMs: null as number | null,
     linked: [] as CpmmActiveWindowHistoryRole[],
     sealHookReturned: false,
+    /** V5 only: built once the bootstrap anchors (contract §3). */
+    scheduler: null as CpmmHistoryRetrievalScheduler | null,
+    schedulerNotBuilt: null as string | null,
   };
 
   const track = (op: Operation, p: Promise<CpmmHistoryOperationResult>): void => {
@@ -1016,13 +1161,28 @@ export async function runCpmmActiveWindowComposition(
         sec.lpNotRequested = "LP_MINT_DERIVATION_FAILED";
       }
       // One registered observer: the collector first, then the security capture, always both.
-      ctx.registerExchangeObserver((e) => {
-        try {
-          collector.onExchangeComplete(e);
-        } finally {
-          securityObserve(e);
-        }
-      });
+      // V5: then the history scheduler, each step wrapped so one throw cannot skip the next.
+      ctx.registerExchangeObserver(
+        historyEnabled
+          ? (e) => {
+              try {
+                collector.onExchangeComplete(e);
+              } finally {
+                try {
+                  securityObserve(e);
+                } finally {
+                  st.scheduler?.observe(e);
+                }
+              }
+            }
+          : (e) => {
+              try {
+                collector.onExchangeComplete(e);
+              } finally {
+                securityObserve(e);
+              }
+            },
+      );
     } else {
       // Registered before the first history dispatch; the collector claims only its own seqs.
       ctx.registerExchangeObserver(collector.onExchangeComplete);
@@ -1036,6 +1196,32 @@ export async function runCpmmActiveWindowComposition(
       r.bootstrap?.outcome === "BOOTSTRAP_ANCHOR" &&
       a !== null &&
       a.source === "BOOTSTRAP_PAGE";
+    // V5 (contract §3): the history set and `H` from the anchored bootstrap page, before the
+    // subscription and before the adapter exists (S2).
+    if (historyEnabled && st.anchored && a !== null && a.source === "BOOTSTRAP_PAGE") {
+      const x = r.exchanges.find((e) => e.entry.seq === a.bootstrapSeq);
+      const completedAtMs = r.bootstrap?.completedAtMs ?? null;
+      const page =
+        x === undefined || x.body === null || !isInt(x.entry.jsonRpcId)
+          ? null
+          : analyzePoolActivityResponse(x.body, x.entry.jsonRpcId);
+      if (page === null || page.kind !== "PAGE" || !isInt(completedAtMs)) {
+        st.schedulerNotBuilt = "BOOTSTRAP_PAGE_UNREADABLE";
+      } else {
+        const v5 = limits as CpmmActiveWindowV5Limits;
+        st.scheduler = new CpmmHistoryRetrievalScheduler({
+          session: ctx.session,
+          rpcUrl,
+          timers: ctx.timers,
+          limits: v5.history,
+          set: cpmmHistoryRetrievalSet(page.page.records, completedAtMs, v5.history),
+          trackerCapacityTotal: limits.adapter.maxTrackedSignatures,
+          maxSupportedTransactionVersion:
+            CPMM_RUN_TRANSACTION_REQUEST.maxSupportedTransactionVersion,
+          bootstrapSeq: a.bootstrapSeq,
+        });
+      }
+    }
     return st.anchored ? "OBSERVE" : "STOP";
   };
 
@@ -1092,12 +1278,13 @@ export async function runCpmmActiveWindowComposition(
       ownerAtD.queued > 0 ||
       ownerAtD.activeOutstanding > 0 ||
       records.some((r) => r.disposition === "PENDING");
-    const state: CpmmActiveWindowDecisionState = deepFreeze(
+    const state = deepFreeze(
       clone({
         kind: "CPMM_ACTIVE_WINDOW_DECISION_STATE" as const,
         ...(ownerAtD.queueEnabled
           ? {
-              version: 2 as const,
+              version: historyEnabled ? (3 as const) : (2 as const),
+              ...(historyEnabled ? { history: st.scheduler?.counters() ?? null } : {}),
               ownerQueue: {
                 outstandingAtDecision: ownerAtD.activeOutstanding,
                 queuedAtDecision: ownerAtD.queued,
@@ -1140,7 +1327,7 @@ export async function runCpmmActiveWindowComposition(
         },
         readiness: { kind: pending ? ("FRESHNESS_DEADLINE" as const) : kind, polls },
       }),
-    );
+    ) as CpmmActiveWindowDecisionState;
     DECISION_STATES.add(state);
     st.snapshot = state;
   };
@@ -1173,12 +1360,20 @@ export async function runCpmmActiveWindowComposition(
       const latest =
         ctx.nominalEndMs - C.postDecisionMarginMs - C.maxDecisionAgeMs - C.enumerationMs;
       if (E > latest) return end("INSUFFICIENT_OBSERVATION_REMAINING");
+      // V5 (contract §4.1): history starts at the acknowledgement; not awaited.
+      st.scheduler?.start({
+        tAckMs: st.tAckMs,
+        enumerationAtMs: E,
+        tracker: { ownerStatus: () => ctx.ownerStatus(), records: () => ctx.ledger.records() },
+      });
       const wait = E - session.now();
       if (wait > 0 && !(await sleep(timers, wait, signal))) return end("SIGNAL_ABORTED");
       if (signal.aborted) return end("SIGNAL_ABORTED");
       // Phase 5: one enumeration, anchored on the bootstrap page.
       const anchor = st.bootstrap.result?.bootstrap?.anchor;
       if (st.collector === null || anchor === null || anchor === undefined) return end("NO_ANCHOR");
+      // V5 (contract §6): the close runs in the step that submits the enumeration, just before it.
+      st.scheduler?.close("ENUMERATION_START");
       const startedAt = session.now();
       st.enumerationStartMs = startedAt;
       st.enumeration.attempted = true;
@@ -1221,6 +1416,8 @@ export async function runCpmmActiveWindowComposition(
       // Late completion can never capture: the latch closes when this hook settles.
       st.captureOpen = false;
       sec.queue.abort();
+      // V5: or when the observation hook ends, whichever is first.
+      st.scheduler?.close(st.duringEnd ?? "OBSERVATION_HOOK_ENDED");
     }
   };
 
@@ -1250,11 +1447,19 @@ export async function runCpmmActiveWindowComposition(
     ...(runFields as unknown as CpmmObservationRunOptions),
     // T3: the key joins the run's secrets so every observation file and scan redacts it.
     ...(providersEnabled ? { secrets: [...secrets] } : {}),
+    // V5 (IR-4): the run core validates V4's exact keys; `history` never reaches it.
+    ...(historyEnabled ? { limits: cpmmActiveWindowRunLimits(limits) } : {}),
     composition: {
       beforeObservation,
       duringObservation,
       beforeObservationSeal,
       ...(providersEnabled ? { providerLanes: CPMM_RUN_REVIEWED_PROVIDER_LANES.id } : {}),
+      // V5 (S2): `22 − H`, read once before the adapter exists; the configured value without H.
+      ...(historyEnabled
+        ? {
+            trackerCapacity: () => st.scheduler?.capacity() ?? limits.adapter.maxTrackedSignatures,
+          }
+        : {}),
     },
   });
   st.captureOpen = false;
@@ -1282,6 +1487,54 @@ export async function runCpmmActiveWindowComposition(
 
   // The source-role table (§7.2).
   const rel = (dir: string): string => cpmmActiveWindowRelativeDir(projectRoot, dir);
+
+  // V5 (contract §9): the RETRIEVAL bundle, sealed once after the close, also with no dispatch.
+  let retrievalRole: CpmmActiveWindowRetrievalRole | null = null;
+  let retrievalDir: string | null = null;
+  if (historyEnabled) {
+    const sch = st.scheduler;
+    if (sch === null) {
+      retrievalRole = {
+        role: "RETRIEVAL",
+        status: "ABSENT",
+        reason: st.schedulerNotBuilt ?? "NOT_REACHED",
+      };
+    } else {
+      sch.close("RUN_ENDED");
+      const controller = new AbortController();
+      await Promise.race([
+        sch.settled(),
+        sleep(timers, C.postRunSettleMs, controller.signal).then(() => undefined),
+      ]);
+      controller.abort();
+      await Promise.resolve();
+      const sealed = sealCpmmHistoryRetrievalEvidence({
+        projectRoot,
+        bundleId: retrievalId,
+        runId,
+        schedulerRecord: sch.record(),
+        exchanges: sch.capturedExchanges(),
+        credentials: { urls: [...credentials.urls], additional: [...credentials.additional] },
+      });
+      if (sealed.ok) {
+        retrievalDir = sealed.outDir;
+        retrievalRole = {
+          role: "RETRIEVAL",
+          status: "PRESENT",
+          relativeDir: rel(sealed.outDir),
+          manifestSha256: sealed.manifestSha256,
+          bundleId: retrievalId,
+          schedulerRecordSha256: sealed.schedulerSha256,
+        };
+      } else {
+        retrievalRole = {
+          role: "RETRIEVAL",
+          status: "ABSENT",
+          reason: sealRefusedReason(sealed.code),
+        };
+      }
+    }
+  }
 
   // Stage 4c §8: the bounded settle wait, one frozen snapshot, Stage 4a at D, the seal.
   let securityRole: CpmmActiveWindowSecurityRole | null = null;
@@ -1443,9 +1696,11 @@ export async function runCpmmActiveWindowComposition(
           relativeDir: rel(sealed.outDir),
           manifestSha256: sealed.manifestSha256,
           bundleId: securityId,
-          profileLabel: providersEnabled
-            ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4_LABEL
-            : PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL,
+          profileLabel: historyEnabled
+            ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V5_LABEL
+            : providersEnabled
+              ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4_LABEL
+              : PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL,
           profileSha256: cpmmActiveWindowProfileSha256(limits),
           sessionLanesSha256: cpmmActiveWindowSessionLanesSha256(sessionLanes),
         };
@@ -1652,13 +1907,15 @@ export async function runCpmmActiveWindowComposition(
     firstFailure,
     profile: {
       // V3 is set explicitly from the selection, never inferred (Stage 4c §6).
-      label: providersEnabled
-        ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4_LABEL
-        : securityEnabled
-          ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL
-          : st.snapshot?.version === 2 || (limits.pendingQueue?.maxQueuedResolutions ?? 0) > 0
-            ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2_LABEL
-            : PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_LABEL,
+      label: historyEnabled
+        ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V5_LABEL
+        : providersEnabled
+          ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4_LABEL
+          : securityEnabled
+            ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL
+            : st.snapshot?.version === 2 || (limits.pendingQueue?.maxQueuedResolutions ?? 0) > 0
+              ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2_LABEL
+              : PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_LABEL,
       limits: clone(limits),
     },
     run: {
@@ -1685,6 +1942,17 @@ export async function runCpmmActiveWindowComposition(
     sources: clone(sources),
     linkedHistoryRoles,
     ...(securityEnabled ? { security: clone(securityRecord) } : {}),
+    ...(historyEnabled
+      ? {
+          history: {
+            role: clone(retrievalRole),
+            schedulerNotBuilt: st.schedulerNotBuilt,
+            H: st.scheduler?.H ?? null,
+            trackerCapacity: run.trackerCapacity ?? null,
+            counters: st.scheduler === null ? null : clone(st.scheduler.counters()),
+          },
+        }
+      : {}),
   };
   const seal = sealCpmmActiveWindowResult({
     ...(windowSemantics === undefined ? {} : { windowSemantics }),
@@ -1705,7 +1973,20 @@ export async function runCpmmActiveWindowComposition(
     },
     credentials,
     ...(securityRole === null ? {} : { security: securityRole }),
-    ...(providersEnabled ? { securityProfile: "V4" as const } : {}),
+    ...(historyEnabled
+      ? {
+          securityProfile: "V5" as const,
+          retrieval: retrievalRole!,
+          profileBinding: {
+            label: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V5_LABEL,
+            profileSha256: cpmmActiveWindowProfileSha256(limits),
+            schedulerRecordSha256:
+              retrievalRole?.status === "PRESENT" ? retrievalRole.schedulerRecordSha256 : null,
+          },
+        }
+      : providersEnabled
+        ? { securityProfile: "V4" as const }
+        : {}),
   });
   let verification: CpmmActiveWindowResultVerification | null = null;
   if (seal.ok) {
@@ -1722,6 +2003,7 @@ export async function runCpmmActiveWindowComposition(
       ? await verifyCpmmActiveWindowResultWithSecurity(seal.outDir, {
           ...verifyOptions,
           ...(securityDir === null ? {} : { securityDir }),
+          ...(retrievalDir === null ? {} : { retrievalDir }),
         })
       : verifyCpmmActiveWindowResult(seal.outDir, verifyOptions);
   }
@@ -1753,6 +2035,7 @@ export async function runCpmmActiveWindowComposition(
     counts: finalEligible ? section.counts : null,
     nonCertifications: CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS,
     ...(securityRole === null ? {} : { security: securityRole }),
+    ...(retrievalRole === null ? {} : { retrieval: retrievalRole }),
   });
 }
 

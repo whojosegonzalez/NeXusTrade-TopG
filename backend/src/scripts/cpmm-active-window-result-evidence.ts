@@ -45,11 +45,19 @@ import {
 } from "./cpmm-window-reconciliation.js";
 import { evaluateCpmmPaperActiveWindowFlow } from "./cpmm-paper-flow-policy.js";
 import { deriveEvidenceSecrets, sanitizeEvidenceBytes } from "./evidence-credential-sanitizer.js";
+import { readCpmmHistoryRetrievalBundle } from "./cpmm-history-retrieval-evidence.js";
+import {
+  readCpmmSealedBootstrapPage,
+  verifyCpmmHistoryRetrieval,
+  type CpmmHistoryRetrievalVerification,
+} from "./cpmm-history-retrieval-verification.js";
 import {
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3,
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL,
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4,
   PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4_LABEL,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V5,
+  PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V5_LABEL,
   isCpmmActiveWindowDecisionState,
 } from "./cpmm-active-window-composition.js";
 
@@ -119,6 +127,29 @@ export type CpmmActiveWindowSecurityRole =
       readonly sessionLanesSha256: string;
     }
   | { readonly role: "SECURITY"; readonly status: "ABSENT"; readonly reason: string };
+/**
+ * V5 (contract docs/research-planning/cpmm-v5-history-retrieval-step8-contract.md §9): the
+ * `RETRIEVAL` role of a version 5 result. Kept apart from the four source roles and from the
+ * observation's linked roles.
+ */
+export type CpmmActiveWindowRetrievalRole =
+  | {
+      readonly role: "RETRIEVAL";
+      readonly status: "PRESENT";
+      readonly relativeDir: string;
+      readonly manifestSha256: string;
+      readonly bundleId: string;
+      readonly schedulerRecordSha256: string;
+    }
+  | { readonly role: "RETRIEVAL"; readonly status: "ABSENT"; readonly reason: string };
+/** V5: the top-level profile binding of a version 5 result manifest (contract §9). */
+export interface CpmmActiveWindowProfileBinding {
+  readonly label: string;
+  readonly profileSha256: string;
+  readonly schedulerRecordSha256: string | null;
+}
+const RETRIEVAL_ABSENCE =
+  /^(NOT_REACHED|BOOTSTRAP_PAGE_UNREADABLE|SEAL_REFUSED:[A-Za-z0-9_:./-]{1,200})$/;
 const SECURITY_ABSENCE =
   /^(RUN_STOPPED_BEFORE_SECURITY|DECISION_NOT_CAPTURED|(SECURITY_CALL_UNRESOLVED|OBSERVER_EVIDENCE_MISSING|OBSERVER_EVIDENCE_MISMATCH):(LP_BATCH|MINT_ACCOUNT|RUGCHECK|BUNDLER)|SEAL_REFUSED:[A-Za-z0-9_:./-]{1,200})$/;
 
@@ -464,6 +495,63 @@ function securityRoleValid(r: unknown): boolean {
   );
 }
 
+function retrievalRoleValid(r: unknown): boolean {
+  if (!isRec(r) || r.role !== "RETRIEVAL") return false;
+  if (r.status === "PRESENT") {
+    return (
+      exactKeys(r, [
+        "role",
+        "status",
+        "relativeDir",
+        "manifestSha256",
+        "bundleId",
+        "schedulerRecordSha256",
+      ]) &&
+      typeof r.relativeDir === "string" &&
+      r.relativeDir.split("/").every((x) => /^[a-zA-Z0-9_-]+$/.test(x)) &&
+      typeof r.bundleId === "string" &&
+      [r.manifestSha256, r.schedulerRecordSha256].every(
+        (x) => typeof x === "string" && SHA256.test(x),
+      )
+    );
+  }
+  return (
+    exactKeys(r, ["role", "status", "reason"]) &&
+    r.status === "ABSENT" &&
+    typeof r.reason === "string" &&
+    RETRIEVAL_ABSENCE.test(r.reason)
+  );
+}
+
+function profileBindingValid(p: unknown): boolean {
+  return (
+    exactKeys(p, ["label", "profileSha256", "schedulerRecordSha256"]) &&
+    typeof p.label === "string" &&
+    typeof p.profileSha256 === "string" &&
+    SHA256.test(p.profileSha256) &&
+    (p.schedulerRecordSha256 === null ||
+      (typeof p.schedulerRecordSha256 === "string" && SHA256.test(p.schedulerRecordSha256)))
+  );
+}
+
+/** V5: a version 3 decision state's history counters (records only), or null. */
+function historyCountersShape(h: unknown): boolean {
+  if (h === null) return true;
+  return (
+    exactKeys(h, [
+      "H",
+      "dispatched",
+      "complete",
+      "inFlight",
+      "skipped",
+      "yielded",
+      "refusedByReason",
+    ]) &&
+    ["H", "dispatched", "complete", "inFlight", "skipped", "yielded"].every((k) => isInt(h[k])) &&
+    isRec(h.refusedByReason)
+  );
+}
+
 function sourceRoleValid(r: unknown): boolean {
   if (!isRec(r) || !CPMM_ACTIVE_WINDOW_ROLES.includes(r.role as never)) return false;
   if (r.status === "PRESENT") {
@@ -499,20 +587,26 @@ export function checkCpmmActiveWindowDocuments(docs: {
     const bad = (file: string, field: string) => schema.add(`SCHEMA_INVALID:${file}:${field}`);
     // The manifest.
     // T3: version 4 (V4 profile) has exactly the version 3 keys.
-    const v3 = own(m, "version") === 3 || own(m, "version") === 4;
+    // V5: version 5 has the version 4 keys plus the profile binding and the retrieval role.
+    const v5 = own(m, "version") === 5;
+    const v3 = own(m, "version") === 3 || own(m, "version") === 4 || v5;
     const scoped = own(m, "version") === 2 || v3;
     if (
       !exactKeys(
         m,
-        v3
-          ? [...MANIFEST_KEYS, "windowSemantics", "security"]
-          : scoped
-            ? [...MANIFEST_KEYS, "windowSemantics"]
-            : MANIFEST_KEYS,
+        v5
+          ? [...MANIFEST_KEYS, "windowSemantics", "security", "profile", "retrieval"]
+          : v3
+            ? [...MANIFEST_KEYS, "windowSemantics", "security"]
+            : scoped
+              ? [...MANIFEST_KEYS, "windowSemantics"]
+              : MANIFEST_KEYS,
       )
     )
       bad("MANIFEST", "keys");
     if (v3 && !securityRoleValid(own(m, "security"))) bad("MANIFEST", "security");
+    if (v5 && !retrievalRoleValid(own(m, "retrieval"))) bad("MANIFEST", "retrieval");
+    if (v5 && !profileBindingValid(own(m, "profile"))) bad("MANIFEST", "profile");
     if (
       own(m, "kind") !== "CPMM_ACTIVE_WINDOW_RESULT" ||
       (scoped ? own(m, "windowSemantics") !== CPMM_WINDOW_SCOPED_FAILURES : own(m, "version") !== 1)
@@ -553,9 +647,19 @@ export function checkCpmmActiveWindowDocuments(docs: {
 
     // The runtime lifecycle.
     const l = docs.lifecycle;
-    if (!exactKeys(l, v3 ? [...LIFECYCLE_DOC_KEYS, "security"] : LIFECYCLE_DOC_KEYS))
+    if (
+      !exactKeys(
+        l,
+        v5
+          ? [...LIFECYCLE_DOC_KEYS, "security", "history"]
+          : v3
+            ? [...LIFECYCLE_DOC_KEYS, "security"]
+            : LIFECYCLE_DOC_KEYS,
+      )
+    )
       bad("LIFECYCLE", "keys");
     if (v3 && !isRec(own(l, "security"))) bad("LIFECYCLE", "security");
+    if (v5 && !isRec(own(l, "history"))) bad("LIFECYCLE", "history");
     if (
       own(l, "kind") !== "CPMM_ACTIVE_WINDOW_RUNTIME_LIFECYCLE" ||
       own(l, "version") !== 1 ||
@@ -583,11 +687,16 @@ export function checkCpmmActiveWindowDocuments(docs: {
     if (
       state !== null &&
       !(
-        (own(state, "version") === 1
-          ? exactKeys(state, STATE_KEYS)
-          : own(state, "version") === 2 &&
-            exactKeys(state, [...STATE_KEYS, "ownerQueue"]) &&
-            queueStateShape(state.ownerQueue)) &&
+        (v5
+          ? own(state, "version") === 3 &&
+            exactKeys(state, [...STATE_KEYS, "ownerQueue", "history"]) &&
+            queueStateShape(state.ownerQueue) &&
+            historyCountersShape(state.history)
+          : own(state, "version") === 1
+            ? exactKeys(state, STATE_KEYS)
+            : own(state, "version") === 2 &&
+              exactKeys(state, [...STATE_KEYS, "ownerQueue"]) &&
+              queueStateShape(state.ownerQueue)) &&
         own(state, "kind") === "CPMM_ACTIVE_WINDOW_DECISION_STATE" &&
         isInt(own(state, "decisionTimeMs")) &&
         (own(state, "decisionTimeMs") as number) > 0
@@ -615,6 +724,7 @@ export function checkCpmmActiveWindowDocuments(docs: {
       claim("DECISION_TIME");
     if (own(l, "runId") !== runId) claim("RUN_ID");
     if (v3 && !same(get(l, "security", "role"), own(m, "security"))) claim("SECURITY_ROLE");
+    if (v5 && !same(get(l, "history", "role"), own(m, "retrieval"))) claim("RETRIEVAL_ROLE");
     if (own(l, "outcome") !== own(m, "outcome")) claim("OUTCOME");
     if (!same(own(l, "firstFailure"), ff)) claim("FIRST_FAILURE");
     if (!same(own(l, "sources"), sources)) claim("SOURCES");
@@ -934,7 +1044,7 @@ function checkDecisionQueue(
   const q = own(state, "ownerQueue");
   const sealed = own(obs, "ownerQueue");
   const proof = get(obs, "verification", "rederivation", "components", "ownerQueue");
-  if (own(state, "version") !== 2) {
+  if (own(state, "version") !== 2 && own(state, "version") !== 3) {
     if (proof !== undefined || sealed !== undefined)
       fail.add("DECISION_STATE_INCONSISTENT:QUEUE_STATE_VERSION");
     return laterStarts;
@@ -1370,7 +1480,9 @@ export function computeCpmmActiveWindowVerification(input: CpmmActiveWindowVerif
   };
   const checkQueueWithoutAnalysis =
     notEvaluated === "ANALYSIS_CREDENTIALS_NOT_SUPPLIED" &&
-    (queueEvidence || own(input.decisionState, "version") === 2);
+    (queueEvidence ||
+      own(input.decisionState, "version") === 2 ||
+      own(input.decisionState, "version") === 3);
   if (notEvaluated === null || checkQueueWithoutAnalysis) {
     try {
       const historyDirs = { bootstrap: bootstrapDir!, enumeration: enumerationDir! };
@@ -1385,7 +1497,8 @@ export function computeCpmmActiveWindowVerification(input: CpmmActiveWindowVerif
       const digestMismatch =
         (input.windowSemantics !== undefined ||
           queueEvidence ||
-          own(input.decisionState, "version") === 2) &&
+          own(input.decisionState, "version") === 2 ||
+          own(input.decisionState, "version") === 3) &&
         loaded.observation.verification?.manifestSha256 !==
           present.get("OBSERVATION")?.manifestSha256;
       if (digestMismatch) {
@@ -1501,7 +1614,11 @@ export interface SealCpmmActiveWindowResultInput {
    */
   readonly security?: CpmmActiveWindowSecurityRole;
   /** T3: the V4 profile; requires `security`. The manifest is then version 4. */
-  readonly securityProfile?: "V4";
+  readonly securityProfile?: "V4" | "V5";
+  /** V5: the retrieval role; required with `securityProfile` V5 (manifest version 5). */
+  readonly retrieval?: CpmmActiveWindowRetrievalRole;
+  /** V5: the top-level profile binding; required with `securityProfile` V5. */
+  readonly profileBinding?: CpmmActiveWindowProfileBinding;
 }
 
 export type SealCpmmActiveWindowResult =
@@ -1594,22 +1711,30 @@ export function sealCpmmActiveWindowResult(
     }
     if (
       input.securityProfile !== undefined &&
-      (input.securityProfile !== "V4" || input.security === undefined)
+      ((input.securityProfile !== "V4" && input.securityProfile !== "V5") ||
+        input.security === undefined)
     ) {
+      return { ok: false, code: "SECURITY_PROFILE_INVALID", outDir: null };
+    }
+    const v5 = input.securityProfile === "V5";
+    if (v5 !== (input.retrieval !== undefined) || v5 !== (input.profileBinding !== undefined)) {
       return { ok: false, code: "SECURITY_PROFILE_INVALID", outDir: null };
     }
     const manifest = json({
       kind: "CPMM_ACTIVE_WINDOW_RESULT",
       version:
         input.security !== undefined
-          ? input.securityProfile === "V4"
-            ? 4
-            : 3
+          ? input.securityProfile === "V5"
+            ? 5
+            : input.securityProfile === "V4"
+              ? 4
+              : 3
           : input.windowSemantics === undefined
             ? 1
             : 2,
       ...(input.windowSemantics === undefined ? {} : { windowSemantics: input.windowSemantics }),
       ...(input.security === undefined ? {} : { security: input.security }),
+      ...(v5 ? { profile: input.profileBinding, retrieval: input.retrieval } : {}),
       runId: input.runId,
       outcome: input.outcome,
       firstFailure: input.firstFailure,
@@ -1774,7 +1899,7 @@ export function verifyCpmmActiveWindowResult(
 /** What the asynchronous verifier takes from the one synchronous pass (never re-read). */
 interface CoreCapture {
   /** The manifest's version, once its kind and version are recognized (before any other file). */
-  manifestVersion?: 1 | 2 | 3 | 4;
+  manifestVersion?: 1 | 2 | 3 | 4 | 5;
   manifest?: unknown;
   lifecycle?: unknown;
   observationSessionLedger?: CpmmObservationSessionLedger | null;
@@ -1826,7 +1951,7 @@ function verifyResultCore(
     const version = own(manifest, "version");
     if (
       own(manifest, "kind") !== "CPMM_ACTIVE_WINDOW_RESULT" ||
-      (version !== 1 && version !== 2 && version !== 3 && version !== 4)
+      (version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5)
     ) {
       codes.add("MANIFEST_INVALID");
       return done("INTEGRITY_FAILED", manifestSha256, outcome, null);
@@ -1920,7 +2045,7 @@ function verifyResultCore(
       dirs,
       decisionState: state,
       analysisSecrets: secrets,
-      ...(version === 2 || version === 3 || version === 4
+      ...(version === 2 || version === 3 || version === 4 || version === 5
         ? { windowSemantics: CPMM_WINDOW_SCOPED_FAILURES }
         : {}),
     });
@@ -1945,7 +2070,7 @@ function verifyResultCore(
     const runSucceeded = get(lifecycle, "run", "status") === "SUCCEEDED";
     const observation = section.roles.find((r) => r.role === "OBSERVATION");
     if (
-      (version === 2 || version === 3 || version === 4) &&
+      (version === 2 || version === 3 || version === 4 || version === 5) &&
       runSucceeded &&
       observation?.integrity === "VERIFIED" &&
       observation.recorded.class !== "REPLAYABLE"
@@ -2006,7 +2131,7 @@ function verifyResultCore(
           ? "CLAIMS_INCONSISTENT"
           : all.length > 0
             ? "RECOMPUTATION_MISMATCH"
-            : version === 3 || version === 4
+            : version === 3 || version === 4 || version === 5
               ? "SECURITY_ROLE_REQUIRES_ASYNC_VERIFICATION"
               : "VERIFIED";
     if (section.decisionStateChecks?.status === "INCONSISTENT") {
@@ -2208,11 +2333,18 @@ export interface CpmmActiveWindowResultSecurityVerification extends CpmmActiveWi
   readonly security: CpmmActiveWindowSecurityCheck | null;
   /** Q: null for versions 1 and 2 (and an unrecognized manifest); computed on verification, never sealed. */
   readonly qualification: CpmmCombinedQualification | null;
+  /**
+   * V5 only (version 5 manifests): the history verification. Report-only: it never changes the
+   * status, the codes, the recomputed section or Q. Absent for versions 1 to 4.
+   */
+  readonly history?: CpmmHistoryRetrievalVerification | null;
 }
 
 export interface CpmmActiveWindowResultSecurityVerifyOptions extends CpmmActiveWindowResultVerifyOptions {
   /** Absolute path to the Stage 4b bundle a version 3 result links. */
   readonly securityDir?: string;
+  /** V5: absolute path to the `RETRIEVAL` bundle a version 5 result records. */
+  readonly retrievalDir?: string;
 }
 
 /**
@@ -2229,23 +2361,36 @@ export async function verifyCpmmActiveWindowResultWithSecurity(
   const freeze = (
     v: CpmmActiveWindowResultSecurityVerification,
   ): CpmmActiveWindowResultSecurityVerification => Object.freeze(v);
-  if (capture.manifestVersion !== 3 && capture.manifestVersion !== 4) {
+  if (
+    capture.manifestVersion !== 3 &&
+    capture.manifestVersion !== 4 &&
+    capture.manifestVersion !== 5
+  ) {
     return freeze({ ...base, security: null, qualification: null });
   }
+  const v5 = capture.manifestVersion === 5;
   // A recognized version 3 (or 4) manifest whose result files failed integrity before the
   // documents were read: no security bundle is read (security stays null); Q reports the failure.
   if (own(capture.manifest, "version") !== capture.manifestVersion) {
     let qualification: CpmmCombinedQualification;
     try {
-      qualification = classifyCpmmCombinedQualification(
+      qualification = classifyCpmmQualificationForProfile(
         buildCpmmQualificationProjection(base, base.recomputed, capture, null),
       );
     } catch {
       qualification = qualificationThrew();
     }
-    return freeze({ ...base, security: null, qualification });
+    return freeze({ ...base, security: null, qualification, ...(v5 ? { history: null } : {}) });
   }
   const codes = new Set(base.codes);
+  // Contract §9 check 7: a version 3 or 4 result carries no history exchange or retrieval bundle.
+  const historyInV4 =
+    !v5 &&
+    (own(options, "retrievalDir") !== undefined ||
+      (capture.observationSessionLedger?.entries ?? []).some(
+        (e) => e.purpose === "CPMM_HISTORY_GET_TRANSACTION",
+      ));
+  if (historyInV4) codes.add("HISTORY_EVIDENCE_IN_V4_BUNDLE");
   let check: CpmmActiveWindowSecurityCheck;
   try {
     check = await checkSecurityRole(capture, own(options, "securityDir"));
@@ -2265,7 +2410,7 @@ export async function verifyCpmmActiveWindowResultWithSecurity(
   const status: CpmmActiveWindowResultStatus =
     base.status === "INTEGRITY_FAILED"
       ? base.status
-      : failed
+      : failed || historyInV4
         ? "SOURCE_FAILED"
         : base.status === "SECURITY_ROLE_REQUIRES_ASYNC_VERIFICATION"
           ? "VERIFIED"
@@ -2274,7 +2419,7 @@ export async function verifyCpmmActiveWindowResultWithSecurity(
   // Q: computed from this same pass, additive; it changes nothing above.
   let qualification: CpmmCombinedQualification;
   try {
-    qualification = classifyCpmmCombinedQualification(
+    qualification = classifyCpmmQualificationForProfile(
       buildCpmmQualificationProjection(
         { status, codes: sortedCodes, manifestSha256: base.manifestSha256, outcome: base.outcome },
         base.recomputed,
@@ -2285,6 +2430,15 @@ export async function verifyCpmmActiveWindowResultWithSecurity(
   } catch {
     qualification = qualificationThrew();
   }
+  // V5: the history verification, beside everything above and changing none of it.
+  let history: CpmmHistoryRetrievalVerification | null = null;
+  if (v5) {
+    try {
+      history = checkHistoryRole(capture, options);
+    } catch {
+      history = null;
+    }
+  }
   return freeze({
     status,
     codes: sortedCodes,
@@ -2293,6 +2447,48 @@ export async function verifyCpmmActiveWindowResultWithSecurity(
     recomputed: base.recomputed,
     security: check,
     qualification,
+    ...(v5 ? { history } : {}),
+  });
+}
+
+/** V5: the inputs of the history verification, read through the digests the result records. */
+function checkHistoryRole(
+  capture: CoreCapture,
+  options: CpmmActiveWindowResultSecurityVerifyOptions,
+): CpmmHistoryRetrievalVerification {
+  const manifest = capture.manifest;
+  const role = own(manifest, "retrieval");
+  const roles = arr(own(manifest, "sources"));
+  const bootstrap = roles.find((r) => own(r, "role") === "BOOTSTRAP");
+  const bootstrapVerified =
+    capture.section?.roles.find((r) => r.role === "BOOTSTRAP")?.integrity === "VERIFIED";
+  const observationVerified =
+    capture.section?.roles.find((r) => r.role === "OBSERVATION")?.integrity === "VERIFIED";
+  const history = PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V5.history;
+  const retrievalDir = own(options, "retrievalDir");
+  return verifyCpmmHistoryRetrieval({
+    frozenLimits: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V5 as unknown as Readonly<
+      Record<string, unknown>
+    > & { readonly history: typeof history },
+    frozenLabel: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V5_LABEL,
+    manifest,
+    lifecycle: capture.lifecycle,
+    decisionState: capture.decisionState ?? null,
+    observationLedger: observationVerified ? (capture.observationSessionLedger ?? null) : null,
+    bootstrapPage:
+      bootstrapVerified && own(bootstrap, "status") === "PRESENT"
+        ? readCpmmSealedBootstrapPage(
+            get(options, "sources", "bootstrap"),
+            own(bootstrap, "manifestSha256"),
+            history,
+          )
+        : null,
+    bundle:
+      own(role, "status") === "PRESENT" && retrievalDir !== undefined
+        ? readCpmmHistoryRetrievalBundle(retrievalDir, own(role, "manifestSha256"))
+        : own(role, "status") === "PRESENT"
+          ? { status: "MISSING" }
+          : null,
   });
 }
 
@@ -2375,20 +2571,26 @@ async function checkSecurityRole(
   const r = role as CpmmActiveWindowSecurityRole;
   // The enforced profile, for every version 3 result whatever the role's status: the explicit
   // label and the complete frozen V3 limits (Stage 4c §6). T3: version 4 binds V4 the same way.
-  const v4 = capture.manifestVersion === 4;
+  // V5: version 5 inherits every V4 check, bound to the frozen V5 label and limits.
+  const v5 = capture.manifestVersion === 5;
+  const v4 = capture.manifestVersion === 4 || v5;
   const profile = own(capture.lifecycle, "profile");
   const limits = own(profile, "limits");
-  const label = v4
-    ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4_LABEL
-    : PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL;
+  const label = v5
+    ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V5_LABEL
+    : v4
+      ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4_LABEL
+      : PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3_LABEL;
   const profileFindings: string[] = [];
   if (own(profile, "label") !== label) profileFindings.push("PROFILE_LABEL");
   if (
     canonicalJson(limits) !==
     canonicalJson(
-      v4
-        ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4
-        : PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3,
+      v5
+        ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V5
+        : v4
+          ? PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V4
+          : PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V3,
     )
   ) {
     profileFindings.push("PROFILE_LIMITS");
@@ -2552,7 +2754,7 @@ export interface CpmmGate11Inputs {
 export interface CpmmQualificationProjection {
   readonly version: 1;
   readonly result: {
-    readonly manifestVersion: 1 | 2 | 3 | 4 | null;
+    readonly manifestVersion: 1 | 2 | 3 | 4 | 5 | null;
     readonly status: CpmmActiveWindowResultStatus;
     readonly codes: readonly string[];
     readonly manifestSha256: string | null;
@@ -2964,7 +3166,8 @@ function buildCpmmQualificationProjection(
     bound?.ledger?.entries.find((e) => e.ownership === "OWNED" && e.component === c) ?? null;
   // T3: version 4 adds the provider parts and components, capture-ledger completion and the
   // recomputed provider values; versions 1 to 3 build exactly the projection they built before.
-  const v4 = version === 4;
+  // V5: the inherited V4 parts and components, unchanged.
+  const v4 = version === 4 || version === 5;
   const qParts = v4 ? [...Q_PARTS, ...Q_PROVIDER_PARTS] : Q_PARTS;
   const qComponents = v4 ? Q_COMPONENTS_V4 : Q_COMPONENTS;
   const captureLedger = v4 ? (bound?.schema?.captureLedger ?? null) : null;
@@ -2989,7 +3192,9 @@ function buildCpmmQualificationProjection(
     version: 1,
     result: {
       manifestVersion:
-        version === 1 || version === 2 || version === 3 || version === 4 ? version : null,
+        version === 1 || version === 2 || version === 3 || version === 4 || version === 5
+          ? version
+          : null,
       status: final.status,
       codes: [...final.codes],
       manifestSha256: final.manifestSha256,
@@ -3115,6 +3320,28 @@ function buildCpmmQualificationProjection(
           },
   };
   return deepFreezeQ(JSON.parse(JSON.stringify(projection)) as CpmmQualificationProjection);
+}
+
+/**
+ * V5 (contract §9): Q for a version 5 result is the V4 classifier applied unchanged to the V5
+ * projection, whose parts and components are the inherited V4 ones. The classifier itself keeps
+ * row 1 exactly as reviewed (versions 3 and 4); this entry evaluates a version 5 projection under
+ * the version 4 rules and reports the true projection (`manifestVersion` 5). Versions 1 to 4 go
+ * to the classifier directly, so their reports are unchanged.
+ */
+export function classifyCpmmQualificationForProfile(
+  p: CpmmQualificationProjection,
+): CpmmCombinedQualification {
+  if (p.result.manifestVersion !== 5) return classifyCpmmCombinedQualification(p);
+  const asV4 = deepFreezeQ(
+    JSON.parse(
+      JSON.stringify({ ...p, result: { ...p.result, manifestVersion: 4 } }),
+    ) as CpmmQualificationProjection,
+  );
+  const r = classifyCpmmCombinedQualification(asV4);
+  return deepFreezeQ(
+    JSON.parse(JSON.stringify({ ...r, projection: p })) as CpmmCombinedQualification,
+  );
 }
 
 function qualificationReport(
