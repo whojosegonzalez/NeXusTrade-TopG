@@ -11,7 +11,7 @@ export const CPMM_LP_SCREEN_COMPONENT_VERSIONS: Readonly<Record<string, string>>
   mintParser: "26f0ddd",
   acquisitionEvidence: "e3d875d",
   sanitizer: "378c893",
-  requestSession: "67f91e5",
+  requestSession: "d327301",
   poolAccountResponse: "fd88749",
   poolParser: "d087f94",
   screen: "779e567",

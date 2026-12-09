@@ -2356,7 +2356,7 @@ describe("Step 7 CPMM active-window composition CLI (CL01–CL18)", () => {
       ledger: "7ab75c3",
       adapter: "0d3e6de",
       decoder: "0d3e6de",
-      session: "67f91e5",
+      session: "d327301",
       recorder: "5de691f",
       sanitizer: "378c893",
     });

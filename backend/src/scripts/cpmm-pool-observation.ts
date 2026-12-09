@@ -281,7 +281,7 @@ export const CPMM_OBSERVATION_COMPONENT_VERSIONS: Readonly<Record<string, string
   ledger: "7ab75c3",
   adapter: "0d3e6de",
   decoder: "0d3e6de",
-  session: "67f91e5",
+  session: "d327301",
   recorder: "5de691f",
   sanitizer: "378c893",
 });

@@ -94,7 +94,7 @@ export const CPMM_ACTIVE_WINDOW_DECISION_TIME_LINE =
 export const CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_VERSIONS: Readonly<Record<string, string>> =
   Object.freeze({
     historyCollector: "cfa8683",
-    requestSession: "67f91e5",
+    requestSession: "d327301",
     acquisitionEvidence: "e3d875d",
     sanitizer: "378c893",
     historyEvidence: "8e6d940",
@@ -140,7 +140,7 @@ export const CPMM_ACTIVE_WINDOW_SECURITY_COMPONENT_VERSIONS: Readonly<Record<str
     acceptedSecurityContext: "1befecc",
     mintParser: "26f0ddd",
     poolStateAdapter: "52809e6",
-    requestSession: "67f91e5",
+    requestSession: "d327301",
     sanitizer: "378c893",
     securityEvidence: "378c893",
   });
