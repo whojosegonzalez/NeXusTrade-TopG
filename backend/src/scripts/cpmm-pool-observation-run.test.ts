@@ -2504,3 +2504,68 @@ describe("CPMM observation run: T3 reviewed provider lanes (V4 composition opt-i
     }
   });
 });
+
+describe("V5 S2: the composition's tracker capacity (read once, before the adapter exists)", () => {
+  const hooks = {
+    beforeObservation: async () => "OBSERVE" as const,
+    duringObservation: async () => undefined,
+    beforeObservationSeal: () => null,
+  };
+
+  it("a value from 1 to the configured capacity becomes the adapter's; without the option nothing changes", async () => {
+    let reads = 0;
+    const { h, r } = await cleanRun(
+      {},
+      {
+        composition: {
+          ...hooks,
+          trackerCapacity: () => {
+            reads++;
+            return 1;
+          },
+        },
+      },
+    );
+    expect(reads).toBe(1);
+    expect(r.firstFailure).toBeNull();
+    expect(r.status).toBe("SUCCEEDED");
+    expect(r.trackerCapacity).toBe(1);
+    expect(h.calls.filter((c) => c.method === "getTransaction")).toHaveLength(1);
+    const plain = await cleanRun({}, { composition: { ...hooks } });
+    expect(plain.r.status).toBe("SUCCEEDED");
+    expect("trackerCapacity" in plain.r).toBe(false);
+  });
+
+  it("anything else fails the stage boundary before the subscription; a non-function is an invalid composition", async () => {
+    const configured = limits().adapter.maxTrackedSignatures;
+    for (const value of [
+      () => 0,
+      () => configured + 1,
+      () => 1.5,
+      () => Number.NaN,
+      () => "3",
+      () => {
+        throw new Error("capacity");
+      },
+    ]) {
+      const h = harness();
+      const pending = runCpmmPoolObservation(
+        h.options({ composition: { ...hooks, trackerCapacity: value as never } }),
+      );
+      await h.to(AFTER_ALL + 60_000);
+      const r = await pending;
+      expect(r.firstFailure).toEqual({
+        stage: "STAGE_BOUNDARY",
+        code: "COMPOSITION_TRACKER_CAPACITY_INVALID",
+      });
+      expect(h.instances).toHaveLength(0);
+      expect(h.calls.filter((c) => c.method === "getTransaction")).toHaveLength(0);
+    }
+    const h = harness();
+    const r = await runCpmmPoolObservation(
+      h.options({ composition: { ...hooks, trackerCapacity: 5 as never } }),
+    );
+    expect(r.firstFailure).toEqual({ stage: "SETUP", code: "OPTIONS_INVALID:COMPOSITION" });
+    expect(h.calls).toHaveLength(0);
+  });
+});

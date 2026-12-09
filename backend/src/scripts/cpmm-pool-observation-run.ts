@@ -207,6 +207,13 @@ export interface CpmmObservationRunComposition {
    * provider-lane limits. Absent: every non-RPC lane must stay disabled, as before.
    */
   readonly providerLanes?: typeof CPMM_RUN_REVIEWED_PROVIDER_LANES.id;
+  /**
+   * V5 (contract docs/research-planning/cpmm-v5-history-retrieval-step8-contract.md §3, S2): read
+   * once, after `beforeObservation` settles and before the adapter is built. A safe integer from 1
+   * to `limits.adapter.maxTrackedSignatures` becomes the adapter's capacity for the epoch; anything
+   * else fails the stage boundary. Absent: the adapter gets the configured value, as before.
+   */
+  readonly trackerCapacity?: () => number;
 }
 
 export interface CpmmRunBeforeObservationContext {
@@ -323,6 +330,8 @@ export interface CpmmObservationRunResult {
     readonly observationWindow: { readonly start: number; readonly end: number } | null;
   };
   readonly flags: typeof CPMM_EVIDENCE_FALSE_FLAGS;
+  /** V5 only (S2): the capacity the composition set for the adapter; absent otherwise. */
+  readonly trackerCapacity?: number;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -479,9 +488,10 @@ function readComposition(value: unknown): CpmmObservationRunComposition {
     value,
     ["beforeObservation", "duringObservation", "beforeObservationSeal"],
     "OPTIONS_INVALID:COMPOSITION",
-    ["providerLanes"],
+    ["providerLanes", "trackerCapacity"],
   );
   fn(c.beforeObservation, "OPTIONS_INVALID:COMPOSITION");
+  if ("trackerCapacity" in c) fn(c.trackerCapacity, "OPTIONS_INVALID:COMPOSITION");
   fn(c.duringObservation, "OPTIONS_INVALID:COMPOSITION");
   fn(c.beforeObservationSeal, "OPTIONS_INVALID:COMPOSITION");
   if ("providerLanes" in c && c.providerLanes !== CPMM_RUN_REVIEWED_PROVIDER_LANES.id) {
@@ -493,6 +503,7 @@ function readComposition(value: unknown): CpmmObservationRunComposition {
     beforeObservationSeal:
       c.beforeObservationSeal as CpmmObservationRunComposition["beforeObservationSeal"],
     ...("providerLanes" in c ? { providerLanes: CPMM_RUN_REVIEWED_PROVIDER_LANES.id } : {}),
+    ...("trackerCapacity" in c ? { trackerCapacity: c.trackerCapacity as () => number } : {}),
   });
 }
 
@@ -825,6 +836,8 @@ export async function runCpmmPoolObservation(
   let finished = false;
   let acquisitionWindow: { start: number; end: number } | null = null;
   let observationWindow: { start: number; end: number } | null = null;
+  // V5 only (S2): the adapter capacity the composition set; null keeps the configured value.
+  let trackerCapacity: number | null = null;
   // Composition only (contract §8.1): the reserved fan-out slot's registered observer.
   let compositionObserver: ((e: PaperRequestExchangeEvidence) => void) | null = null;
   // Always true without a composition (the accepted path); with one, set at the window start.
@@ -866,6 +879,7 @@ export async function runCpmmPoolObservation(
         observationWindow: observationWindow && Object.freeze({ ...observationWindow }),
       }),
       flags: CPMM_EVIDENCE_FALSE_FLAGS,
+      ...(trackerCapacity === null ? {} : { trackerCapacity }),
     }) as CpmmObservationRunResult;
   };
 
@@ -1145,6 +1159,25 @@ export async function runCpmmPoolObservation(
         acquisitionManifest,
       );
       if (failed()) return;
+      // V5 (S2): the capacity is read once, before the adapter exists; it never changes.
+      if (o.composition.trackerCapacity !== undefined) {
+        let value: unknown;
+        try {
+          value = o.composition.trackerCapacity();
+        } catch {
+          value = null;
+        }
+        if (
+          typeof value !== "number" ||
+          !Number.isSafeInteger(value) ||
+          value < 1 ||
+          value > L.adapter.maxTrackedSignatures
+        ) {
+          fail("STAGE_BOUNDARY", "COMPOSITION_TRACKER_CAPACITY_INVALID");
+          return;
+        }
+        trackerCapacity = value;
+      }
     }
     try {
       await new Promise<void>((resolve) => {
@@ -1177,6 +1210,7 @@ export async function runCpmmPoolObservation(
         rpcUrl: o.rpcUrl,
         secrets: [...o.analysisSecrets],
         ...L.adapter,
+        ...(trackerCapacity === null ? {} : { maxTrackedSignatures: trackerCapacity }),
         maxSupportedTransactionVersion: CPMM_RUN_TRANSACTION_REQUEST.maxSupportedTransactionVersion,
       });
       ledger = new CpmmResolutionAccountingLedger({
