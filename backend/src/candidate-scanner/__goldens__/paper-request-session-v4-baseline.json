@@ -1,0 +1,511 @@
+{
+  "paced-pair": {
+    "results": [
+      {
+        "dispatched": true,
+        "ok": true,
+        "status": 200,
+        "bodyComplete": true,
+        "error": null,
+        "seq": 1
+      },
+      {
+        "dispatched": true,
+        "ok": true,
+        "status": 200,
+        "bodyComplete": true,
+        "error": null,
+        "seq": 2
+      }
+    ],
+    "status": {
+      "state": "OPEN",
+      "stopReason": null,
+      "httpAttempts": 2,
+      "budgetManagerAttempts": 2,
+      "attemptsByLane": {
+        "SOLANA_RPC": 2,
+        "RUGCHECK": 0,
+        "SOLANA_TRACKER": 0,
+        "DEXSCREENER": 0
+      },
+      "maxConcurrentByLane": {
+        "SOLANA_RPC": 1,
+        "RUGCHECK": 0,
+        "SOLANA_TRACKER": 0,
+        "DEXSCREENER": 0
+      },
+      "inFlight": 0,
+      "ledger": [
+        {
+          "seq": 1,
+          "lane": "SOLANA_RPC",
+          "owner": "FLOW",
+          "purpose": "SYNTHETIC_PURPOSE",
+          "requestedIdentity": "SYNTHETIC_1",
+          "jsonRpcId": 1,
+          "dispatchedAtMs": 1000000,
+          "completedAtMs": 1000100,
+          "httpStatus": 200,
+          "bodyComplete": true,
+          "error": null
+        },
+        {
+          "seq": 2,
+          "lane": "SOLANA_RPC",
+          "owner": "FLOW",
+          "purpose": "SYNTHETIC_PURPOSE",
+          "requestedIdentity": "SYNTHETIC_2",
+          "jsonRpcId": 2,
+          "dispatchedAtMs": 1002500,
+          "completedAtMs": 1002600,
+          "httpStatus": 200,
+          "bodyComplete": true,
+          "error": null
+        }
+      ],
+      "refusalsByReason": {}
+    },
+    "fetchCalls": 2,
+    "clockReads": 13,
+    "timersArmed": 4
+  },
+  "slow-response-holds-the-lane": {
+    "results": [
+      {
+        "dispatched": true,
+        "ok": true,
+        "status": 200,
+        "bodyComplete": true,
+        "error": null,
+        "seq": 1
+      },
+      {
+        "dispatched": true,
+        "ok": true,
+        "status": 200,
+        "bodyComplete": true,
+        "error": null,
+        "seq": 2
+      }
+    ],
+    "status": {
+      "state": "OPEN",
+      "stopReason": null,
+      "httpAttempts": 2,
+      "budgetManagerAttempts": 2,
+      "attemptsByLane": {
+        "SOLANA_RPC": 2,
+        "RUGCHECK": 0,
+        "SOLANA_TRACKER": 0,
+        "DEXSCREENER": 0
+      },
+      "maxConcurrentByLane": {
+        "SOLANA_RPC": 1,
+        "RUGCHECK": 0,
+        "SOLANA_TRACKER": 0,
+        "DEXSCREENER": 0
+      },
+      "inFlight": 0,
+      "ledger": [
+        {
+          "seq": 1,
+          "lane": "SOLANA_RPC",
+          "owner": "FLOW",
+          "purpose": "SYNTHETIC_PURPOSE",
+          "requestedIdentity": "SYNTHETIC_1",
+          "jsonRpcId": 1,
+          "dispatchedAtMs": 1000000,
+          "completedAtMs": 1007000,
+          "httpStatus": 200,
+          "bodyComplete": true,
+          "error": null
+        },
+        {
+          "seq": 2,
+          "lane": "SOLANA_RPC",
+          "owner": "FLOW",
+          "purpose": "SYNTHETIC_PURPOSE",
+          "requestedIdentity": "SYNTHETIC_2",
+          "jsonRpcId": 2,
+          "dispatchedAtMs": 1007000,
+          "completedAtMs": 1007100,
+          "httpStatus": 200,
+          "bodyComplete": true,
+          "error": null
+        }
+      ],
+      "refusalsByReason": {}
+    },
+    "fetchCalls": 2,
+    "clockReads": 10,
+    "timersArmed": 3
+  },
+  "owner-timeout": {
+    "results": [
+      {
+        "dispatched": true,
+        "ok": false,
+        "status": null,
+        "bodyComplete": false,
+        "error": "REQUEST_TIMED_OUT",
+        "seq": 1
+      },
+      {
+        "dispatched": true,
+        "ok": true,
+        "status": 200,
+        "bodyComplete": true,
+        "error": null,
+        "seq": 2
+      }
+    ],
+    "status": {
+      "state": "OPEN",
+      "stopReason": null,
+      "httpAttempts": 2,
+      "budgetManagerAttempts": 2,
+      "attemptsByLane": {
+        "SOLANA_RPC": 2,
+        "RUGCHECK": 0,
+        "SOLANA_TRACKER": 0,
+        "DEXSCREENER": 0
+      },
+      "maxConcurrentByLane": {
+        "SOLANA_RPC": 1,
+        "RUGCHECK": 0,
+        "SOLANA_TRACKER": 0,
+        "DEXSCREENER": 0
+      },
+      "inFlight": 0,
+      "ledger": [
+        {
+          "seq": 1,
+          "lane": "SOLANA_RPC",
+          "owner": "FLOW",
+          "purpose": "SYNTHETIC_PURPOSE",
+          "requestedIdentity": "SYNTHETIC_1",
+          "jsonRpcId": 1,
+          "dispatchedAtMs": 1000000,
+          "completedAtMs": 1005000,
+          "httpStatus": null,
+          "bodyComplete": false,
+          "error": "REQUEST_TIMED_OUT"
+        },
+        {
+          "seq": 2,
+          "lane": "SOLANA_RPC",
+          "owner": "FLOW",
+          "purpose": "SYNTHETIC_PURPOSE",
+          "requestedIdentity": "SYNTHETIC_2",
+          "jsonRpcId": 2,
+          "dispatchedAtMs": 1005000,
+          "completedAtMs": 1005100,
+          "httpStatus": 200,
+          "bodyComplete": true,
+          "error": null
+        }
+      ],
+      "refusalsByReason": {}
+    },
+    "fetchCalls": 2,
+    "clockReads": 10,
+    "timersArmed": 3
+  },
+  "linked-abort": {
+    "results": [
+      {
+        "dispatched": true,
+        "ok": false,
+        "status": null,
+        "bodyComplete": false,
+        "error": "REQUEST_ABORTED",
+        "seq": 1
+      }
+    ],
+    "status": {
+      "state": "OPEN",
+      "stopReason": null,
+      "httpAttempts": 1,
+      "budgetManagerAttempts": 1,
+      "attemptsByLane": {
+        "SOLANA_RPC": 1,
+        "RUGCHECK": 0,
+        "SOLANA_TRACKER": 0,
+        "DEXSCREENER": 0
+      },
+      "maxConcurrentByLane": {
+        "SOLANA_RPC": 1,
+        "RUGCHECK": 0,
+        "SOLANA_TRACKER": 0,
+        "DEXSCREENER": 0
+      },
+      "inFlight": 0,
+      "ledger": [
+        {
+          "seq": 1,
+          "lane": "SOLANA_RPC",
+          "owner": "FLOW",
+          "purpose": "SYNTHETIC_PURPOSE",
+          "requestedIdentity": "SYNTHETIC_1",
+          "jsonRpcId": 1,
+          "dispatchedAtMs": 1000000,
+          "completedAtMs": 1001000,
+          "httpStatus": null,
+          "bodyComplete": false,
+          "error": "REQUEST_ABORTED"
+        }
+      ],
+      "refusalsByReason": {}
+    },
+    "fetchCalls": 1,
+    "clockReads": 5,
+    "timersArmed": 2
+  },
+  "owner-refusal-before-and-after-pacing": {
+    "results": [
+      {
+        "dispatched": true,
+        "ok": true,
+        "status": 200,
+        "bodyComplete": true,
+        "error": null,
+        "seq": 1
+      },
+      {
+        "dispatched": false,
+        "ok": false,
+        "status": null,
+        "bodyComplete": false,
+        "error": "OWNER_LATE",
+        "seq": null
+      },
+      {
+        "dispatched": false,
+        "ok": false,
+        "status": null,
+        "bodyComplete": false,
+        "error": "OWNER_EARLY",
+        "seq": null
+      }
+    ],
+    "status": {
+      "state": "OPEN",
+      "stopReason": null,
+      "httpAttempts": 1,
+      "budgetManagerAttempts": 1,
+      "attemptsByLane": {
+        "SOLANA_RPC": 1,
+        "RUGCHECK": 0,
+        "SOLANA_TRACKER": 0,
+        "DEXSCREENER": 0
+      },
+      "maxConcurrentByLane": {
+        "SOLANA_RPC": 1,
+        "RUGCHECK": 0,
+        "SOLANA_TRACKER": 0,
+        "DEXSCREENER": 0
+      },
+      "inFlight": 0,
+      "ledger": [
+        {
+          "seq": 1,
+          "lane": "SOLANA_RPC",
+          "owner": "FLOW",
+          "purpose": "SYNTHETIC_PURPOSE",
+          "requestedIdentity": "SYNTHETIC_1",
+          "jsonRpcId": 1,
+          "dispatchedAtMs": 1000000,
+          "completedAtMs": 1000100,
+          "httpStatus": 200,
+          "bodyComplete": true,
+          "error": null
+        }
+      ],
+      "refusalsByReason": {
+        "OWNER_LATE": 1,
+        "OWNER_EARLY": 1
+      }
+    },
+    "fetchCalls": 1,
+    "clockReads": 8,
+    "timersArmed": 3
+  },
+  "precondition-decline": {
+    "results": [
+      {
+        "dispatched": false,
+        "ok": false,
+        "status": null,
+        "bodyComplete": false,
+        "error": "PRECONDITION_DECLINED",
+        "seq": null
+      }
+    ],
+    "status": {
+      "state": "OPEN",
+      "stopReason": null,
+      "httpAttempts": 0,
+      "budgetManagerAttempts": 0,
+      "attemptsByLane": {
+        "SOLANA_RPC": 0,
+        "RUGCHECK": 0,
+        "SOLANA_TRACKER": 0,
+        "DEXSCREENER": 0
+      },
+      "maxConcurrentByLane": {
+        "SOLANA_RPC": 0,
+        "RUGCHECK": 0,
+        "SOLANA_TRACKER": 0,
+        "DEXSCREENER": 0
+      },
+      "inFlight": 0,
+      "ledger": [],
+      "refusalsByReason": {}
+    },
+    "fetchCalls": 0,
+    "clockReads": 2,
+    "timersArmed": 1
+  },
+  "wait-signal-cancels-pacing": {
+    "results": [
+      {
+        "dispatched": true,
+        "ok": true,
+        "status": 200,
+        "bodyComplete": true,
+        "error": null,
+        "seq": 1
+      },
+      {
+        "dispatched": false,
+        "ok": false,
+        "status": null,
+        "bodyComplete": false,
+        "error": "CALLER_CANCELLED",
+        "seq": null
+      }
+    ],
+    "status": {
+      "state": "OPEN",
+      "stopReason": null,
+      "httpAttempts": 1,
+      "budgetManagerAttempts": 1,
+      "attemptsByLane": {
+        "SOLANA_RPC": 1,
+        "RUGCHECK": 0,
+        "SOLANA_TRACKER": 0,
+        "DEXSCREENER": 0
+      },
+      "maxConcurrentByLane": {
+        "SOLANA_RPC": 1,
+        "RUGCHECK": 0,
+        "SOLANA_TRACKER": 0,
+        "DEXSCREENER": 0
+      },
+      "inFlight": 0,
+      "ledger": [
+        {
+          "seq": 1,
+          "lane": "SOLANA_RPC",
+          "owner": "FLOW",
+          "purpose": "SYNTHETIC_PURPOSE",
+          "requestedIdentity": "SYNTHETIC_1",
+          "jsonRpcId": 1,
+          "dispatchedAtMs": 1000000,
+          "completedAtMs": 1000100,
+          "httpStatus": 200,
+          "bodyComplete": true,
+          "error": null
+        }
+      ],
+      "refusalsByReason": {
+        "CALLER_CANCELLED": 1
+      }
+    },
+    "fetchCalls": 1,
+    "clockReads": 9,
+    "timersArmed": 3
+  },
+  "lane-ceiling": {
+    "results": [
+      {
+        "dispatched": true,
+        "ok": true,
+        "status": 200,
+        "bodyComplete": true,
+        "error": null,
+        "seq": 1
+      },
+      {
+        "dispatched": true,
+        "ok": true,
+        "status": 200,
+        "bodyComplete": true,
+        "error": null,
+        "seq": 2
+      },
+      {
+        "dispatched": false,
+        "ok": false,
+        "status": null,
+        "bodyComplete": false,
+        "error": "SOLANA_RPC_ATTEMPT_CEILING_REACHED",
+        "seq": null
+      }
+    ],
+    "status": {
+      "state": "OPEN",
+      "stopReason": null,
+      "httpAttempts": 2,
+      "budgetManagerAttempts": 2,
+      "attemptsByLane": {
+        "SOLANA_RPC": 2,
+        "RUGCHECK": 0,
+        "SOLANA_TRACKER": 0,
+        "DEXSCREENER": 0
+      },
+      "maxConcurrentByLane": {
+        "SOLANA_RPC": 1,
+        "RUGCHECK": 0,
+        "SOLANA_TRACKER": 0,
+        "DEXSCREENER": 0
+      },
+      "inFlight": 0,
+      "ledger": [
+        {
+          "seq": 1,
+          "lane": "SOLANA_RPC",
+          "owner": "FLOW",
+          "purpose": "SYNTHETIC_PURPOSE",
+          "requestedIdentity": "SYNTHETIC_1",
+          "jsonRpcId": 1,
+          "dispatchedAtMs": 1000000,
+          "completedAtMs": 1000100,
+          "httpStatus": 200,
+          "bodyComplete": true,
+          "error": null
+        },
+        {
+          "seq": 2,
+          "lane": "SOLANA_RPC",
+          "owner": "FLOW",
+          "purpose": "SYNTHETIC_PURPOSE",
+          "requestedIdentity": "SYNTHETIC_2",
+          "jsonRpcId": 2,
+          "dispatchedAtMs": 1002500,
+          "completedAtMs": 1002600,
+          "httpStatus": 200,
+          "bodyComplete": true,
+          "error": null
+        }
+      ],
+      "refusalsByReason": {
+        "SOLANA_RPC_ATTEMPT_CEILING_REACHED": 1
+      }
+    },
+    "fetchCalls": 2,
+    "clockReads": 14,
+    "timersArmed": 4
+  }
+}

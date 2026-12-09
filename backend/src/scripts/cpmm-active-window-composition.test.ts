@@ -4942,3 +4942,75 @@ describe("T3: V4 provider requirements in the composition (§14)", () => {
     });
   }, 300_000);
 });
+
+// ---------------------------------------------------------------------------------------------
+// S0: V4 byte-identity goldens for the V5 offline foundation (V4-R3). Captured at 9cc5078 before
+// any V5 change. One representative run per existing profile (V1 to V4), with the fake transports
+// and virtual clock above. The golden records, per run, the SHA-256 of every sealed file (the run's
+// temporary root normalized) and of its verification. Set V5_S0_WRITE_GOLDENS=1 to (re)write it.
+// ---------------------------------------------------------------------------------------------
+
+const S0_GOLDEN = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "__goldens__",
+  "v4-s0-composition.json",
+);
+
+describe("S0: V4 byte-identity goldens (V4-R3)", () => {
+  beforeAll(async () => {
+    const [pda] = await PublicKey.findProgramAddress(
+      [Buffer.from(CPMM_LP_MINT_SEED_PINNED), new PublicKey(FIXTURE_CPMM_POOL_ADDRESS).toBytes()],
+      new PublicKey(RAYDIUM_CPMM_PROGRAM_ID),
+    );
+    LP_MINT = pda.toBase58();
+  });
+
+  const normalize = (text: string, roots: readonly string[]) => {
+    let t = text;
+    for (const root of roots) {
+      for (const form of [root.split("\\").join("\\\\"), root, root.split("\\").join("/")]) {
+        t = t.split(form).join("<ROOT>");
+      }
+    }
+    return t;
+  };
+  const json = (v: unknown) =>
+    JSON.stringify(v, (_k, x) => (typeof x === "bigint" ? `${x.toString()}n` : x));
+
+  const capture = async (s: Scenario, secured: boolean) => {
+    const { h, r } = await compose(s);
+    const roots = [h.root, TMP];
+    const files: Record<string, string> = {};
+    for (const f of allFiles(h.root).sort()) {
+      const rel = path.relative(h.root, f).split(path.sep).join("/");
+      files[rel] = sha(normalize(readFileSync(f).toString("utf8"), roots));
+    }
+    const v = secured ? await verifyV3(h, r) : verifyResult(h, r);
+    return {
+      outcome: r.outcome,
+      files,
+      verification: {
+        status: v.status,
+        codes: [...v.codes],
+        sha256: sha(normalize(json(v), roots)),
+      },
+    };
+  };
+
+  it("V1 to V4 runs reproduce the 9cc5078 golden byte for byte", async () => {
+    const actual = {
+      V1: await capture(ACTIVE, false),
+      V2: await capture(
+        { ...ACTIVE, over: { limits: PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V2 } },
+        false,
+      ),
+      V3: await capture(v3(), true),
+      V4: await capture(v4(), true),
+    };
+    if (process.env.V5_S0_WRITE_GOLDENS === "1") {
+      writeFileSync(S0_GOLDEN, `${JSON.stringify(actual, null, 2)}\n`, { flag: "wx" });
+    }
+    expect(existsSync(S0_GOLDEN)).toBe(true);
+    expect(actual).toEqual(JSON.parse(readFileSync(S0_GOLDEN, "utf8")));
+  }, 300_000);
+});
