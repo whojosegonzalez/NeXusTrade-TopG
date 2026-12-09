@@ -62,6 +62,12 @@ test("the CPMM script suites are an explicit, guarded offline selection with env
     "src/candidate-scanner/RaydiumCpmmLpEvidence.test.ts",
     "src/candidate-scanner/CpmmPaperSecurityContext.test.ts",
     "src/scripts/cpmm-security-evidence.test.ts",
+    "src/candidate-scanner/PaperRequestSession.v4-baseline.test.ts",
+    "src/candidate-scanner/PaperRequestSession.dispatch-window.test.ts",
+    "src/candidate-scanner/CpmmHistoryRetrievalScheduler.test.ts",
+    "src/scripts/cpmm-history-retrieval-evidence.test.ts",
+    "src/scripts/cpmm-history-retrieval-verification.test.ts",
+    "src/scripts/cpmm-active-window-v5-paired.test.ts",
   ]);
   assert.ok(config.test.include.every((p) => !/[*?{}[\]]/.test(p)));
   assert.equal(config.test.setupFiles.length, 1);
