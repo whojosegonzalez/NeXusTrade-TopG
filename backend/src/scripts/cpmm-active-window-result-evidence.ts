@@ -48,6 +48,7 @@ import { deriveEvidenceSecrets, sanitizeEvidenceBytes } from "./evidence-credent
 import { readCpmmHistoryRetrievalBundle } from "./cpmm-history-retrieval-evidence.js";
 import {
   readCpmmSealedBootstrapPage,
+  readCpmmSealedTrackerEvidence,
   verifyCpmmHistoryRetrieval,
   type CpmmHistoryRetrievalVerification,
 } from "./cpmm-history-retrieval-verification.js";
@@ -2460,6 +2461,7 @@ function checkHistoryRole(
   const role = own(manifest, "retrieval");
   const roles = arr(own(manifest, "sources"));
   const bootstrap = roles.find((r) => own(r, "role") === "BOOTSTRAP");
+  const observation = roles.find((r) => own(r, "role") === "OBSERVATION");
   const bootstrapVerified =
     capture.section?.roles.find((r) => r.role === "BOOTSTRAP")?.integrity === "VERIFIED";
   const observationVerified =
@@ -2481,6 +2483,15 @@ function checkHistoryRole(
             get(options, "sources", "bootstrap"),
             own(bootstrap, "manifestSha256"),
             history,
+          )
+        : null,
+    // The tracker's sealed responses and resolution-ledger records, read only from a verified
+    // observation through the manifest digest the result records.
+    trackerEvidence:
+      observationVerified && own(observation, "status") === "PRESENT"
+        ? readCpmmSealedTrackerEvidence(
+            get(options, "sources", "observation"),
+            own(observation, "manifestSha256"),
           )
         : null,
     bundle:

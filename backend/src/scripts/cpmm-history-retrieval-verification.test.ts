@@ -2,7 +2,9 @@
  * V5 history verification (contract §8, §9, revision 5.3) over synthetic inputs: the binding
  * checks, R1–R5, the dispositions (R3: complete HTTP errors, RPC errors and null results keep their
  * own; a transaction result's signature is checked), conformance, tiers, the observed timing
- * report, attribution and the sealed bootstrap page. Offline; no session, no network.
+ * report, attribution, the sealed bootstrap page and (revision 5.3a) the sealed tracker evidence:
+ * a tracker copy is judged from its sealed response, and check 8 counts reservations as well as
+ * dispatches. Offline; no session, no network.
  */
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -34,6 +36,7 @@ import {
   CPMM_HISTORY_TRANSACTION_VERSION,
   cpmmHistoryCanonicalJson,
   readCpmmSealedBootstrapPage,
+  readCpmmSealedTrackerEvidence,
   verifyCpmmHistoryRetrieval,
   type CpmmHistoryRetrievalVerificationInput,
 } from "./cpmm-history-retrieval-verification.js";
@@ -67,7 +70,14 @@ function records(n: number): CpmmHistoryPageRecord[] {
 
 /** The input, loosely typed and mutable so each case can damage it. */
 interface World {
-  input: { -readonly [K in keyof CpmmHistoryRetrievalVerificationInput]: Doc | null } & {
+  input: {
+    -readonly [K in Exclude<
+      keyof CpmmHistoryRetrievalVerificationInput,
+      "trackerEvidence"
+    >]: Doc | null;
+  } & {
+    /** Absent: genuine sealed tracker evidence for the ledger's tracker entries (see `run`). */
+    trackerEvidence?: Doc | null;
     manifest: Doc;
     lifecycle: Doc;
     decisionState: Doc | null;
@@ -179,13 +189,96 @@ function world(n = 4, o: { dispatched?: number } = {}): World {
   } as unknown as World["input"];
   return { input, L, B, scheduler, ledger };
 }
+/**
+ * Genuine sealed tracker evidence for every tracker entry in the ledger: a transaction naming the
+ * requested signature, and a reserved resolution-ledger record per signature. A case that sets
+ * `trackerEvidence` itself (including null) replaces it.
+ */
+function genuineTracker(w: World): Doc {
+  const tracker = (w.input.observationLedger?.entries ?? []).filter(
+    (e) => e.purpose === CPMM_TX_PURPOSE,
+  );
+  return {
+    responses: new Map(
+      tracker.map((e) => [
+        e.seq,
+        { state: "ORIGINAL", text: tx(e.requestedIdentity, e.jsonRpcId) },
+      ]),
+    ),
+    ledgerRecords: [...new Set(tracker.map((e) => e.requestedIdentity as string))].map((s) => ({
+      signature: s,
+      factKind: "RESOLVED_SWAPS",
+    })),
+  };
+}
 const run = (w: World) =>
-  verifyCpmmHistoryRetrieval(w.input as unknown as CpmmHistoryRetrievalVerificationInput);
+  verifyCpmmHistoryRetrieval({
+    ...w.input,
+    trackerEvidence:
+      w.input.trackerEvidence === undefined ? genuineTracker(w) : w.input.trackerEvidence,
+  } as unknown as CpmmHistoryRetrievalVerificationInput);
 /** Rewrites an exchange in both L and B (a genuine exchange of another shape). */
 function both(w: World, i: number, entry: Partial<Doc>, body?: Doc | null) {
   Object.assign(w.L[i]!, entry);
   w.B[i]!.entry = { ...w.L[i]! };
   if (body !== undefined) w.B[i]!.body = body;
+}
+/** A tracker exchange in the verified ledger: complete, HTTP 200, no error. */
+function trackerEntry(seq: number, signature: string, dispatchedAtMs: number): Doc {
+  return {
+    seq,
+    lane: "SOLANA_RPC",
+    owner: "FLOW",
+    purpose: CPMM_TX_PURPOSE,
+    requestedIdentity: signature,
+    jsonRpcId: seq,
+    dispatchedAtMs,
+    completedAtMs: dispatchedAtMs + 300,
+    httpStatus: 200,
+    bodyComplete: true,
+    error: null,
+  };
+}
+/**
+ * H 3, ranks 1 and 3 retrieved; rank 2 skipped at run time as covered by the tracker's copy
+ * (seq 5, completed before the skip).
+ */
+function coveredWorld(): World {
+  const w = world(3, { dispatched: 2 });
+  w.L[1]!.requestedIdentity = sig(3);
+  both(w, 1, {}, { state: "ORIGINAL", text: tx(sig(3), 101) });
+  w.B[1]!.requestBody = cpmmGetTransactionRequestBody(
+    sig(3),
+    101,
+    CPMM_HISTORY_TRANSACTION_VERSION,
+  );
+  w.scheduler.classifications = [
+    {
+      rank: 2,
+      signature: sig(2),
+      classification: "HISTORY_COVERED",
+      atMs: T_ACK + 2_000,
+      phase: "RUN",
+    },
+  ];
+  w.input.observationLedger!.entries.push(trackerEntry(5, sig(2), T_ACK - 1_000));
+  return w;
+}
+/** Complete HTTP 200 tracker bodies that are not a transaction naming the requested signature. */
+const NOT_USABLE: readonly [string, (id: number) => string][] = [
+  ["a null result", (id) => JSON.stringify({ jsonrpc: "2.0", id, result: null })],
+  [
+    "an RPC error",
+    (id) => JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32_000, message: "x" } }),
+  ],
+  ["another signature", (id) => tx(sig(9), id)],
+];
+/** The world's genuine sealed tracker evidence with one response replaced. */
+function withResponse(w: World, seq: number, response: Doc): Doc {
+  const ev = genuineTracker(w);
+  (ev.responses as Map<number, Doc>).set(seq, response);
+  w.input.trackerEvidence = ev;
+  return ev;
 }
 
 describe("V5 history verification: genuine, unavailable and zero-entry inputs", () => {
@@ -514,7 +607,10 @@ describe("V5 history verification: binding checks and conformance", () => {
       });
     }
     const c = run(capacity);
-    expect(c.findings).toEqual(["TRACKER_CAPACITY_EXCEEDED"]);
+    expect(c.findings).toEqual([
+      "TRACKER_CAPACITY_EXCEEDED:DISPATCHES",
+      "TRACKER_CAPACITY_EXCEEDED:RESERVATIONS",
+    ]);
     expect(c.coverage).toBe("REFUSED");
   });
 
@@ -587,37 +683,7 @@ describe("V5 history verification: tiers and the attempt log", () => {
   });
 
   it("a run-time covered skip needs usable tracker evidence before it; a run-time reserved skip is never supported", () => {
-    const w = world(3, { dispatched: 2 });
-    // Rank 2 was skipped as covered; ranks 1 and 3 were retrieved.
-    w.L[1]!.requestedIdentity = sig(3);
-    both(w, 1, {}, { state: "ORIGINAL", text: tx(sig(3), 101) });
-    w.B[1]!.requestBody = cpmmGetTransactionRequestBody(
-      sig(3),
-      101,
-      CPMM_HISTORY_TRANSACTION_VERSION,
-    );
-    w.scheduler.classifications = [
-      {
-        rank: 2,
-        signature: sig(2),
-        classification: "HISTORY_COVERED",
-        atMs: T_ACK + 2_000,
-        phase: "RUN",
-      },
-    ];
-    w.input.observationLedger!.entries.push({
-      seq: 5,
-      lane: "SOLANA_RPC",
-      owner: "FLOW",
-      purpose: CPMM_TX_PURPOSE,
-      requestedIdentity: sig(2),
-      jsonRpcId: 5,
-      dispatchedAtMs: T_ACK - 1_000,
-      completedAtMs: T_ACK - 700,
-      httpStatus: 200,
-      bodyComplete: true,
-      error: null,
-    });
+    const w = coveredWorld();
     const v = run(w);
     expect(v.findings).toEqual([]);
     expect(v.classifications[0]).toMatchObject({
@@ -779,6 +845,167 @@ describe("V5 history verification: the observed timing report", () => {
   });
 });
 
+describe("V5 history verification: sealed tracker evidence (revision 5.3a)", () => {
+  /** world() with a tracker copy of rank 1's signature: complete, HTTP 200, before D. */
+  const duplicate = () => {
+    const w = world();
+    w.input.observationLedger!.entries.push(trackerEntry(70, sig(1), T_ACK + 20_000));
+    return w;
+  };
+  const copyOf = (w: World) => run(w).dispositions[0]!;
+
+  it("a complete HTTP 200 tracker response with a null result, an RPC error or another signature is not a usable copy: the valid history copy wins", () => {
+    expect(copyOf(duplicate())).toMatchObject({
+      disposition: "RETRIEVED",
+      annotations: [
+        { annotation: "DUPLICATE_OF_TRACKED", trackerCopy: "USABLE_BY_D", copyUsed: "TRACKER" },
+      ],
+    });
+    for (const [label, body] of NOT_USABLE) {
+      const w = duplicate();
+      withResponse(w, 70, { state: "ORIGINAL", text: body(70) });
+      const v = run(w);
+      expect(v.findings, label).toEqual([]);
+      expect(v.coverage, label).toBe("AVAILABLE");
+      expect(v.dispositions[0], label).toMatchObject({
+        disposition: "RETRIEVED",
+        annotations: [
+          { annotation: "DUPLICATE_OF_TRACKED", trackerCopy: "FAILED", copyUsed: "HISTORY" },
+        ],
+      });
+    }
+    // A sealed body that cannot be read is not evidence of a usable copy either.
+    for (const response of [{ state: "REDACTED" }, { state: "UNAVAILABLE" }]) {
+      const w = duplicate();
+      withResponse(w, 70, response);
+      expect(copyOf(w).annotations).toEqual([
+        { annotation: "DUPLICATE_OF_TRACKED", trackerCopy: "UNVERIFIED", copyUsed: "HISTORY" },
+      ]);
+    }
+    const missing = duplicate();
+    (withResponse(missing, 70, {}).responses as Map<number, Doc>).delete(70);
+    expect(copyOf(missing).annotations).toEqual([
+      { annotation: "DUPLICATE_OF_TRACKED", trackerCopy: "UNVERIFIED", copyUsed: "HISTORY" },
+    ]);
+  });
+
+  it("HISTORY_COVERED is VERIFIED only by a sealed transaction naming the signature; a body that cannot be read leaves it recorded only", () => {
+    for (const [label, body] of NOT_USABLE) {
+      const w = coveredWorld();
+      withResponse(w, 5, { state: "ORIGINAL", text: body(5) });
+      const v = run(w);
+      expect(v.classifications[0], label).toMatchObject({ tier: "UNSUPPORTED" });
+      expect(v.findings, label).toEqual([
+        "HISTORY_CLAIM_UNSUPPORTED:HISTORY_COVERED:2",
+        "HISTORY_ORDER_UNSUPPORTED:RANK_2",
+      ]);
+    }
+    const redacted = coveredWorld();
+    withResponse(redacted, 5, { state: "REDACTED" });
+    const r = run(redacted);
+    expect(r.classifications[0]).toMatchObject({ tier: "RECORDED_ONLY" });
+    expect(r.findings).toEqual([]);
+    const none = coveredWorld();
+    none.input.trackerEvidence = null;
+    expect(run(none).classifications[0]).toMatchObject({ tier: "RECORDED_ONLY" });
+  });
+
+  /** H 4 (capacity 18): two tracker dispatches after the history, within the budget. */
+  const reserving = (extra: { signature: string; factKind: string | null }[]) => {
+    const w = world();
+    const entries = w.input.observationLedger!.entries;
+    entries.push(trackerEntry(200, "T0", T_ACK + 12_000), trackerEntry(201, "T1", T_ACK + 14_500));
+    const ev = genuineTracker(w);
+    ev.ledgerRecords = [...(ev.ledgerRecords as Doc[]), ...extra];
+    w.input.trackerEvidence = ev;
+    return w;
+  };
+  const facts = (n: number, factKind: string | null, prefix = "R") =>
+    Array.from({ length: n }, (_, i) => ({ signature: `${prefix}${i}`, factKind }));
+
+  it("check 8 counts the tracker's reservations as well as its dispatches against 22 − H", () => {
+    // Two dispatches, 19 reservations (17 refused after the reservation): over 18.
+    const over = run(reserving(facts(17, "REQUEST_REFUSED")));
+    expect(over.findings).toEqual(["TRACKER_CAPACITY_EXCEEDED:RESERVATIONS"]);
+    expect(over.coverage).toBe("REFUSED");
+    expect(over.derived).toMatchObject({
+      trackerCapacity: 18,
+      trackerDispatches: 2,
+      trackerReservations: { evidence: "VERIFIED", count: 19, lowerBound: 19, upperBound: 19 },
+    });
+    // Exactly at the capacity, with every fact given before a reservation left out.
+    const at = run(
+      reserving([
+        ...facts(16, "REQUEST_REFUSED"),
+        { signature: "X1", factKind: "TRACKING_CAPACITY_REACHED" },
+        { signature: "X2", factKind: "INVALID_GATE" },
+        { signature: "X3", factKind: "INVALID_NOTIFICATION" },
+        { signature: "X4", factKind: "DUPLICATE_NOTIFICATION" },
+      ]),
+    );
+    expect(at.findings).toEqual([]);
+    expect(at.coverage).toBe("AVAILABLE");
+    expect(at.derived.trackerReservations).toEqual({
+      evidence: "VERIFIED",
+      count: 18,
+      lowerBound: 18,
+      upperBound: 18,
+    });
+    // A dispatch with no reserving record: the records are incomplete, not a count of zero.
+    const w = reserving([]);
+    (w.input.trackerEvidence!.ledgerRecords as Doc[]).length = 0;
+    expect(run(w).derived.trackerReservations).toEqual({
+      evidence: "TRUNCATED",
+      count: null,
+      lowerBound: 2,
+      upperBound: 2,
+    });
+  });
+
+  it("truncated reservation evidence is never a verified count: a possible excess is unavailable, an established one refuses", () => {
+    // 16 known reservations and 3 unknown facts: between 16 and 19, so it may exceed 18.
+    const maybe = run(reserving([...facts(14, "REQUEST_REFUSED"), ...facts(3, null, "U")]));
+    expect(maybe.findings).toEqual([]);
+    expect(maybe.coverage).toBe("UNAVAILABLE");
+    expect(maybe.unavailable).toEqual(["TRACKER_RESERVATIONS_TRUNCATED"]);
+    expect(maybe.derived.trackerReservations).toEqual({
+      evidence: "TRUNCATED",
+      count: null,
+      lowerBound: 16,
+      upperBound: 19,
+    });
+    // Unknown facts that cannot reach the capacity: still no count, but nothing unavailable.
+    const within = run(reserving(facts(1, null, "U")));
+    expect(within.coverage).toBe("AVAILABLE");
+    expect(within.derived.trackerReservations).toEqual({
+      evidence: "TRUNCATED",
+      count: null,
+      lowerBound: 2,
+      upperBound: 3,
+    });
+    // Known reservations alone over the capacity: an established excess, whatever is unknown.
+    const excess = run(reserving([...facts(17, "REQUEST_REFUSED"), ...facts(1, null, "U")]));
+    expect(excess.findings).toEqual(["TRACKER_CAPACITY_EXCEEDED:RESERVATIONS"]);
+    expect(excess.coverage).toBe("REFUSED");
+    expect(excess.derived.trackerReservations).toMatchObject({
+      evidence: "TRUNCATED",
+      count: null,
+    });
+    // No resolution-ledger records: only the dispatched signatures bound it from below.
+    const unread = reserving([]);
+    unread.input.trackerEvidence!.ledgerRecords = null;
+    const u = run(unread);
+    expect(u.coverage).toBe("UNAVAILABLE");
+    expect(u.unavailable).toEqual(["TRACKER_RESERVATIONS_UNAVAILABLE"]);
+    expect(u.derived.trackerReservations).toEqual({
+      evidence: "UNAVAILABLE",
+      count: null,
+      lowerBound: 2,
+      upperBound: null,
+    });
+  });
+});
+
 describe("V5 sealed bootstrap page", () => {
   const dirs: string[] = [];
   afterAll(() => {
@@ -827,6 +1054,112 @@ describe("V5 sealed bootstrap page", () => {
     expect(readCpmmSealedBootstrapPage("relative", b.digest, V5.history)).toBeNull();
     const t = bundle({ path: "exchanges/../../outside.json" });
     expect(readCpmmSealedBootstrapPage(t.dir, t.digest, V5.history)).toBeNull();
+  });
+});
+
+describe("V5 sealed tracker evidence (observation bundle reader)", () => {
+  const dirs: string[] = [];
+  afterAll(() => {
+    for (const d of dirs) rmSync(d, { recursive: true, force: true });
+  });
+  const payload = (text: string, o: { redacted?: boolean; base64?: boolean } = {}) => ({
+    originalSha256: sha(text),
+    storedEncoding: o.base64 === true ? "base64" : "utf8",
+    stored: o.base64 === true ? Buffer.from(text).toString("base64") : text,
+    payloadRedacted: o.redacted === true,
+    payloadOmitted: null,
+    withheldReason: null,
+  });
+  const exchange = (seq: number, purpose: string, body: Doc | null, bodyState = "COMPLETE") => ({
+    kind: "CPMM_OBSERVATION_EXCHANGE",
+    entry: { seq, purpose, jsonRpcId: seq },
+    bodyState,
+    body,
+  });
+  const observation = (o: { ledgerStatus?: string; tamper?: string; extra?: Doc[] } = {}) => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "v5-observation-"));
+    dirs.push(dir);
+    mkdirSync(path.join(dir, "exchanges"));
+    const files: Doc[] = [];
+    const put = (rel: string, doc: unknown) => {
+      const text = `${JSON.stringify(doc)}\n`;
+      writeFileSync(path.join(dir, ...rel.split("/")), text);
+      files.push({ path: rel, bytes: text.length, sha256: sha(text) });
+    };
+    put("exchanges/000003.json", exchange(3, CPMM_TX_PURPOSE, payload(tx(sig(1), 3))));
+    put(
+      "exchanges/000004.json",
+      exchange(4, CPMM_TX_PURPOSE, payload(tx(sig(2), 4), { base64: true })),
+    );
+    put("exchanges/000005.json", exchange(5, CPMM_TX_PURPOSE, payload("x", { redacted: true })));
+    put("exchanges/000006.json", exchange(6, CPMM_TX_PURPOSE, null, "NOT_READ"));
+    put("exchanges/000007.json", exchange(7, "CPMM_POOL_ACCOUNT", payload("{}")));
+    put(
+      "exchanges/000008.json",
+      exchange(8, CPMM_TX_PURPOSE, {
+        ...payload(tx(sig(3), 8)),
+        originalSha256: sha("another body"),
+      }),
+    );
+    put("ledger.json", {
+      records:
+        o.ledgerStatus === undefined
+          ? {
+              status: "READ",
+              value: [
+                { signature: sig(1), factKind: "RESOLVED_SWAPS", disposition: "RESOLVED" },
+                { signature: sig(2), factKind: null, disposition: "PENDING" },
+              ],
+            }
+          : { status: o.ledgerStatus },
+      epochs: { status: "READ", value: [] },
+    });
+    for (const e of o.extra ?? []) put(e.path as string, e.doc);
+    if (o.tamper !== undefined) writeFileSync(path.join(dir, ...o.tamper.split("/")), "{}\n");
+    const manifest = `${JSON.stringify({ files })}\n`;
+    writeFileSync(path.join(dir, "cpmm-observation-manifest.json"), manifest);
+    return { dir, digest: sha(manifest) };
+  };
+
+  it("reads tracker bodies by seq and the resolution-ledger facts through the manifest digest", () => {
+    const b = observation();
+    const ev = readCpmmSealedTrackerEvidence(b.dir, b.digest)!;
+    expect([...ev.responses.keys()]).toEqual([3, 4, 5, 6, 8]);
+    expect(ev.responses.get(3)).toEqual({ state: "ORIGINAL", text: tx(sig(1), 3) });
+    expect(ev.responses.get(4)).toEqual({ state: "ORIGINAL", text: tx(sig(2), 4) });
+    expect(ev.responses.get(5)).toEqual({ state: "REDACTED" });
+    expect(ev.responses.get(6)).toEqual({ state: "UNAVAILABLE" });
+    // Stored bytes that are not the original's: not read as the response.
+    expect(ev.responses.get(8)).toEqual({ state: "UNAVAILABLE" });
+    expect(ev.ledgerRecords).toEqual([
+      { signature: sig(1), factKind: "RESOLVED_SWAPS" },
+      { signature: sig(2), factKind: null },
+    ]);
+    // Records the recorder did not supply are not read as an empty list.
+    const n = observation({ ledgerStatus: "NOT_SUPPLIED" });
+    expect(readCpmmSealedTrackerEvidence(n.dir, n.digest)!.ledgerRecords).toBeNull();
+  });
+
+  it("refuses a wrong digest, an altered listed file, a relative directory and a repeated seq", () => {
+    const b = observation();
+    expect(readCpmmSealedTrackerEvidence(b.dir, "0".repeat(64))).toBeNull();
+    expect(readCpmmSealedTrackerEvidence("relative", b.digest)).toBeNull();
+    const t = observation({ tamper: "exchanges/000003.json" });
+    expect(readCpmmSealedTrackerEvidence(t.dir, t.digest)).toBeNull();
+    const l = observation({ tamper: "ledger.json" });
+    expect(readCpmmSealedTrackerEvidence(l.dir, l.digest)).toBeNull();
+    const r = observation({
+      extra: [
+        {
+          path: "exchanges/000009.json",
+          doc: exchange(3, CPMM_TX_PURPOSE, payload(tx(sig(3), 3))),
+        },
+      ],
+    });
+    expect(readCpmmSealedTrackerEvidence(r.dir, r.digest)).toBeNull();
+    // A listed path outside the sealed shape is never read.
+    const o = observation({ extra: [{ path: "exchanges/index.json", doc: { exchanges: [] } }] });
+    expect(readCpmmSealedTrackerEvidence(o.dir, o.digest)).not.toBeNull();
   });
 });
 

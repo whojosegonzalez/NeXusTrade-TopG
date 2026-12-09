@@ -35,6 +35,7 @@ import { cpmmActiveWindowProfileSha256 } from "./cpmm-active-window-result-evide
 import {
   CPMM_HISTORY_TRANSACTION_VERSION,
   verifyCpmmHistoryRetrieval,
+  type CpmmSealedTrackerResponse,
   type CpmmHistoryRetrievalVerification,
 } from "./cpmm-history-retrieval-verification.js";
 
@@ -208,6 +209,8 @@ async function runShape(shape: Shape, v5: boolean): Promise<RunResult> {
   }
   const s = sched;
   const trackerAt: number[] = [];
+  const trackerResponses = new Map<number, CpmmSealedTrackerResponse>();
+  const trackerRecords: { signature: string; factKind: string | null }[] = [];
   let tseq = 0;
   shape.notifications.forEach((n, i) => {
     vt.at(n.at, () => {
@@ -236,6 +239,16 @@ async function runShape(shape: Shape, v5: boolean): Promise<RunResult> {
         .then((x) => {
           owner.active--;
           if (x.entry !== undefined) trackerAt.push(x.entry.dispatchedAtMs);
+          // The tracker's sealed evidence, as the observation bundle would hold it.
+          trackerRecords.push({ signature, factKind: "RESOLVED_SWAPS" });
+          if (x.entry !== undefined) {
+            trackerResponses.set(
+              x.entry.seq,
+              x.bodyComplete && x.text !== undefined
+                ? { state: "ORIGINAL", text: x.text }
+                : { state: "UNAVAILABLE" },
+            );
+          }
           transitions.push({
             seq: ++tseq,
             kind: "ACCOUNT_SETTLED",
@@ -330,6 +343,7 @@ async function runShape(shape: Shape, v5: boolean): Promise<RunResult> {
       },
       observationLedger: { entries: ledger } as never,
       bootstrapPage: { seq: 1, completedAtMs: T0, set },
+      trackerEvidence: { responses: trackerResponses, ledgerRecords: trackerRecords },
       bundle: {
         status: "READ",
         manifestSha256: "b".repeat(64),

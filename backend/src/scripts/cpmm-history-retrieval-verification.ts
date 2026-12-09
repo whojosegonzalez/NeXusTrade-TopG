@@ -1,12 +1,14 @@
 /**
  * V5 history verification (contract docs/research-planning/cpmm-v5-history-retrieval-step8-contract.md
- * §8, §9, revision 5.3): the profile binding (checks 1–8), the one-for-one ledger binding (R1–R5),
+ * §8, §9, revision 5.3, 5.3a): the profile binding (checks 1–8, check 8 over the tracker's
+ * dispatches and its sealed reservations), the one-for-one ledger binding (R1–R5),
  * dispositions with annotations, conformance checks, tiers over sealed brackets, the observed timing
  * report and attribution fixed at `NOT_ESTABLISHED`.
  *
  * Report-only and read-only. Every run constant comes from the frozen V5 profile passed in, never
  * from the bundle. Every timing and budget check uses the verified observation ledger's values;
- * the bundle supplies response content only for pairs that R1–R3 bound. Nothing here changes `W`,
+ * the bundle supplies response content only for pairs that R1–R3 bound, and the observation's
+ * sealed tracker responses decide whether a tracker copy is usable. Nothing here changes `W`,
  * Q, the decision or any eligibility verdict, and the one-minute reconciliation never reads it.
  */
 import { createHash } from "node:crypto";
@@ -23,7 +25,10 @@ import {
   CPMM_TX_PURPOSE,
   cpmmGetTransactionRequestBody,
 } from "../candidate-scanner/RaydiumCpmmTransactionSourceAdapter.js";
-import type { CpmmObservationSessionLedger } from "./cpmm-pool-observation-evidence.js";
+import {
+  CPMM_EVIDENCE_FILES,
+  type CpmmObservationSessionLedger,
+} from "./cpmm-pool-observation-evidence.js";
 import { analyzePoolActivityResponse } from "./cpmm-pool-activity-check.js";
 import { CPMM_RUN_TRANSACTION_REQUEST } from "./cpmm-pool-observation-run.js";
 import {
@@ -65,7 +70,7 @@ const REFUSING = [
   /^HISTORY_CONSTANTS_MISMATCH$/,
   /^HISTORY_SET_MISMATCH$/,
   /^HISTORY_SCHEDULER_EVIDENCE_MISSING$/,
-  /^TRACKER_CAPACITY_EXCEEDED$/,
+  /^TRACKER_CAPACITY_EXCEEDED:(DISPATCHES|RESERVATIONS)$/,
   /^RETRIEVAL_/,
   /^HISTORY_DISPATCH_OUTSIDE_WINDOW/,
   /^HISTORY_BUDGET_EXCEEDED$/,
@@ -175,6 +180,106 @@ export function readCpmmSealedBootstrapPage(
   }
 }
 
+/** A sealed tracker response body, as the observation bundle holds it. */
+export type CpmmSealedTrackerResponse =
+  | { readonly state: "ORIGINAL"; readonly text: string }
+  | { readonly state: "REDACTED" | "UNAVAILABLE" };
+
+/** One resolution-ledger record: the signature and the adapter's verbatim fact kind. */
+export interface CpmmSealedTrackerRecord {
+  readonly signature: string;
+  /** Null while pending or after an exception: whether the adapter reserved it is not known. */
+  readonly factKind: string | null;
+}
+
+/** The observation bundle's sealed tracker evidence (contract §8.1, §8.4, §9 check 8). */
+export interface CpmmSealedTrackerEvidence {
+  /** Tracker (`CPMM_TX_PURPOSE`) response bodies by session `seq`. */
+  readonly responses: ReadonlyMap<number, CpmmSealedTrackerResponse>;
+  /** Every resolution-ledger record, or null when the ledger's records were not read. */
+  readonly ledgerRecords: readonly CpmmSealedTrackerRecord[] | null;
+}
+
+/**
+ * The adapter's facts given before it reserves a signature: an invalid notification or gate, a
+ * signature already reserved, and the capacity refusal itself. Every other fact follows a
+ * reservation (`RaydiumCpmmTransactionSourceAdapter.resolve`, steps 1–2).
+ */
+const NOT_RESERVED_FACTS = new Set([
+  "INVALID_NOTIFICATION",
+  "INVALID_GATE",
+  "DUPLICATE_NOTIFICATION",
+  "TRACKING_CAPACITY_REACHED",
+]);
+
+function sealedTrackerResponse(doc: unknown): CpmmSealedTrackerResponse {
+  const body = own(doc, "body");
+  if (own(doc, "bodyState") !== "COMPLETE" || !isRec(body)) return { state: "UNAVAILABLE" };
+  if (body.payloadOmitted !== null || body.withheldReason !== null) return { state: "UNAVAILABLE" };
+  if (body.payloadRedacted !== false) return { state: "REDACTED" };
+  if (typeof body.stored !== "string") return { state: "UNAVAILABLE" };
+  const bytes =
+    body.storedEncoding === "base64"
+      ? Buffer.from(body.stored, "base64")
+      : Buffer.from(body.stored, "utf8");
+  if (sha256(bytes) !== body.originalSha256) return { state: "UNAVAILABLE" };
+  return { state: "ORIGINAL", text: bytes.toString("utf8") };
+}
+
+/**
+ * The observation bundle's tracker response bodies and resolution-ledger records, read through the
+ * manifest digest the result records (the observation verifier has already verified the bundle).
+ * Null when the manifest or any listed file it reads is missing, altered or unreadable.
+ */
+export function readCpmmSealedTrackerEvidence(
+  observationDir: unknown,
+  manifestSha256: unknown,
+): CpmmSealedTrackerEvidence | null {
+  try {
+    if (typeof observationDir !== "string" || !path.isAbsolute(observationDir)) return null;
+    const manifestText = readFile(observationDir, CPMM_EVIDENCE_FILES.manifest);
+    if (manifestText === null || sha256(manifestText) !== manifestSha256) return null;
+    const responses = new Map<number, CpmmSealedTrackerResponse>();
+    let ledgerRecords: CpmmSealedTrackerRecord[] | null = null;
+    for (const f of arr(own(JSON.parse(manifestText), "files"))) {
+      const p = own(f, "path");
+      const isLedger = p === CPMM_EVIDENCE_FILES.ledger;
+      // Confined to the ledger and the sealed exchange shape: nothing can leave the directory.
+      if (typeof p !== "string" || (!isLedger && !/^exchanges\/[0-9]{6}\.json$/.test(p))) continue;
+      const text = readFile(observationDir, p);
+      if (text === null || sha256(text) !== own(f, "sha256")) return null;
+      const doc = JSON.parse(text) as unknown;
+      if (isLedger) {
+        const section = own(doc, "records");
+        const value = own(section, "value");
+        if (own(section, "status") !== "READ" || !Array.isArray(value)) continue;
+        const recs: CpmmSealedTrackerRecord[] = [];
+        for (const r of value) {
+          const signature = own(r, "signature");
+          const factKind = own(r, "factKind");
+          if (
+            typeof signature !== "string" ||
+            (factKind !== null && typeof factKind !== "string")
+          ) {
+            return null;
+          }
+          recs.push({ signature, factKind });
+        }
+        ledgerRecords = recs;
+        continue;
+      }
+      const entry = own(doc, "entry");
+      if (own(entry, "purpose") !== CPMM_TX_PURPOSE) continue;
+      const seq = own(entry, "seq");
+      if (!isInt(seq) || responses.has(seq)) return null;
+      responses.set(seq, sealedTrackerResponse(doc));
+    }
+    return { responses, ledgerRecords };
+  } catch {
+    return null;
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The verification
 // ---------------------------------------------------------------------------------------------
@@ -194,6 +299,12 @@ export interface CpmmHistoryRetrievalVerificationInput {
   readonly bootstrapPage: CpmmSealedBootstrapPage | null;
   /** The bundle as read through the role's digest; null when the role is absent or not supplied. */
   readonly bundle: CpmmRetrievalBundleRead | null;
+  /**
+   * The observation's sealed tracker evidence (responses and resolution-ledger records); null when
+   * it is unavailable. A tracker copy is usable only when its sealed response is a transaction
+   * naming the requested signature.
+   */
+  readonly trackerEvidence: CpmmSealedTrackerEvidence | null;
 }
 
 export type CpmmHistoryTier = "VERIFIED" | "CONSISTENT" | "RECORDED_ONLY" | "UNSUPPORTED";
@@ -230,6 +341,20 @@ export interface CpmmHistoryRetrievalVerification {
     readonly decisionTimeMs: number | null;
     readonly configuredHoldBoundMs: number;
     readonly transitions: "COMPLETE" | "TRUNCATED" | "UNAVAILABLE";
+    /** The tracker's dispatches in the verified ledger (check 8). */
+    readonly trackerDispatches: number | null;
+    /**
+     * The tracker's reservations (check 8), from the sealed resolution-ledger records:
+     * `VERIFIED` (every record's adapter fact known and every dispatch reserved: `count` is exact),
+     * `TRUNCATED` (a fact unknown, or a dispatch without its reserving record: only the bounds are
+     * known) or `UNAVAILABLE` (no records: the lower bound is the distinct dispatched signatures).
+     */
+    readonly trackerReservations: {
+      readonly evidence: "VERIFIED" | "TRUNCATED" | "UNAVAILABLE";
+      readonly count: number | null;
+      readonly lowerBound: number;
+      readonly upperBound: number | null;
+    } | null;
   };
   readonly dispositions: readonly Record<string, unknown>[];
   readonly classifications: readonly Record<string, unknown>[];
@@ -272,6 +397,8 @@ export function verifyCpmmHistoryRetrieval(
     decisionTimeMs: null as number | null,
     configuredHoldBoundMs: holdBound,
     transitions: "UNAVAILABLE" as "COMPLETE" | "TRUNCATED" | "UNAVAILABLE",
+    trackerDispatches: null as number | null,
+    trackerReservations: null as CpmmHistoryRetrievalVerification["derived"]["trackerReservations"],
   };
   const ledgerBinding = {
     status: "UNAVAILABLE" as "BOUND" | "FINDINGS" | "UNAVAILABLE",
@@ -471,15 +598,65 @@ export function verifyCpmmHistoryRetrieval(
         ? "BOUND"
         : "FINDINGS";
 
-    // Check 8: the tracker's dispatches against `22 − H`.
-    if (derived.trackerCapacity !== null && tracker.length > derived.trackerCapacity) {
-      findings.add("TRACKER_CAPACITY_EXCEEDED");
+    // Check 8: the tracker's dispatches and reservations against `22 − H`. Reservations come
+    // from the sealed resolution-ledger records (the adapter's own fact for every signature it
+    // was given); a dispatch needs a reservation, so distinct dispatched signatures bound them
+    // from below. An excess shown by a lower bound is established; a count that is only bounded
+    // and could exceed the capacity is unavailable, never reported as within it.
+    const sealedTracker = input.trackerEvidence;
+    const records = sealedTracker?.ledgerRecords ?? null;
+    const dispatched = new Set(tracker.map((e) => e.requestedIdentity));
+    const reserved = new Set(
+      (records ?? [])
+        .filter((r) => r.factKind !== null && !NOT_RESERVED_FACTS.has(r.factKind))
+        .map((r) => r.signature),
+    );
+    const unknownFact = new Set(
+      (records ?? []).filter((r) => r.factKind === null).map((r) => r.signature),
+    );
+    const lowerBound = new Set([...reserved, ...dispatched]).size;
+    const upperBound =
+      records === null ? null : new Set([...reserved, ...unknownFact, ...dispatched]).size;
+    // Complete only when every fact is known and every dispatch has its reserving record.
+    const evidence =
+      records === null
+        ? "UNAVAILABLE"
+        : unknownFact.size === 0 && [...dispatched].every((s) => reserved.has(s))
+          ? "VERIFIED"
+          : "TRUNCATED";
+    derived.trackerDispatches = tracker.length;
+    derived.trackerReservations = {
+      evidence,
+      count: evidence === "VERIFIED" ? lowerBound : null,
+      lowerBound,
+      upperBound,
+    };
+    if (derived.trackerCapacity !== null) {
+      const cap = derived.trackerCapacity;
+      if (tracker.length > cap) findings.add("TRACKER_CAPACITY_EXCEEDED:DISPATCHES");
+      if (lowerBound > cap) findings.add("TRACKER_CAPACITY_EXCEEDED:RESERVATIONS");
+      else if (upperBound === null || upperBound > cap) {
+        unavailable.add(`TRACKER_RESERVATIONS_${evidence}`);
+      }
     }
 
-    // --- Tracker evidence by signature (ledger and, when complete, owner transitions). ---
+    // --- Tracker evidence by signature (ledger, sealed responses and owner transitions). ---
     const trackerOf = (sig: string) => tracker.filter((e) => e.requestedIdentity === sig);
     const success = (e: LedgerEntry) =>
       e.httpStatus === 200 && e.bodyComplete && e.error === null && e.completedAtMs !== null;
+    /**
+     * Usable tracker evidence (contract §4.2), from the sealed response: a successful exchange
+     * whose body is a transaction naming the requested signature. A complete HTTP 200 body with a
+     * null result, an RPC error or another signature is not usable. Unknown (null) when the sealed
+     * body is missing, redacted or unavailable.
+     */
+    const trackerUsable = (e: LedgerEntry): Tri => {
+      if (!success(e)) return false;
+      const r = sealedTracker?.responses.get(e.seq);
+      if (r === undefined || r.state !== "ORIGINAL") return null;
+      const v = cpmmTransactionResponseView(r.text, e.jsonRpcId);
+      return v.kind === "TRANSACTION" && v.signature === e.requestedIdentity;
+    };
     const trans = (sig: string) => transitions.filter((t) => own(t, "signature") === sig);
     const reservedAtMs = (sig: string): number | null | "UNKNOWN" => {
       if (derived.transitions === "COMPLETE") {
@@ -501,8 +678,16 @@ export function verifyCpmmHistoryRetrieval(
       }
       return times.length === 0 ? null : Math.min(...times);
     };
-    const usableAt = (sig: string, t: number): boolean =>
-      trackerOf(sig).some((e) => success(e) && e.completedAtMs! <= t);
+    const usableAt = (sig: string, t: number): Tri => {
+      let unknown = false;
+      for (const e of trackerOf(sig)) {
+        if (e.completedAtMs === null || e.completedAtMs > t) continue;
+        const u = trackerUsable(e);
+        if (u === true) return true;
+        if (u === null) unknown = true;
+      }
+      return unknown ? null : false;
+    };
     const pendingAt = (sig: string, t: number): Tri => {
       const r = reservedAtMs(sig);
       const end = endedAtMs(sig);
@@ -556,16 +741,20 @@ export function verifyCpmmHistoryRetrieval(
       }
       const annotations: Record<string, unknown>[] = [];
       if (disposition === "RETRIEVED") {
-        const copies = trackerOf(e.requestedIdentity);
+        const copies = trackerOf(e.requestedIdentity).map((c) => ({ c, u: trackerUsable(c) }));
         if (copies.length > 0) {
-          const usable = copies.some((c) => success(c) && (!isInt(D) || c.completedAtMs! <= D));
-          const state = usable
+          // The tracker's copy is judged from its sealed response (contract §5.1, §8.1): one
+          // that is not a transaction naming the signature is FAILED, and history's copy is used.
+          const byD = (c: LedgerEntry) => !isInt(D) || c.completedAtMs! <= D;
+          const state = copies.some((x) => x.u === true && byD(x.c))
             ? "USABLE_BY_D"
-            : copies.some((c) => c.completedAtMs === null)
+            : copies.some((x) => x.c.completedAtMs === null)
               ? "IN_FLIGHT_AT_D"
-              : copies.some((c) => success(c) && isInt(D) && c.completedAtMs! > D)
+              : copies.some((x) => x.u === true && isInt(D) && x.c.completedAtMs! > D)
                 ? "COMPLETED_AFTER_D"
-                : "FAILED";
+                : copies.some((x) => x.u === null)
+                  ? "UNVERIFIED"
+                  : "FAILED";
           annotations.push({
             annotation: "DUPLICATE_OF_TRACKED",
             trackerCopy: state,
@@ -657,11 +846,11 @@ export function verifyCpmmHistoryRetrieval(
       const pending = pendingAt(sig, t);
       if (cls === "HISTORY_COVERED") return usable;
       if (cls === "HISTORY_TRACKER_RESERVED") return pending;
-      if (usable) return false;
+      if (usable === true) return false;
       if (pending === true) return false;
       const capOk = cls === "HISTORY_CAP" ? chargedBefore(t) >= H : chargedBefore(t) < H;
       if (!capOk) return false;
-      return pending === null ? null : true;
+      return pending === null || usable === null ? null : true;
     };
     const tier = (
       cls: string,

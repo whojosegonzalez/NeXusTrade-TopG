@@ -5519,6 +5519,87 @@ describe("V5: history retrieval in the composition (contract revision 5.3)", () 
     expect(hv.derived.H).toBe(0);
   }, 300_000);
 
+  it("revision 5.3a: a tracker copy is judged from the sealed observation response; a null result leaves history's copy used", async () => {
+    // A page signature the tracker also resolves (arrival 1), oldest on the page, so history
+    // reaches it after the tracker's copy completed.
+    const DUP: SyntheticHistoryRecord = {
+      signature: signatureOf(1),
+      slot: SLOT - 90,
+      blockTime: Math.floor(T0 / 1000) - 45,
+    };
+    const page = [A, OLDER, DUP];
+    const arrivals = [{ n: 1, at: 1_000 }];
+    const PAGE3 = new Set(page.map((x) => x.signature));
+    /** The tracker's copy (the first request for DUP) answered after 300 ms with `make`. */
+    const trackerCopy = (make: (req: RpcRequest) => Response): HistoryScript => {
+      let seen = 0;
+      return {
+        reply: (sig, req, h) =>
+          sig === DUP.signature && seen++ === 0 ? h.delay(300).then(() => make(req)) : undefined,
+      };
+    };
+    const rpc = (req: RpcRequest, body: Doc) =>
+      new Response(JSON.stringify({ jsonrpc: "2.0", id: req.id, ...body }), { status: 200 });
+    const dupCalls = (h: Harness) =>
+      h.calls.filter((c) => c.method === "getTransaction" && c.params[0] === DUP.signature);
+
+    // Control: a valid tracker copy covers DUP; the covered skip is VERIFIED from the sealed body.
+    const valid = await compose(
+      v5(
+        { bootstrapPage: page, arrivals },
+        {},
+        trackerCopy((req) => historyResult(req, DUP.signature, DUP)),
+      ),
+    );
+    expect(dupCalls(valid.h)).toHaveLength(1);
+    const vv = (await verifyV5(valid.h, valid.r)).history!;
+    expect(vv.findings).toEqual([]);
+    expect(vv.coverage).toBe("AVAILABLE");
+    expect(vv.classifications).toMatchObject([
+      {
+        signature: DUP.signature,
+        classification: "HISTORY_COVERED",
+        phase: "RUN",
+        tier: "VERIFIED",
+      },
+    ]);
+    expect(vv.derived).toMatchObject({
+      H: 3,
+      trackerCapacity: 19,
+      trackerDispatches: 1,
+      trackerReservations: { evidence: "VERIFIED", count: 1 },
+    });
+
+    const NOT_USABLE: [string, (req: RpcRequest) => Response][] = [
+      ["a null result", (req) => rpc(req, { result: null })],
+      ["an RPC error", (req) => rpc(req, { error: { code: -32_000, message: "x" } })],
+      ["another signature", (req) => historyResult(req, syntheticSignature(99), DUP)],
+    ];
+    for (const [label, make] of NOT_USABLE) {
+      const { h, r } = await compose(v5({ bootstrapPage: page, arrivals }, {}, trackerCopy(make)));
+      // The tracker's HTTP 200 copy completed; history retrieved DUP again.
+      expect(dupCalls(h), label).toHaveLength(2);
+      expect(historyCallsOf(h, PAGE3), label).toHaveLength(4);
+      const hv = (await verifyV5(h, r)).history!;
+      expect(hv.findings, label).toEqual([]);
+      expect(hv.coverage, label).toBe("AVAILABLE");
+      expect(hv.ledgerBinding, label).toEqual({
+        status: "BOUND",
+        historyEntries: 3,
+        bundleEntries: 3,
+      });
+      expect(
+        hv.dispositions.find((d) => d.signature === DUP.signature),
+        label,
+      ).toMatchObject({
+        disposition: "RETRIEVED",
+        annotations: [
+          { annotation: "DUPLICATE_OF_TRACKED", trackerCopy: "FAILED", copyUsed: "HISTORY" },
+        ],
+      });
+    }
+  }, 300_000);
+
   it("the 22-retrieval ceiling: with H 8 the tracker is capped at 14; together never more than 22", async () => {
     const extra = Array.from({ length: 10 }, (_, i) => ({
       signature: syntheticSignature(300 + i),
@@ -5536,7 +5617,20 @@ describe("V5: history retrieval in the composition (contract revision 5.3)", () 
     expect(tracker.length).toBeLessThanOrEqual(14);
     expect(history.length + tracker.length).toBeLessThanOrEqual(22);
     const v = await verifyV5(h, r);
-    expect(v.history!.findings.filter((x) => x === "TRACKER_CAPACITY_EXCEEDED")).toEqual([]);
+    expect(v.history!.findings.filter((x) => x.startsWith("TRACKER_CAPACITY_EXCEEDED"))).toEqual(
+      [],
+    );
     expect(v.history!.derived).toMatchObject({ H: 8, trackerCapacity: 14 });
+    // Reservations are counted from the sealed resolution ledger, not assumed from dispatches.
+    expect(v.history!.unavailable).toEqual([]);
+    expect(v.history!.derived).toMatchObject({
+      trackerDispatches: tracker.length,
+      trackerReservations: {
+        evidence: "VERIFIED",
+        count: tracker.length,
+        lowerBound: tracker.length,
+        upperBound: tracker.length,
+      },
+    });
   }, 300_000);
 });
