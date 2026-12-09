@@ -110,13 +110,16 @@ export const CPMM_ACTIVE_WINDOW_HISTORY_COMPONENT_SOURCES: Readonly<Record<strin
 /** Plan only (K4): the composition and evidence modules, pinned to their last-change commits. */
 export const CPMM_ACTIVE_WINDOW_COMPOSITION_COMPONENT_VERSIONS: Readonly<Record<string, string>> =
   Object.freeze({
-    runCore: "62c0702",
-    composition: "5868764",
+    runCore: "a214443",
+    composition: "0052d3f",
     observationEvidence: "ab68600",
-    resultEvidence: "378c893",
+    resultEvidence: "0052d3f",
     reconciliation: "7ab75c3",
     windowPlacement: "7ab75c3",
     paperFlowPolicy: "3570706",
+    historyScheduler: "a214443",
+    retrievalEvidence: "0052d3f",
+    historyVerification: "0052d3f",
   });
 export const CPMM_ACTIVE_WINDOW_COMPOSITION_COMPONENT_SOURCES: Readonly<Record<string, string>> =
   Object.freeze({
@@ -127,6 +130,9 @@ export const CPMM_ACTIVE_WINDOW_COMPOSITION_COMPONENT_SOURCES: Readonly<Record<s
     reconciliation: "backend/src/scripts/cpmm-window-reconciliation.ts",
     windowPlacement: "backend/src/candidate-scanner/CpmmWindowPlacement.ts",
     paperFlowPolicy: "backend/src/scripts/cpmm-paper-flow-policy.ts",
+    historyScheduler: "backend/src/candidate-scanner/CpmmHistoryRetrievalScheduler.ts",
+    retrievalEvidence: "backend/src/scripts/cpmm-history-retrieval-evidence.ts",
+    historyVerification: "backend/src/scripts/cpmm-history-retrieval-verification.ts",
   });
 
 /**
