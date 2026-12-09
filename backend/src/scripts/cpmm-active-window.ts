@@ -119,7 +119,7 @@ export const CPMM_ACTIVE_WINDOW_COMPOSITION_COMPONENT_VERSIONS: Readonly<Record<
     paperFlowPolicy: "3570706",
     historyScheduler: "a214443",
     retrievalEvidence: "0052d3f",
-    historyVerification: "0052d3f",
+    historyVerification: "3c11b2b",
   });
 export const CPMM_ACTIVE_WINDOW_COMPOSITION_COMPONENT_SOURCES: Readonly<Record<string, string>> =
   Object.freeze({
