@@ -167,6 +167,15 @@ export interface PaperRequestDispatch {
   readonly timeoutMs?: number | undefined;
   /** Owner's own body ceiling; the stricter of this and the lane's applies. */
   readonly maxResponseBytes?: number | undefined;
+  /**
+   * Optional exclusive end of a dispatch window. The dispatch timestamp itself (the clock value
+   * the ledger records) must be below it; otherwise the request is refused DISPATCH_WINDOW_CLOSED
+   * after the lifetime check and before the dispatch is counted: never charged, no ledger entry,
+   * never terminal. Absent, nothing changes. No extra clock read is made either way.
+   */
+  readonly dispatchBeforeMs?: number | undefined;
+  /** Optional inclusive start of the same window, judged at the same timestamp. */
+  readonly dispatchNotBeforeMs?: number | undefined;
 }
 
 export interface PaperRequestSessionStatus {
@@ -184,6 +193,17 @@ export interface PaperRequestSessionStatus {
   readonly ledger: readonly PaperRequestLedgerEntry[];
   /** Refused (never sent, never counted) requests by reason, for observability. */
   readonly refusalsByReason: Readonly<Record<string, number>>;
+}
+
+/**
+ * A request's optional dispatch window: each bound absent or a safe integer, and the window
+ * non-empty when both are given. Checked before the lane is entered, with no clock read.
+ */
+function dispatchWindowValid(req: PaperRequestDispatch): boolean {
+  const { dispatchBeforeMs: before, dispatchNotBeforeMs: notBefore } = req;
+  if (before !== undefined && !Number.isSafeInteger(before)) return false;
+  if (notBefore !== undefined && !Number.isSafeInteger(notBefore)) return false;
+  return before === undefined || notBefore === undefined || notBefore < before;
 }
 
 /** Session stops: the first cause wins and every listener (flow provider, loader) is told once. */
@@ -491,6 +511,13 @@ export class PaperRequestSession {
 
   /** Serialized and paced per lane; counted exactly once at dispatch; bounded throughout. */
   public async dispatch(req: PaperRequestDispatch): Promise<PaperRequestExchange> {
+    // Opt-in window fields: validated before the lane is entered (no clock read, never charged).
+    if (
+      (req.dispatchBeforeMs !== undefined || req.dispatchNotBeforeMs !== undefined) &&
+      !dispatchWindowValid(req)
+    ) {
+      return this.refuse("DISPATCH_WINDOW_INVALID");
+    }
     const lane = req.lane;
     const previous = this.chains[lane];
     let release!: () => void;
@@ -517,6 +544,14 @@ export class PaperRequestSession {
       // The dispatch timestamp itself must precede the deadline: the clock may reach it after the recheck.
       if (this.deadlineMs !== null && now >= this.deadlineMs)
         return this.refuse("LIFETIME_EXPIRED");
+      // The opt-in dispatch window, judged at the same timestamp (no further clock read): the end
+      // is exclusive, the start inclusive. A miss is never charged and never stops the session.
+      if (
+        (req.dispatchBeforeMs !== undefined && now >= req.dispatchBeforeMs) ||
+        (req.dispatchNotBeforeMs !== undefined && now < req.dispatchNotBeforeMs)
+      ) {
+        return this.refuse("DISPATCH_WINDOW_CLOSED");
+      }
       // The only place a dispatch is counted.
       if (!this.budget.recordActualDispatch(now, lane)) return this.refuse("BUDGET_MANAGER_DENIED");
 
