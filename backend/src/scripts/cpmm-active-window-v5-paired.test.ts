@@ -37,6 +37,7 @@ import {
   verifyCpmmHistoryRetrieval,
   type CpmmSealedTrackerResponse,
   type CpmmHistoryRetrievalVerification,
+  type CpmmHistoryRetrievalVerificationInput,
 } from "./cpmm-history-retrieval-verification.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -102,6 +103,8 @@ function virtualTime(late: (ms: number, dueAt: number) => number) {
 
 interface Reply {
   readonly delay: number | null;
+  /** A failed response: a complete HTTP 200 carrying a JSON-RPC error. */
+  readonly rpcError?: boolean;
 }
 interface Shape {
   /** Eligible history signatures on the bootstrap page. */
@@ -111,11 +114,13 @@ interface Shape {
   readonly ownerBusyUntil?: number;
   /**
    * Tracker notifications (absolute virtual time) and their response delays; `settleAfterMs`
-   * keeps the owner settling the account that long after the HTTP response.
+   * keeps the owner settling the account that long after the HTTP response, with the resolution
+   * record still `PENDING`. `signature` (default `TRACKED_n`) may name a history signature.
    */
   readonly notifications: readonly {
     at: number;
     reply: Reply;
+    signature?: string;
     pauseAfterMs?: number;
     settleAfterMs?: number;
   }[];
@@ -155,6 +160,8 @@ interface RunResult {
   readonly enumerationDispatchedAtMs: number;
   readonly trackerDispatchedAtMs: readonly number[];
   readonly report: CpmmHistoryRetrievalVerification | null;
+  /** The verifier input the report was made from (to judge a hand-built claim on the same run). */
+  readonly input: CpmmHistoryRetrievalVerificationInput | null;
 }
 
 async function runShape(shape: Shape, v5: boolean): Promise<RunResult> {
@@ -163,19 +170,21 @@ async function runShape(shape: Shape, v5: boolean): Promise<RunResult> {
   const transitions: Doc[] = [];
   const replies = new Map<string, Reply>();
   for (let i = 0; i < shape.page; i++) replies.set(hsig(i + 1), shape.history ?? { delay: 300 });
-  shape.notifications.forEach((n, i) => replies.set(tsig(i + 1), n.reply));
+  shape.notifications.forEach((n, i) => replies.set(n.signature ?? tsig(i + 1), n.reply));
   const fetchFn = ((_url: string, init: RequestInit) => {
     const b = JSON.parse(String(init.body)) as { id: number; method: string; params: [string] };
     const s = b.method === "getTransaction" ? b.params[0] : "cutoff";
     const r = replies.get(s) ?? { delay: 100 };
     const text =
-      b.method === "getTransaction"
-        ? JSON.stringify({
-            jsonrpc: "2.0",
-            id: b.id,
-            result: { slot: 1, transaction: { signatures: [s] } },
-          })
-        : JSON.stringify({ jsonrpc: "2.0", id: b.id, result: 5 });
+      b.method === "getTransaction" && r.rpcError === true
+        ? JSON.stringify({ jsonrpc: "2.0", id: b.id, error: { code: -32_000, message: "x" } })
+        : b.method === "getTransaction"
+          ? JSON.stringify({
+              jsonrpc: "2.0",
+              id: b.id,
+              result: { slot: 1, transaction: { signatures: [s] } },
+            })
+          : JSON.stringify({ jsonrpc: "2.0", id: b.id, result: 5 });
     return new Promise<Response>((resolve, reject) => {
       const signal = init.signal as AbortSignal;
       let h: number | null = null;
@@ -219,19 +228,25 @@ async function runShape(shape: Shape, v5: boolean): Promise<RunResult> {
   const trackerAt: number[] = [];
   const trackerResponses = new Map<number, CpmmSealedTrackerResponse>();
   const trackerRecords: { signature: string; factKind: string | null }[] = [];
+  // The resolution ledger's records as the scheduler reads them: written PENDING by the account
+  // call, final just before the owner settles the notification.
+  const ownerRecords: { signature: string; disposition: string }[] = [];
   let tseq = 0;
   shape.notifications.forEach((n, i) => {
     vt.at(n.at, () => {
-      const signature = tsig(i + 1);
+      const signature = n.signature ?? tsig(i + 1);
       const submittedAt = vt.now();
       owner.active++;
       transitions.push({
         seq: ++tseq,
         kind: "DIRECT_ACCOUNT_START",
         atMs: submittedAt,
+        notificationSequence: i + 1,
         signature,
         receivedAtMs: n.at,
       });
+      const record = { signature, disposition: "PENDING" };
+      ownerRecords.push(record);
       const id = session.nextJsonRpcId();
       void session
         .dispatch({
@@ -247,7 +262,8 @@ async function runShape(shape: Shape, v5: boolean): Promise<RunResult> {
         .then((x) => {
           if (x.entry !== undefined) trackerAt.push(x.entry.dispatchedAtMs);
           // The tracker's sealed evidence, as the observation bundle would hold it.
-          trackerRecords.push({ signature, factKind: "RESOLVED_SWAPS" });
+          const failed = n.reply.rpcError === true;
+          trackerRecords.push({ signature, factKind: failed ? "RPC_ERROR" : "RESOLVED_SWAPS" });
           if (x.entry !== undefined) {
             trackerResponses.set(
               x.entry.seq,
@@ -257,13 +273,17 @@ async function runShape(shape: Shape, v5: boolean): Promise<RunResult> {
             );
           }
           const settle = () => {
+            record.disposition = failed ? "UNRESOLVED" : "INGESTED";
             owner.active--;
             transitions.push({
               seq: ++tseq,
               kind: "ACCOUNT_SETTLED",
               atMs: vt.now(),
+              notificationSequence: i + 1,
               signature,
               receivedAtMs: n.at,
+              outcome: "RECORDED",
+              disposition: record.disposition,
             });
           };
           if (n.settleAfterMs === undefined) settle();
@@ -299,7 +319,7 @@ async function runShape(shape: Shape, v5: boolean): Promise<RunResult> {
     enumerationAtMs: E,
     tracker: {
       ownerStatus: () => ({ activeOutstanding: owner.active, queued: 0 }),
-      records: () => [],
+      records: () => ownerRecords,
     },
   });
   // The enumeration: history closes in the step that submits it, just before it.
@@ -323,6 +343,7 @@ async function runShape(shape: Shape, v5: boolean): Promise<RunResult> {
   await s?.settled();
   const ledger = session.getLedgerSince(0);
   let report: CpmmHistoryRetrievalVerification | null = null;
+  let input: CpmmHistoryRetrievalVerificationInput | null = null;
   if (s !== null) {
     const exchanges = s.capturedExchanges().map((x) => ({
       seq: x.entry.seq,
@@ -331,7 +352,7 @@ async function runShape(shape: Shape, v5: boolean): Promise<RunResult> {
       bodyState: x.bodyState,
       body: x.body === null ? null : { state: "ORIGINAL", text: x.body.toString("utf8") },
     }));
-    report = verifyCpmmHistoryRetrieval({
+    input = {
       frozenLimits: V5 as never,
       frozenLabel: LABEL,
       manifest: {
@@ -363,7 +384,8 @@ async function runShape(shape: Shape, v5: boolean): Promise<RunResult> {
         schedulerSha256: S_SCHED,
         exchanges: exchanges as never,
       },
-    });
+    } as CpmmHistoryRetrievalVerificationInput;
+    report = verifyCpmmHistoryRetrieval(input);
   }
   return {
     ledger,
@@ -371,6 +393,7 @@ async function runShape(shape: Shape, v5: boolean): Promise<RunResult> {
     enumerationDispatchedAtMs: en.entry!.dispatchedAtMs,
     trackerDispatchedAtMs: trackerAt,
     report,
+    input,
   };
 }
 
@@ -568,5 +591,94 @@ describe("V5 paired harness (S8; lab shapes inside revision 5.2's window)", () =
     expect(report.findings).toEqual([]);
     expect(report.coverage).toBe("AVAILABLE");
     reportOnly(report);
+  });
+
+  /** The same run judged with the scheduler's close classification for `rank` replaced. */
+  const rejudge = (r: RunResult, rank: number, classification: string) => {
+    const input = r.input!;
+    const bundle = input.bundle as Doc;
+    const scheduler = bundle.scheduler as Doc;
+    const v = verifyCpmmHistoryRetrieval({
+      ...input,
+      bundle: {
+        ...bundle,
+        scheduler: {
+          ...scheduler,
+          classifications: (scheduler.classifications as Doc[]).map((c) =>
+            c.rank === rank ? { ...c, classification } : c,
+          ),
+        },
+      },
+    } as unknown as CpmmHistoryRetrievalVerificationInput);
+    return { tier: v.classifications.find((c) => c.rank === rank)!.tier, findings: v.findings };
+  };
+  const closeRow = (r: RunResult, rank: number) =>
+    r.report!.classifications.find((c) => c.rank === rank)!;
+
+  it("revision 5.3c, budget left: a failed tracker response completes before the close while its record is still PENDING; the scheduler keeps HISTORY_TRACKER_RESERVED and the verifier never rejects it", async () => {
+    // H 3: ranks 1 and 2 dispatched; the tracker takes rank 3 at T_ACK + 4,000. Its RPC error
+    // completes at T_ACK + 5,200; the owner settles at T_ACK + 70,200, after the close at E.
+    const { v5 } = await pair({
+      page: 3,
+      notifications: [
+        {
+          at: T_ACK + 4_000,
+          signature: hsig(3),
+          reply: { delay: 200, rpcError: true },
+          settleAfterMs: 65_000,
+        },
+      ],
+    });
+    const [tracker] = v5.ledger.filter((e) => e.purpose === CPMM_TX_PURPOSE);
+    expect(tracker!.completedAtMs).toBe(T_ACK + 5_200);
+    expect(historyOf(v5)).toHaveLength(2);
+    const row = closeRow(v5, 3);
+    expect(row).toMatchObject({ classification: "HISTORY_TRACKER_RESERVED", phase: "CLOSE" });
+    // The record turned final between the response and the settlement: not timed by the evidence.
+    expect(row.tier).toBe("RECORDED_ONLY");
+    expect(v5.report!.findings).toEqual([]);
+    expect(rejudge(v5, 3, "HISTORY_NOT_REACHED")).toEqual({
+      tier: "RECORDED_ONLY",
+      findings: [],
+    });
+    reportOnly(v5.report!);
+  });
+
+  it("revision 5.3c, budget spent: the same pending record keeps HISTORY_TRACKER_RESERVED, and a HISTORY_CAP claim is not VERIFIED; once the failure settles before the close, CAP is", async () => {
+    // H 8: ranks 1–8 dispatched by T_ACK + 17,500; the tracker takes rank 9 at T_ACK + 20,000,
+    // and its RPC error completes at T_ACK + 20,200.
+    const shape = (settleAfterMs: number) => ({
+      page: 9,
+      notifications: [
+        {
+          at: T_ACK + 20_000,
+          signature: hsig(9),
+          reply: { delay: 200, rpcError: true },
+          settleAfterMs,
+        },
+      ],
+    });
+    const { v5: pending } = await pair(shape(50_000));
+    expect(historyOf(pending)).toHaveLength(8);
+    const [tracker] = pending.ledger.filter((e) => e.purpose === CPMM_TX_PURPOSE);
+    expect(tracker!.completedAtMs).toBe(T_ACK + 20_200);
+    expect(closeRow(pending, 9)).toMatchObject({
+      classification: "HISTORY_TRACKER_RESERVED",
+      tier: "RECORDED_ONLY",
+    });
+    expect(pending.report!.findings).toEqual([]);
+    expect(rejudge(pending, 9, "HISTORY_CAP")).toEqual({ tier: "RECORDED_ONLY", findings: [] });
+    reportOnly(pending.report!);
+    // Settled at T_ACK + 21,200, well before the close: the record is final, the claim is CAP.
+    const { v5: finalized } = await pair(shape(1_000));
+    expect(closeRow(finalized, 9)).toMatchObject({
+      classification: "HISTORY_CAP",
+      tier: "VERIFIED",
+    });
+    expect(finalized.report!.findings).toEqual([]);
+    expect(rejudge(finalized, 9, "HISTORY_TRACKER_RESERVED")).toEqual({
+      tier: "UNSUPPORTED",
+      findings: ["HISTORY_CLAIM_UNSUPPORTED:HISTORY_TRACKER_RESERVED:9"],
+    });
   });
 });

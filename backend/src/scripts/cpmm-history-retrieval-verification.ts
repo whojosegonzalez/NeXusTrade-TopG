@@ -49,7 +49,6 @@ const ENUMERATION_PURPOSES = new Set([
   "CPMM_HISTORY_CUTOFF_BLOCK_TIME",
   "CPMM_HISTORY_PAGE",
 ]);
-const RESERVE_KINDS = new Set(["ENQUEUED", "DIRECT_ACCOUNT_START"]);
 const START_KINDS = new Set(["DIRECT_ACCOUNT_START", "DEQUEUED_ACCOUNT_START"]);
 /** Owner work begins when a notification is queued or started directly (a dequeue continues it). */
 const OWNER_WORK_START_KINDS = new Set([
@@ -58,6 +57,8 @@ const OWNER_WORK_START_KINDS = new Set([
   "DEQUEUED_ACCOUNT_START",
 ]);
 const END_KINDS = new Set(["ACCOUNT_SETTLED", "ACCOUNT_THREW", "ACCOUNT_REJECTED", "ABANDONED"]);
+/** The ends of an account call (`ABANDONED` ends queued work, which made no call). */
+const ACCOUNT_END_KINDS = new Set(["ACCOUNT_SETTLED", "ACCOUNT_THREW", "ACCOUNT_REJECTED"]);
 
 export const CPMM_HISTORY_ATTRIBUTION = Object.freeze({
   historyContributionToTrackerWaitMs: "NOT_ESTABLISHED",
@@ -664,25 +665,45 @@ export function verifyCpmmHistoryRetrieval(
       return v.kind === "TRANSACTION" && v.signature === e.requestedIdentity;
     };
     const trans = (sig: string) => transitions.filter((t) => own(t, "signature") === sig);
-    const reservedAtMs = (sig: string): number | null | "UNKNOWN" => {
-      if (derived.transitions === "COMPLETE") {
-        const r = trans(sig).find((t) => RESERVE_KINDS.has(own(t, "kind") as string));
-        return r === undefined ? null : (own(r, "atMs") as number);
-      }
-      const d = trackerOf(sig)[0];
-      return d === undefined ? "UNKNOWN" : d.dispatchedAtMs;
+    /** One owner notification: its sequence, or its signature when the sequence is absent. */
+    const noteKey = (x: unknown): string => {
+      const n = own(x, "notificationSequence");
+      return isInt(n) ? `N${n}` : `S${String(own(x, "signature"))}`;
     };
-    const endedAtMs = (sig: string): number | null => {
-      const times: number[] = [];
-      for (const e of trackerOf(sig)) if (e.completedAtMs !== null) times.push(e.completedAtMs);
-      if (derived.transitions !== "UNAVAILABLE") {
-        for (const t of trans(sig)) {
-          if (END_KINDS.has(own(t, "kind") as string) && isInt(own(t, "atMs"))) {
-            times.push(own(t, "atMs") as number);
-          }
+    /**
+     * The signature's resolution record, as far as the owner transitions show it (contract §4.2,
+     * revision 5.3c). The account call at `DIRECT_ACCOUNT_START` or `DEQUEUED_ACCOUNT_START` writes
+     * the record `PENDING`; queued owner work (`ENQUEUED`, not yet dequeued) has none. The first
+     * call that wrote a record is the one whose settlement is not `INVALID` or `CAPACITY_REFUSED`.
+     * Its `ACCOUNT_SETTLED` with outcome `RECORDED` shows the record final by then. `NO_RECORD`
+     * needs the complete transitions; a duplicate first call, a time that is not an integer, or a
+     * truncated prefix without the call leaves the record `UNKNOWN`.
+     */
+    const recordOf = (
+      sig: string,
+    ):
+      | { readonly state: "WRITTEN"; readonly at: number; readonly finalBy: number | null }
+      | { readonly state: "NO_RECORD" | "UNKNOWN" } => {
+      if (derived.transitions === "UNAVAILABLE") return { state: "UNKNOWN" };
+      const calls = new Map<string, { at: unknown; end: unknown }>();
+      for (const x of trans(sig)) {
+        const kind = own(x, "kind") as string;
+        if (START_KINDS.has(kind)) {
+          if (!calls.has(noteKey(x))) calls.set(noteKey(x), { at: own(x, "atMs"), end: null });
+        } else if (ACCOUNT_END_KINDS.has(kind)) {
+          const c = calls.get(noteKey(x));
+          if (c !== undefined && c.end === null) c.end = x;
         }
       }
-      return times.length === 0 ? null : Math.min(...times);
+      for (const c of calls.values()) {
+        const settled = c.end !== null && own(c.end, "kind") === "ACCOUNT_SETTLED";
+        const outcome = settled ? own(c.end, "outcome") : null;
+        if (outcome === "INVALID" || outcome === "CAPACITY_REFUSED") continue;
+        if (outcome === "DUPLICATE" || !isInt(c.at)) return { state: "UNKNOWN" };
+        const end = settled && outcome === "RECORDED" ? own(c.end, "atMs") : null;
+        return { state: "WRITTEN", at: c.at, finalBy: isInt(end) ? end : null };
+      }
+      return derived.transitions === "COMPLETE" ? { state: "NO_RECORD" } : { state: "UNKNOWN" };
     };
     const usableAt = (sig: string, t: number): Tri => {
       let unknown = false;
@@ -694,15 +715,34 @@ export function verifyCpmmHistoryRetrieval(
       }
       return unknown ? null : false;
     };
+    /**
+     * The scheduler's reservation test at the close (`trackerPending`): the signature's resolution
+     * record is `PENDING` at `t` (contract §4.2, §8.4, revision 5.3c). The record turns final only
+     * after the adapter's exchange for it has ended (the ledger's `completedAtMs`; an exchange that
+     * never completed keeps it pending), and no later than the owner's `RECORDED` settlement. So:
+     * - false before the account call that writes it, after that settlement, or with no record;
+     * - true when it was written before `t` and an exchange for it is still in flight at `t`;
+     * - null otherwise: between the exchange's end and the settlement the sealed evidence does not
+     *   time the finalization, and a shared millisecond leaves the order unrecorded.
+     * Without the call in the transitions (truncated or missing), the record precedes the tracker's
+     * first ledger dispatch.
+     */
     const pendingAt = (sig: string, t: number): Tri => {
-      const r = reservedAtMs(sig);
-      const end = endedAtMs(sig);
-      if (end !== null && end <= t) return false;
-      if (r === null) return false;
-      if (r === "UNKNOWN") return null;
-      if (r <= t) return true;
-      // Truncated transitions: the reservation is bounded above by the ledger dispatch only.
-      return derived.transitions === "COMPLETE" ? false : null;
+      const exchanges = trackerOf(sig);
+      const finalAfter = Math.max(
+        ...exchanges.map((e) => e.completedAtMs ?? Number.POSITIVE_INFINITY),
+        Number.NEGATIVE_INFINITY,
+      );
+      const r = recordOf(sig);
+      if (r.state === "WRITTEN") {
+        if (r.at > t || (r.finalBy !== null && r.finalBy < t)) return false;
+        const open = r.finalBy === null || r.finalBy > t;
+        return r.at < t && finalAfter > t && open ? true : null;
+      }
+      if (exchanges.length === 0) return r.state === "NO_RECORD" ? false : null;
+      // The ledger alone: an exchange in flight shows the record written and still pending.
+      const writtenBy = Math.min(...exchanges.map((e) => e.dispatchedAtMs));
+      return writtenBy < t && finalAfter > t ? true : null;
     };
     /**
      * The owner's queued and outstanding work (contract §4.1 condition 4, §8.1), from the sealed
@@ -721,8 +761,7 @@ export function verifyCpmmHistoryRetrieval(
         const kind = own(x, "kind") as string;
         const at = own(x, "atMs");
         if (!isInt(at)) return null;
-        const n = own(x, "notificationSequence");
-        const key = isInt(n) ? `N${n}` : `S${String(own(x, "signature"))}`;
+        const key = noteKey(x);
         if (OWNER_WORK_START_KINDS.has(kind)) {
           if (!open.has(key)) open.set(key, at);
         } else if (END_KINDS.has(kind)) {

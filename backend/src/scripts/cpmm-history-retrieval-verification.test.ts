@@ -705,7 +705,7 @@ describe("V5 history verification: tiers and the attempt log", () => {
     expect(run(w).findings).toContain("HISTORY_CLAIM_UNSUPPORTED:HISTORY_TRACKER_RESERVED:2");
   });
 
-  it("a reserved close classification is supported by an enqueue transition and no end before the close", () => {
+  it("revision 5.3c: a reserved close classification needs a resolution record written before the close; queued owner work has none", () => {
     const w = world(3, { dispatched: 2 });
     w.scheduler.classifications = [
       {
@@ -732,11 +732,36 @@ describe("V5 history verification: tiers and the attempt log", () => {
         receivedAtMs: T_ACK + 9_000,
       },
     ];
-    const v = run(w);
-    expect(v.classifications[0]!.tier).not.toBe("UNSUPPORTED");
-    expect(v.findings).toEqual([]);
+    // Queued before the close and dequeued after it: the account call that writes the record, and
+    // so the scheduler's PENDING record, comes after the close.
+    const queued = run(w);
+    expect(queued.classifications[0]!.tier).toBe("UNSUPPORTED");
+    expect(queued.findings).toEqual(["HISTORY_CLAIM_UNSUPPORTED:HISTORY_TRACKER_RESERVED:3"]);
     w.input.decisionState!.ownerQueue.transitionPrefixAsOfDecision = [];
     expect(run(w).findings).toContain("HISTORY_CLAIM_UNSUPPORTED:HISTORY_TRACKER_RESERVED:3");
+    // Dequeued before the close, its exchange still in flight after the bracket: written, pending.
+    w.input.decisionState!.ownerQueue.transitionPrefixAsOfDecision = [
+      {
+        seq: 1,
+        kind: "ENQUEUED",
+        atMs: T_ACK + 9_000,
+        signature: sig(3),
+        receivedAtMs: T_ACK + 9_000,
+      },
+      {
+        seq: 2,
+        kind: "DEQUEUED_ACCOUNT_START",
+        atMs: T_ACK + 9_500,
+        signature: sig(3),
+        receivedAtMs: T_ACK + 9_000,
+      },
+    ];
+    const entries = w.input.observationLedger!.entries;
+    entries.push({ ...trackerEntry(40, sig(3), T_ACK + 9_600), completedAtMs: D + 1_000 });
+    entries.sort((a, b) => (a.seq as number) - (b.seq as number));
+    const v = run(w);
+    expect(v.classifications[0]!.tier).toBe("CONSISTENT");
+    expect(v.findings).toEqual([]);
   });
 
   it("attempts: a yield needs the tracker busy; any attempt after the budget is unsupported", () => {
@@ -915,6 +940,264 @@ describe("V5 history verification: tiers and the attempt log", () => {
       yieldAt: 1_100,
     });
     expect(run(atEdge).findings).toEqual([]);
+  });
+});
+
+describe("V5 history verification: close-time reservations (revision 5.3c)", () => {
+  type Transition = readonly [kind: string, atRelE: number | null, extra?: Doc];
+  interface CloseCase {
+    /** H spent (H 8, rank 9, the bracket `[E, E + 10]`) or left (H 3, 2 charged, rank 3). */
+    readonly spent: boolean;
+    readonly cls: string;
+    /** Notification 1's owner transitions, relative to `E`; a settlement is `RECORDED`. */
+    readonly transitions: readonly Transition[];
+    /** The tracker's failed exchange (an RPC error), relative to `E`; null: never completed. */
+    readonly exchange?: readonly [number, number | null];
+    readonly truncated?: boolean;
+    /** The recorded close time; `E` unless given (null: missing). */
+    readonly atMs?: number | null;
+  }
+  function closeWorld(o: CloseCase): { w: World; rank: number } {
+    const w = o.spent ? world(10) : world(3, { dispatched: 2 });
+    const rank = o.spent ? 9 : 3;
+    const s = sig(rank);
+    if (o.exchange !== undefined) {
+      const [from, to] = o.exchange;
+      const e = trackerEntry(40, s, E + from);
+      if (to === null)
+        Object.assign(e, { completedAtMs: null, httpStatus: null, bodyComplete: false });
+      else e.completedAtMs = E + to;
+      const entries = w.input.observationLedger!.entries;
+      entries.push(e);
+      entries.sort((a, b) => (a.seq as number) - (b.seq as number));
+      withResponse(w, 40, { state: "ORIGINAL", text: NOT_USABLE[1]![1](40) });
+    }
+    w.scheduler.classifications = [
+      {
+        rank,
+        signature: s,
+        classification: o.cls,
+        atMs: o.atMs === undefined ? E : o.atMs,
+        phase: "CLOSE",
+      },
+    ];
+    const q = w.input.decisionState!.ownerQueue;
+    q.transitionPrefixAsOfDecision = o.transitions.map(([kind, at, extra], i) => ({
+      seq: i + 1,
+      kind,
+      atMs: at === null ? null : E + at,
+      frameSequence: 1,
+      notificationSequence: 1,
+      signature: s,
+      receivedAtMs: E - 5_000,
+      ...(kind === "ACCOUNT_SETTLED" ? { outcome: "RECORDED", disposition: "UNRESOLVED" } : {}),
+      ...extra,
+    }));
+    q.transitionsTruncatedAtDecision = o.truncated === true;
+    return { w, rank };
+  }
+  const judge = (o: CloseCase) => {
+    const { w, rank } = closeWorld(o);
+    const v = run(w);
+    return { tier: v.classifications.find((c) => c.rank === rank)!.tier, findings: v.findings };
+  };
+  const unsupported = (cls: string, spent: boolean) => [
+    `HISTORY_CLAIM_UNSUPPORTED:${cls}:${spent ? 9 : 3}`,
+  ];
+  /** Which claim the scheduler makes without a pending record. */
+  const unreserved = (spent: boolean) => (spent ? "HISTORY_CAP" : "HISTORY_NOT_REACHED");
+  // The account call at E − 3,000; the failed exchange from E − 2,900 to E − 2,700.
+  const START: Transition = ["DIRECT_ACCOUNT_START", -3_000];
+  const FAILED = [-2_900, -2_700] as const;
+
+  it("a failed response that completed before the close, its resolution still pending: RESERVED is RECORDED_ONLY, never UNSUPPORTED, and CAP or NOT_REACHED is not VERIFIED", () => {
+    for (const spent of [true, false]) {
+      // The owner settles the notification after the close: the record turned final somewhere
+      // between the exchange's end and the settlement, which the sealed evidence does not time.
+      const gap: Omit<CloseCase, "cls"> = {
+        spent,
+        transitions: [START, ["ACCOUNT_SETTLED", 5_000]],
+        exchange: FAILED,
+      };
+      expect(judge({ ...gap, cls: "HISTORY_TRACKER_RESERVED" })).toEqual({
+        tier: "RECORDED_ONLY",
+        findings: [],
+      });
+      expect(judge({ ...gap, cls: unreserved(spent) })).toEqual({
+        tier: "RECORDED_ONLY",
+        findings: [],
+      });
+    }
+  });
+
+  it("an exchange still in flight shows the record pending: RESERVED VERIFIED (budget spent) or CONSISTENT (left); CAP and NOT_REACHED UNSUPPORTED", () => {
+    const inFlight = {
+      transitions: [START, ["ACCOUNT_SETTLED", 9_000]],
+      exchange: [-2_900, 8_800],
+    } as const;
+    expect(judge({ ...inFlight, spent: true, cls: "HISTORY_TRACKER_RESERVED" })).toEqual({
+      tier: "VERIFIED",
+      findings: [],
+    });
+    expect(judge({ ...inFlight, spent: false, cls: "HISTORY_TRACKER_RESERVED" })).toEqual({
+      tier: "CONSISTENT",
+      findings: [],
+    });
+    for (const spent of [true, false]) {
+      expect(judge({ ...inFlight, spent, cls: unreserved(spent) })).toEqual({
+        tier: "UNSUPPORTED",
+        findings: unsupported(unreserved(spent), spent),
+      });
+    }
+    // An exchange that never completed, with no settlement, keeps the record pending as well.
+    expect(
+      judge({
+        spent: true,
+        cls: "HISTORY_TRACKER_RESERVED",
+        transitions: [START],
+        exchange: [-2_900, null],
+      }),
+    ).toEqual({ tier: "VERIFIED", findings: [] });
+  });
+
+  it("a failure finalized before the close: CAP VERIFIED, NOT_REACHED CONSISTENT, RESERVED UNSUPPORTED", () => {
+    const finalized = {
+      transitions: [START, ["ACCOUNT_SETTLED", -2_600]],
+      exchange: FAILED,
+    } as const;
+    expect(judge({ ...finalized, spent: true, cls: "HISTORY_CAP" })).toEqual({
+      tier: "VERIFIED",
+      findings: [],
+    });
+    // Budget left: the bracket starts at the last history dispatch, before the record was written.
+    expect(judge({ ...finalized, spent: false, cls: "HISTORY_NOT_REACHED" })).toEqual({
+      tier: "CONSISTENT",
+      findings: [],
+    });
+    for (const spent of [true, false]) {
+      expect(judge({ ...finalized, spent, cls: "HISTORY_TRACKER_RESERVED" })).toEqual({
+        tier: "UNSUPPORTED",
+        findings: unsupported("HISTORY_TRACKER_RESERVED", spent),
+      });
+    }
+    // An account call the ledger refused wrote no record at all.
+    const refused = {
+      spent: true,
+      transitions: [
+        START,
+        ["ACCOUNT_SETTLED", -2_990, { outcome: "CAPACITY_REFUSED", disposition: null }],
+      ],
+    } as const;
+    expect(judge({ ...refused, cls: "HISTORY_CAP" })).toEqual({ tier: "VERIFIED", findings: [] });
+    expect(judge({ ...refused, cls: "HISTORY_TRACKER_RESERVED" }).tier).toBe("UNSUPPORTED");
+  });
+
+  it("queued owner work is not a pending record; the account call at the dequeue writes one", () => {
+    const queued = {
+      spent: true,
+      transitions: [
+        ["ENQUEUED", -3_000],
+        ["DEQUEUED_ACCOUNT_START", 1_000],
+        ["ACCOUNT_SETTLED", 1_500],
+      ],
+      exchange: [1_100, 1_400],
+    } as const;
+    expect(judge({ ...queued, cls: "HISTORY_TRACKER_RESERVED" })).toEqual({
+      tier: "UNSUPPORTED",
+      findings: unsupported("HISTORY_TRACKER_RESERVED", true),
+    });
+    expect(judge({ ...queued, cls: "HISTORY_CAP" })).toEqual({ tier: "VERIFIED", findings: [] });
+    const dequeued = {
+      spent: true,
+      transitions: [
+        ["ENQUEUED", -3_000],
+        ["DEQUEUED_ACCOUNT_START", -2_000],
+        ["ACCOUNT_SETTLED", 9_000],
+      ],
+      exchange: [-1_900, 8_800],
+    } as const;
+    expect(judge({ ...dequeued, cls: "HISTORY_TRACKER_RESERVED" })).toEqual({
+      tier: "VERIFIED",
+      findings: [],
+    });
+  });
+
+  it("ties: a settlement, an exchange's end or the account call in the close's millisecond leaves the order unresolved: RECORDED_ONLY", () => {
+    const ties: Omit<CloseCase, "cls">[] = [
+      { spent: true, transitions: [START, ["ACCOUNT_SETTLED", 0]], exchange: FAILED },
+      { spent: true, transitions: [START, ["ACCOUNT_SETTLED", 5_000]], exchange: [-2_900, 0] },
+      {
+        spent: true,
+        transitions: [
+          ["DIRECT_ACCOUNT_START", 0],
+          ["ACCOUNT_SETTLED", 9_000],
+        ],
+        exchange: [1, 8_800],
+      },
+    ];
+    for (const t of ties) {
+      for (const cls of ["HISTORY_TRACKER_RESERVED", "HISTORY_CAP"]) {
+        expect(judge({ ...t, cls })).toEqual({ tier: "RECORDED_ONLY", findings: [] });
+      }
+    }
+    // One millisecond after the close, the exchange's end orders it: the record was pending.
+    expect(
+      judge({
+        spent: true,
+        cls: "HISTORY_TRACKER_RESERVED",
+        transitions: [START, ["ACCOUNT_SETTLED", 5_000]],
+        exchange: [-2_900, 1],
+      }).tier,
+    ).toBe("CONSISTENT");
+  });
+
+  it("missing evidence: truncated transitions, a settlement without a time or outcome, or no close time leave it RECORDED_ONLY; the ledger alone still shows an exchange in flight", () => {
+    const missing: Omit<CloseCase, "cls">[] = [
+      // Truncated after the account call: the settlement is not in the prefix.
+      { spent: true, transitions: [START], exchange: FAILED, truncated: true },
+      // Truncated before it: the ledger alone, the exchange ended before the close.
+      { spent: true, transitions: [], exchange: FAILED, truncated: true },
+      { spent: true, transitions: [START, ["ACCOUNT_SETTLED", null]], exchange: FAILED },
+      {
+        spent: true,
+        transitions: [START, ["ACCOUNT_SETTLED", -2_600, { outcome: undefined }]],
+        exchange: FAILED,
+      },
+      // A truncated prefix without the signature: no record is shown, none is ruled out.
+      { spent: true, transitions: [], truncated: true },
+      // A duplicate call after the close: the record was written by a call not shown.
+      {
+        spent: true,
+        transitions: [
+          ["DIRECT_ACCOUNT_START", 1_000],
+          ["ACCOUNT_SETTLED", 1_010, { outcome: "DUPLICATE", disposition: null }],
+        ],
+      },
+    ];
+    for (const m of missing) {
+      for (const cls of ["HISTORY_TRACKER_RESERVED", "HISTORY_CAP"]) {
+        expect(judge({ ...m, cls })).toEqual({ tier: "RECORDED_ONLY", findings: [] });
+      }
+    }
+    expect(
+      judge({
+        spent: true,
+        cls: "HISTORY_TRACKER_RESERVED",
+        transitions: [],
+        exchange: [-2_900, 8_800],
+        truncated: true,
+      }),
+    ).toEqual({ tier: "VERIFIED", findings: [] });
+    // Budget left, finalized inside the bracket: the recorded close time decides, and it is missing.
+    expect(
+      judge({
+        spent: false,
+        cls: "HISTORY_NOT_REACHED",
+        transitions: [START, ["ACCOUNT_SETTLED", -2_600]],
+        exchange: FAILED,
+        atMs: null,
+      }),
+    ).toEqual({ tier: "RECORDED_ONLY", findings: [] });
   });
 });
 
