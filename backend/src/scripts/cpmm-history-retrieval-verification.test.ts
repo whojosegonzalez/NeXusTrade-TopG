@@ -5,9 +5,10 @@
  * report, attribution and the sealed bootstrap page. Offline; no session, no network.
  */
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { afterAll, describe, expect, it } from "vitest";
 
@@ -64,8 +65,9 @@ function records(n: number): CpmmHistoryPageRecord[] {
   }));
 }
 
+/** The input, loosely typed and mutable so each case can damage it. */
 interface World {
-  input: CpmmHistoryRetrievalVerificationInput & {
+  input: { -readonly [K in keyof CpmmHistoryRetrievalVerificationInput]: Doc | null } & {
     manifest: Doc;
     lifecycle: Doc;
     decisionState: Doc | null;
@@ -174,10 +176,11 @@ function world(n = 4, o: { dispatched?: number } = {}): World {
       schedulerSha256: S_SCHED,
       exchanges: B,
     },
-  } as World["input"];
+  } as unknown as World["input"];
   return { input, L, B, scheduler, ledger };
 }
-const run = (w: World) => verifyCpmmHistoryRetrieval(w.input);
+const run = (w: World) =>
+  verifyCpmmHistoryRetrieval(w.input as unknown as CpmmHistoryRetrievalVerificationInput);
 /** Rewrites an exchange in both L and B (a genuine exchange of another shape). */
 function both(w: World, i: number, entry: Partial<Doc>, body?: Doc | null) {
   Object.assign(w.L[i]!, entry);
@@ -296,7 +299,8 @@ describe("V5 history verification: genuine, unavailable and zero-entry inputs", 
     (w.input.observationLedger as Doc).entries = null;
     const v = run(w);
     expect(v.findings).toContain("HISTORY_VERIFIER_THREW");
-    expect(v.coverage).toBe("AVAILABLE");
+    // Fail closed: a verifier failure refuses history coverage.
+    expect(v.coverage).toBe("REFUSED");
   });
 });
 
@@ -823,5 +827,59 @@ describe("V5 sealed bootstrap page", () => {
     expect(readCpmmSealedBootstrapPage("relative", b.digest, V5.history)).toBeNull();
     const t = bundle({ path: "exchanges/../../outside.json" });
     expect(readCpmmSealedBootstrapPage(t.dir, t.digest, V5.history)).toBeNull();
+  });
+});
+
+describe("History stays out of the one-minute reconciliation (plan §6, static)", () => {
+  const HERE = path.dirname(fileURLToPath(import.meta.url));
+  const HISTORY_MODULES = [
+    path.resolve(HERE, "../candidate-scanner/CpmmHistoryRetrievalScheduler.ts"),
+    path.resolve(HERE, "cpmm-history-retrieval-evidence.ts"),
+    path.resolve(HERE, "cpmm-history-retrieval-verification.ts"),
+  ];
+  /** Every source file reachable from `roots` through relative imports and re-exports. */
+  const closure = (roots: readonly string[]) => {
+    const seen = new Set<string>();
+    const unresolved: string[] = [];
+    const todo = [...roots];
+    while (todo.length > 0) {
+      const file = todo.pop()!;
+      if (seen.has(file)) continue;
+      seen.add(file);
+      const text = readFileSync(file, "utf8");
+      for (const m of text.matchAll(/(?:from|import)\s*\(?\s*"(\.{1,2}\/[^"]+)"/g)) {
+        const spec = m[1]!;
+        if (spec.endsWith(".json")) continue;
+        const target = path.resolve(path.dirname(file), spec.replace(/\.js$/, ".ts"));
+        if (existsSync(target)) todo.push(target);
+        else unresolved.push(`${path.basename(file)} -> ${spec}`);
+      }
+    }
+    return { files: seen, unresolved };
+  };
+
+  it("the reconciliation, the flow policy and the window placement reach no history module", () => {
+    for (const m of HISTORY_MODULES) expect(existsSync(m), m).toBe(true);
+    const { files, unresolved } = closure([
+      path.resolve(HERE, "cpmm-window-reconciliation.ts"),
+      path.resolve(HERE, "cpmm-paper-flow-policy.ts"),
+      path.resolve(HERE, "../candidate-scanner/CpmmWindowPlacement.ts"),
+    ]);
+    expect(unresolved).toEqual([]);
+    // The traversal reaches the observation evidence reader the reconciliation uses.
+    expect(files.has(path.resolve(HERE, "cpmm-pool-observation-evidence.ts"))).toBe(true);
+    for (const m of HISTORY_MODULES) expect(files.has(m), m).toBe(false);
+  });
+
+  it("the scheduler reaches neither the resolution ledger nor the reconciliation", () => {
+    const { files, unresolved } = closure([HISTORY_MODULES[0]!]);
+    expect(unresolved).toEqual([]);
+    for (const banned of [
+      "../candidate-scanner/CpmmResolutionAccountingLedger.ts",
+      "cpmm-window-reconciliation.ts",
+      "cpmm-paper-flow-policy.ts",
+    ]) {
+      expect(files.has(path.resolve(HERE, banned)), banned).toBe(false);
+    }
   });
 });

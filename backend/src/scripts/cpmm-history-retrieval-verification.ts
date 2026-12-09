@@ -70,6 +70,8 @@ const REFUSING = [
   /^HISTORY_DISPATCH_OUTSIDE_WINDOW/,
   /^HISTORY_BUDGET_EXCEEDED$/,
   /^HISTORY_TIMEOUT_INCONSISTENT/,
+  // A failure inside the verifier leaves nothing judged: it refuses, never reports AVAILABLE.
+  /^HISTORY_VERIFIER_THREW$/,
 ];
 
 const isRec = (v: unknown): v is Record<string, unknown> =>

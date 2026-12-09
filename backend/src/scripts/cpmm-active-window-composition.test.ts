@@ -5416,6 +5416,12 @@ describe("V5: history retrieval in the composition (contract revision 5.3)", () 
     // R4: the bundle not supplied; a file altered without resealing.
     const missing = await verifyV5(h, r, resultDir(r), { retrievalDir: null });
     expect(missing.history!.findings).toContain("RETRIEVAL_BUNDLE_MISSING");
+    // Without the bundle, W's reconciliation, the status, the codes and Q are unchanged.
+    expect(missing.status).toBe(control.status);
+    expect(missing.codes).toEqual(control.codes);
+    expect(missing.recomputed).toEqual(control.recomputed);
+    expect(missing.qualification).toEqual(control.qualification);
+    expect(missing.history!.coverage).toBe("REFUSED");
     const altered = forgeRetrieval(h, r, (d) => d);
     writeFileSync(path.join(altered.retrievalDir, "history-scheduler.json"), "{}\n");
     const r4 = await check(altered);

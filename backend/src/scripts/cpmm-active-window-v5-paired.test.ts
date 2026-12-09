@@ -278,7 +278,7 @@ async function runShape(shape: Shape, v5: boolean): Promise<RunResult> {
     },
   });
   // The enumeration: history closes in the step that submits it, just before it.
-  let enumeration: Promise<{ entry?: PaperRequestLedgerEntry }> | null = null;
+  let enumeration: Promise<{ entry?: PaperRequestLedgerEntry | undefined }> | null = null;
   vt.at(E, () => {
     s?.close("ENUMERATION_START");
     const id = session.nextJsonRpcId();
