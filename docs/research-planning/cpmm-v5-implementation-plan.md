@@ -4,7 +4,7 @@
 [V5 contract](cpmm-v5-history-retrieval-step8-contract.md) at revision 5.1 and is revised for
 revision 5.2. Revision 5 of that contract was accepted for design on 2026-12-09.
 
-- **S0–S6 and S8 are coded offline** and committed on the isolated branch `v5-offline-foundation`, not merged (§10, §12). S7, the handoff integration, is deferred. Merging, packet preparation and any live request remain separate decisions. V5 live mode stays disabled.
+- **S0–S6 and S8 are coded offline** (§10, §12) and were merged into `main` at `1273b29` by fast-forward through [PR #3](https://github.com/whojosegonzalez/NeXusTrade-TopG/pull/3) (`v5-offline-foundation`) on 2026-12-10 (UTC), with CI green on Windows and Ubuntu (PR run `48447219683`, push run `48449888894`; §17). S7, the handoff integration, is deferred. Packet preparation and any live request remain separate decisions. V5 live mode stays disabled.
 - **V4 stays the path for the first qualifying capture.** Its profile, its limits (`ac8d7f1f…1ae4`), its composition, its manifest and its verification stay byte-identical (§6, step S9).
 - **Code read offline** at `HEAD` `9cc5078`. Line numbers below are at that commit. Tests run under `vitest` (`backend/package.json`).
 - **D22's open choices** got recommended defaults in §8. The operator decided them in contract revision 5.2 (§8).
@@ -774,3 +774,16 @@ Owner code and the ledger fix when that record exists:
 - `backend/src/scripts/__goldens__/v4-s0-sealed-results.json` is now Prettier-formatted. Its SHA-256 moved from `877d6cb6…a8420` (S0, `17b1028`) to `fe335ea6…342f0` (§10).
 - Its content is unchanged. The old and new files parse to deep-equal JSON, and `cpmm-active-window-v4-sealed-goldens.test.ts` compares parsed JSON.
 - A regenerated golden (`V5_S0_WRITE_GOLDENS`) must be Prettier-formatted before it is committed. The pre-commit hook does not run in this worktree.
+
+## 17. Merge to `main` (2026-12-10)
+
+**What merged.** [PR #3](https://github.com/whojosegonzalez/NeXusTrade-TopG/pull/3) (`v5-offline-foundation`): S0–S6 and S8, with the contract at revision 5.3d and this plan. S7 stays deferred. §§12–16 stay as the branch's record. The revisions' review status, D22 and the decisions are unchanged.
+
+- **CI run `48442883301`** failed the Prettier check on the S0 golden. It was fixed in `1273b29` (§16).
+- **CI run `48447219683`** was green on Windows and Ubuntu, on the merge ref `d520f22`, whose tree equals `1273b29`'s.
+- **The fast-forward:** `main` moved `9cc5078` → `1273b29` at 2026-12-10T01:37:11Z, with no merge commit.
+- **Push run `48449888894`** was green on Windows and Ubuntu, on `1273b29` itself.
+- **The main checkout** was synced to `1273b29` by fast-forward at 2026-12-10T01:57:52Z. Its stale untracked copies of the contract and this plan are kept in `.tmp/pre-sync-v5-docs-2026-12-10/`.
+- **V4-R4** (`cpmm-active-window-v4-sealed-goldens.test.ts`) is in no CI config. It was verified locally, with `V4_SEALED_RESULTS_PROJECT_ROOT` set (§13 to §15).
+
+V5 stays offline only, with its live mode disabled, and V4 stays the path for the first qualifying capture. A new packet and any live request remain separate decisions.

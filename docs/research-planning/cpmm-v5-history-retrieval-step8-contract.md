@@ -5,9 +5,10 @@ operator's parameter and evidence decisions. Revision 5.3 records the operator's
 and the offline implementation's choices. Revisions 5.3a to 5.3d record the CI candidate's
 verifier corrections. All five are for review.**
 
-- **Implementation is offline only,** on the isolated branch `v5-offline-foundation`, committed there and not merged: S0–S6 and S8 of the [implementation plan](cpmm-v5-implementation-plan.md) (§12 there). The handoff integration (S7) is deferred. Merging, a new packet and any live request remain separate decisions. No request is made or approved.
+- **Implementation is offline only.** S0–S6 and S8 of the [implementation plan](cpmm-v5-implementation-plan.md) (§12 there) were merged into `main` at `1273b29` by fast-forward through [PR #3](https://github.com/whojosegonzalez/NeXusTrade-TopG/pull/3) (`v5-offline-foundation`) on 2026-12-10 (UTC), with CI green on Windows and Ubuntu (PR run `48447219683`, push run `48449888894`; plan §17). The handoff integration (S7) is deferred. A new packet and any live request remain separate decisions. No request is made or approved.
 - **V4 stays the path for the first qualifying capture.** Its profile, its limits (`ac8d7f1f…1ae4`), its composition and its manifest are unchanged by this document. **V5 live mode stays disabled:** the CLI refuses `--profile v5`.
 - **D22:** the V5 design is accepted, and revision 5.2 fixes its parameters and the handoff's admission (§11). Adopting V5 for capture stays open.
+- **Line numbers** this document cites in existing code, such as `PaperRequestSession.ts`, are at `9cc5078`, as in the plan, and are not renumbered for `1273b29`.
 
 **Revision 5.3d (2026-12-09), a record the transitions and the ledger disagree on.** The
 operator's correction to the verifier (report-only), with the scheduler's semantics kept: queued
@@ -994,6 +995,6 @@ rule.
 5. Any later causal attribution. It needs evidence beyond one run's sealed times, such as a paired offline replay, and a new review.
 6. Admitting version `5` at S1, if V5 is adopted.
 
-**Separate decisions, none made:** implementation beyond the offline foundation (S0 goldens and the
-S1 session guard, on the isolated branch `v5-offline-foundation`), a new packet, the V5 profile
-constant in code, any capture and any live request.
+**Separate decisions, none made:** implementation beyond the offline foundation (S0–S6 and S8,
+merged into `main` at `1273b29`; plan §17), a new packet, the V5 profile constant in code, any
+capture and any live request.
