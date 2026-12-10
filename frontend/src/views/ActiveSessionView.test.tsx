@@ -19,11 +19,11 @@ describe("ActiveSessionView (Overview)", () => {
     durationHours: 4,
     elapsedSeconds: 3600,
     initialPortfolioSol: 10.0,
-    currentPortfolioSol: 11.25,
+    currentPortfolioSol: 10.875,
     realizedPnlSol: 0.75,
-    unrealizedPnlSol: 0.5,
-    netSessionPnlSol: 1.25,
-    netSessionPnlPct: 12.5,
+    unrealizedPnlSol: 0.125,
+    netSessionPnlSol: 0.875,
+    netSessionPnlPct: 8.75,
     openPositionCount: 1,
     maxConcurrentPositions: 3,
     closedTradesCount: 2,
@@ -74,6 +74,8 @@ describe("ActiveSessionView (Overview)", () => {
         activeTier: "TIER_1",
         drawdownState: "NORMAL",
         openedAtMs: startedAtMs + 3_000_000,
+        costBasisSol: 0.5,
+        tokensHeld: 500,
       },
     ],
     watchlist: [
@@ -101,6 +103,13 @@ describe("ActiveSessionView (Overview)", () => {
         type: "RATCHET",
         message: "POPCAT stop floor advanced to TIER 1 (+20.0%)",
       },
+      {
+        timestamp: startedAtMs + 3_000_000,
+        type: "BUY",
+        message: "bought at 0.001 SOL",
+        symbol: "POPCAT",
+        mintAddress: "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr",
+      },
     ],
   };
 
@@ -116,15 +125,53 @@ describe("ActiveSessionView (Overview)", () => {
     render(<ActiveSessionView session={mockSession} />);
 
     const hero = screen.getByRole("region", { name: "Telemetry Banner" });
-    expect(within(hero).getByText("11.2500")).toBeDefined();
-    const change = within(hero).getByText("+1.2500 SOL (+12.50%)");
+    expect(within(hero).getByText("10.8750")).toBeDefined();
+    const change = within(hero).getByText("+0.8750 SOL (+8.75%)");
     expect(change).toHaveClass("gain");
 
     const figures = screen.getByRole("region", { name: "Performance Counters" });
+    const labels = within(figures)
+      .getAllByRole("term")
+      .map((term) => term.textContent);
+    expect(labels).toEqual(["Realized P/L", "Unrealized P/L", "Wins", "Open positions"]);
     expect(within(figures).getByText("+0.7500 SOL")).toHaveClass("gain");
+    expect(within(figures).getByText("+0.1250 SOL")).toHaveClass("gain");
     expect(within(figures).getByText("of 2 closed")).toBeDefined();
     expect(within(figures).getByText("of 3")).toBeDefined();
-    expect(within(figures).getByText("Tokens watched").nextElementSibling).toHaveTextContent("1");
+
+    const watchlist = screen.getByRole("region", { name: "Watchlist Table" });
+    expect(within(watchlist).getByTestId("watch-count")).toHaveTextContent("1 token watched");
+  });
+
+  it("shows the unrealized P/L in the hero while positions are open", () => {
+    const { rerender } = render(<ActiveSessionView session={mockSession} />);
+    const unrealized = screen.getByTestId("hero-unrealized");
+    // 0.125 SOL on 0.5 SOL at cost.
+    expect(within(unrealized).getByText("+0.1250 SOL (+25.00%)")).toHaveClass("gain");
+    expect(unrealized).toHaveTextContent("unrealized in 1 open position");
+
+    rerender(
+      <ActiveSessionView
+        session={{ ...mockSession, openPositions: [], openPositionCount: 0, unrealizedPnlSol: 0 }}
+      />,
+    );
+    expect(screen.queryByTestId("hero-unrealized")).toBeNull();
+  });
+
+  it("gives the hero's unrealized P/L no percentage when a position's size is missing", () => {
+    const { costBasisSol: _cost, tokensHeld: _tokens, ...unsized } = mockSession.openPositions[0]!;
+    void _cost;
+    void _tokens;
+    render(<ActiveSessionView session={{ ...mockSession, openPositions: [unsized] }} />);
+    expect(within(screen.getByTestId("hero-unrealized")).getByText("+0.1250 SOL")).toHaveClass(
+      "gain",
+    );
+
+    // The row falls back to the percentage alone.
+    const cell = within(screen.getByTestId("active-pos-pos-001")).getByTestId(
+      "position-unrealized",
+    );
+    expect(cell).toHaveTextContent(/^\+25\.00%$/);
   });
 
   it("draws the equity chart from the closed trades", () => {
@@ -132,18 +179,24 @@ describe("ActiveSessionView (Overview)", () => {
     expect(screen.getAllByTestId("equity-marker")).toHaveLength(2);
   });
 
-  it("lists open positions with entry → current, P/L, stop floor and hold time", () => {
+  it("lists open positions with price, unrealized P/L, peak, stop floor, tier and hold time", () => {
     render(<ActiveSessionView session={mockSession} />);
     const row = screen.getByTestId("active-pos-pos-001");
 
-    expect(within(row).getByText("POPCAT")).toBeDefined();
-    expect(within(row).getByText("Tier 1 locked (+20%)")).toBeDefined();
+    expect(within(row).getByRole("link", { name: "POPCAT" })).toBeDefined();
+    expect(within(row).getByTestId("position-tier")).toHaveTextContent("Tier 1 locked (+20%)");
     expect(within(row).getByText("0.001000 SOL")).toBeDefined();
     expect(within(row).getByText("0.001250 SOL")).toBeDefined();
+    // 500 tokens × 0.00125 SOL − 0.5 SOL at cost.
+    expect(within(row).getByText("+0.1250 SOL")).toHaveClass("gain");
     expect(within(row).getByText("+25.00%")).toHaveClass("gain");
-    expect(within(row).getByText("+20.00%")).toBeDefined();
-    expect(within(row).getByText("5.00% away")).toBeDefined();
+    expect(within(row).getByTestId("position-peak")).toHaveTextContent("+30.00%");
+    expect(within(row).getByTestId("position-stop-floor")).toHaveTextContent("+20.00%");
+    expect(within(row).getByText("5.00% above stop")).toBeDefined();
     expect(within(row).getByText("held 10m")).toBeDefined();
+    expect(
+      within(row).getByRole("img", { name: "Stop floor +20.00%, now +25.00%, peak +30.00%" }),
+    ).toBeDefined();
   });
 
   it("has a one-line empty state with no open positions", () => {
@@ -191,7 +244,7 @@ describe("ActiveSessionView (Overview)", () => {
 
     expect(feed.tagName).toBe("DETAILS");
     expect(feed).not.toHaveAttribute("open");
-    expect(within(feed).getByText("Raw activity (1)")).toBeDefined();
+    expect(within(feed).getByText("Raw activity (2)")).toBeDefined();
     expect(within(feed).getByText("POPCAT stop floor advanced to TIER 1 (+20.0%)")).toBeDefined();
   });
 
@@ -200,6 +253,35 @@ describe("ActiveSessionView (Overview)", () => {
     const watchlist = screen.getByRole("region", { name: "Watchlist Table" });
     expect(within(watchlist).getByText("BONK")).toBeDefined();
     expect(within(watchlist).getByText("$15k")).toBeDefined();
+  });
+
+  it("makes every token name a Birdeye link that opens in a new tab", () => {
+    render(<ActiveSessionView session={mockSession} />);
+    const regions: ReadonlyArray<readonly [string, readonly string[]]> = [
+      ["Open Positions Grid", ["POPCAT"]],
+      ["Closed Trades", ["SEALCAT", "NEIL", "POPCAT"]],
+      ["Watchlist Table", ["BONK"]],
+    ];
+    for (const [region, names] of regions) {
+      const links = within(screen.getByRole("region", { name: region })).getAllByRole("link", {
+        hidden: true,
+      });
+      expect(links.map((link) => link.textContent)).toEqual(names);
+      for (const link of links) {
+        expect(link).toHaveAttribute("target", "_blank");
+        expect(link).toHaveAttribute("rel", "noopener noreferrer");
+        expect(link).toHaveAttribute("title", `Open ${link.textContent} on Birdeye`);
+        expect(link.getAttribute("href")).toMatch(/^https:\/\/birdeye\.so\/solana\/token\//);
+        expect(link).toHaveClass("token-link");
+        expect(link.querySelector("svg.external-icon")).toHaveAttribute("aria-hidden", "true");
+      }
+    }
+    // The activity entry with a mint is in the folded feed, inside the trades section.
+    const feed = screen.getByRole("group", { name: "Activity Feed" });
+    expect(within(feed).getByRole("link", { name: "POPCAT", hidden: true })).toHaveAttribute(
+      "href",
+      "https://birdeye.so/solana/token/7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr?tab=trades&trades_layout=table",
+    );
   });
 
   it("does not render Emergency stop, which lives in the top bar", () => {

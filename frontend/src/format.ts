@@ -1,4 +1,5 @@
-// Display formatting shared by the dashboard views. Pure functions: no locale state, no clock.
+// Display formatting shared by the dashboard views. Pure functions: no locale state, no clock
+// (times are read in the browser's own time zone).
 
 const MINUS = "−";
 
@@ -167,4 +168,57 @@ export function exitReasonWords(code: string): string {
   if (known) return known;
   if (code.startsWith("FINAL_DISPOSAL")) return "Written off";
   return sentenceCase(code);
+}
+
+const REJECTION_REASON_WORDS: Readonly<Record<string, string>> = {
+  EXCEEDED_MAX_WATCHLIST_AGE_20M: "Older than 20 min",
+  EXCEEDED_MAX_WATCHLIST_AGE_60M: "Older than 60 min",
+  EXCEEDED_MAX_ESTABLISHED_AGE_2H: "Older than 2 h",
+  REJECTED_UNLOCKED_LP_RISK: "LP not burned",
+  REJECTED_INSUFFICIENT_LIVE_LIQUIDITY: "Too little liquidity",
+  REJECTED_NET_SELLER_DOMINANCE: "Sellers outweigh buyers",
+  REJECTED_IN_FLIGHT_SELLER_SURGE: "Seller surge",
+  REJECTED_EXCESSIVE_PULLBACK: "Pulled back too far",
+  REJECTED_PULLBACK_CRATERED: "Pullback cratered",
+  REJECTED_PULLBACK_EXPIRED: "Pullback window expired",
+};
+
+/** Why a watchlist token was dropped, in plain words; unknown codes fall back to sentence case. */
+export function rejectionReasonWords(code: string): string {
+  const known = REJECTION_REASON_WORDS[code];
+  if (known) return known;
+  return sentenceCase(code.replace(/^REJECTED_/, ""));
+}
+
+const MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
+/**
+ * Local clock time: "22:39:07" on the same day as `nowMs`, "Oct 13, 22:39" on another day, and
+ * "Dec 10, 2025, 08:01" in another year.
+ */
+export function formatClockTime(timestampMs: number, nowMs: number): string {
+  const at = new Date(timestampMs);
+  const now = new Date(nowMs);
+  const two = (value: number) => String(value).padStart(2, "0");
+  const hoursMinutes = `${two(at.getHours())}:${two(at.getMinutes())}`;
+  const sameDay =
+    at.getFullYear() === now.getFullYear() &&
+    at.getMonth() === now.getMonth() &&
+    at.getDate() === now.getDate();
+  if (sameDay) return `${hoursMinutes}:${two(at.getSeconds())}`;
+  const year = at.getFullYear() === now.getFullYear() ? "" : `, ${at.getFullYear()}`;
+  return `${MONTHS[at.getMonth()]} ${at.getDate()}${year}, ${hoursMinutes}`;
 }

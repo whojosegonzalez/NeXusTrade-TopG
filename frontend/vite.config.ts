@@ -21,6 +21,8 @@ interface RawDaemonPosition {
   spotPriceSol: number;
   currentPnlBps: number;
   openedAtMs: number;
+  costBasisSol?: number;
+  tokensHeld?: number;
   ratchetState?: RawPositionRatchetState;
 }
 
@@ -269,6 +271,8 @@ export function nexusDevApiPlugin(options?: NexusDevApiPluginOptions): Plugin {
                 drawdownState: p.ratchetState?.drawdownState ?? "NORMAL",
                 openedAt: new Date(p.openedAtMs).toISOString(),
                 holdDurationSeconds: Math.floor((now - p.openedAtMs) / 1000),
+                costBasisSol: p.costBasisSol,
+                tokensHeld: p.tokensHeld,
               }));
 
               const logs =
@@ -287,6 +291,8 @@ export function nexusDevApiPlugin(options?: NexusDevApiPluginOptions): Plugin {
                 status: raw.status || "HALTED",
                 haltReason: raw.haltReason,
                 startedAtMs: start,
+                // When the daemon wrote this snapshot; it writes one every 3 s.
+                lastTickAtMs: raw.lastTickAtMs,
                 durationHours: raw.durationHours || 4,
                 elapsedSeconds: elapsed,
                 initialPortfolioSol: initial,

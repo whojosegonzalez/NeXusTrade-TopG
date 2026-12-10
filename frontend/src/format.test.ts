@@ -3,12 +3,14 @@ import { describe, expect, it } from "vitest";
 import {
   direction,
   exitReasonWords,
+  formatClockTime,
   formatDurationShort,
   formatNumber,
   formatPriceSol,
   formatSignedPct,
   formatSignedSol,
   formatUsdShort,
+  rejectionReasonWords,
   sentenceCase,
   shortenMint,
 } from "./format.js";
@@ -82,5 +84,25 @@ describe("number formatting", () => {
     expect(exitReasonWords("CATASTROPHIC_HARD_STOP")).toBe("Hard stop hit");
     expect(exitReasonWords("FINAL_DISPOSAL_DELISTED")).toBe("Written off");
     expect(exitReasonWords("SOME_NEW_REASON")).toBe("Some new reason");
+  });
+
+  it("words watchlist rejection reasons, falling back to sentence case", () => {
+    expect(rejectionReasonWords("EXCEEDED_MAX_WATCHLIST_AGE_20M")).toBe("Older than 20 min");
+    expect(rejectionReasonWords("EXCEEDED_MAX_WATCHLIST_AGE_60M")).toBe("Older than 60 min");
+    expect(rejectionReasonWords("EXCEEDED_MAX_ESTABLISHED_AGE_2H")).toBe("Older than 2 h");
+    expect(rejectionReasonWords("REJECTED_UNLOCKED_LP_RISK")).toBe("LP not burned");
+    expect(rejectionReasonWords("REJECTED_ACTIVE_FREEZE_AUTHORITY")).toBe(
+      "Active freeze authority",
+    );
+    expect(rejectionReasonWords("DROPPED_CAPACITY")).toBe("Dropped capacity");
+  });
+
+  it("writes a clock time, with the date when it is not today", () => {
+    const now = new Date(2026, 11, 10, 14, 5, 30).getTime();
+    expect(formatClockTime(new Date(2026, 11, 10, 0, 0, 9).getTime(), now)).toBe("00:00:09");
+    expect(formatClockTime(new Date(2026, 11, 9, 23, 59, 59).getTime(), now)).toBe("Dec 9, 23:59");
+    expect(formatClockTime(new Date(2025, 11, 10, 8, 1, 0).getTime(), now)).toBe(
+      "Dec 10, 2025, 08:01",
+    );
   });
 });

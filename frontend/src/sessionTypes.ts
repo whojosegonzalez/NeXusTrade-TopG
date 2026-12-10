@@ -1,4 +1,4 @@
-import type { ActiveSessionTelemetry, ClosedTrade } from "@nexustrade/shared";
+import type { ActiveSessionTelemetry, ClosedTrade, LivePaperPosition } from "@nexustrade/shared";
 
 // Declared here rather than in `shared`: `shared` is a pinned dependency of the paper runner
 // (see RUNNER_DEPENDENCY_PATHS in backend/src/scripts/paper-pilot-handoff.ts).
@@ -7,9 +7,23 @@ import type { ActiveSessionTelemetry, ClosedTrade } from "@nexustrade/shared";
 export type SessionClosedTrade = ClosedTrade & { readonly symbol?: string };
 
 /**
- * The active-session feed as the Overview reads it. The dev API's read-only transform passes
- * the session file's closed trades through as `closedTrades`; other sources may leave it out.
+ * An open position with the size fields of the daemon's `PaperPosition`, which the dev API's
+ * read-only transform passes through. Other sources may leave them out.
  */
-export type OverviewSession = ActiveSessionTelemetry & {
+export type OverviewPosition = LivePaperPosition & {
+  /** SOL still at cost in the position (it falls as partial exits sell tokens). */
+  readonly costBasisSol?: number;
+  readonly tokensHeld?: number;
+};
+
+/**
+ * The active-session feed as the Overview reads it. The dev API's read-only transform passes
+ * through the session file's closed trades, the position sizes and the snapshot's write time;
+ * other sources may leave them out.
+ */
+export type OverviewSession = Omit<ActiveSessionTelemetry, "openPositions"> & {
+  readonly openPositions: OverviewPosition[];
   readonly closedTrades?: readonly SessionClosedTrade[];
+  /** When the daemon wrote the snapshot (epoch ms). */
+  readonly lastTickAtMs?: number;
 };

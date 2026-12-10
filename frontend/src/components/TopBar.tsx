@@ -1,6 +1,8 @@
-import type { ActiveSessionTelemetry, SessionControlAction } from "@nexustrade/shared";
+import type { SessionControlAction } from "@nexustrade/shared";
 
 import { formatDurationShort, sentenceCase } from "../format.js";
+import type { OverviewSession } from "../sessionTypes.js";
+import { Freshness } from "./Freshness.js";
 
 export type DashboardTab = "ACTIVE_SESSION" | "SETTINGS" | "HISTORY" | "ARCHIVE";
 
@@ -16,7 +18,7 @@ export const DASHBOARD_TABS: ReadonlyArray<{ readonly id: DashboardTab; readonly
 const LIVE_STATUSES: ReadonlySet<string> = new Set(["RUNNING", "PAUSED", "EXITING"]);
 
 /** True while a session is running: the only time Emergency stop is offered. */
-export function isSessionRunning(session: ActiveSessionTelemetry | undefined): boolean {
+export function isSessionRunning(session: { readonly status: string } | undefined): boolean {
   return session !== undefined && LIVE_STATUSES.has(session.status);
 }
 
@@ -26,7 +28,7 @@ export const EMERGENCY_STOP_CONFIRMATION =
 export interface TopBarProps {
   readonly activeTab: DashboardTab;
   readonly onSelectTab: (tab: DashboardTab) => void;
-  readonly session?: ActiveSessionTelemetry | undefined;
+  readonly session?: OverviewSession | undefined;
   readonly onSendCommand?: (action: SessionControlAction, targetPositionId?: string) => void;
 }
 
@@ -57,6 +59,7 @@ export function TopBar({ activeTab, onSelectTab, session, onSendCommand }: TopBa
             Paper
           </span>
           <SessionPill session={session} running={running} />
+          {session && <Freshness lastTickAtMs={session.lastTickAtMs} running={running} />}
           {running && (
             <button
               type="button"
@@ -80,7 +83,7 @@ function SessionPill({
   session,
   running,
 }: {
-  readonly session: ActiveSessionTelemetry | undefined;
+  readonly session: OverviewSession | undefined;
   readonly running: boolean;
 }) {
   if (!session) {

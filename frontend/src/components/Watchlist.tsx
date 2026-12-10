@@ -1,7 +1,14 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import type { WatchlistCandidateItem } from "@nexustrade/shared";
 
-import { formatDurationShort, formatUsdShort, sentenceCase, shortenMint } from "../format.js";
+import {
+  formatDurationShort,
+  formatUsdShort,
+  rejectionReasonWords,
+  sentenceCase,
+  shortenMint,
+} from "../format.js";
+import { TokenLink } from "./TokenLink.js";
 
 const STATUS_RANK: Readonly<Record<string, number>> = {
   BUY_TRIGGERED: 0,
@@ -29,8 +36,47 @@ export function sortWatchlist(
     .map(({ item }) => item);
 }
 
-export function birdeyeTokenUrl(mintAddress: string): string {
-  return `https://birdeye.so/solana/token/${encodeURIComponent(mintAddress)}?tab=trades&trades_layout=table`;
+type Provenance = NonNullable<WatchlistCandidateItem["metricProvenance"]>[string];
+
+/**
+ * The provenance keys each column depends on. A derived figure (L/MC, the buy/sell ratio) is
+ * only as good as its inputs. The scanner names the age `tokenAgeSec`.
+ */
+const METRIC_INPUTS = {
+  liquidity: ["liquidityUsd"],
+  marketCap: ["marketCapUsd"],
+  lmc: ["lmcRatio", "liquidityUsd", "marketCapUsd"],
+  volume: ["volume5mUsd"],
+  buysSells: ["buys5m", "sells5m"],
+  ratio: ["buyToSellRatio", "buys5m", "sells5m"],
+  lpBurn: ["lpBurnPct"],
+  age: ["assetAgeSeconds", "tokenAgeSec"],
+} as const;
+
+export type WatchlistMetric = keyof typeof METRIC_INPUTS;
+
+const NOT_REAL_WORDS: Readonly<Record<"PLACEHOLDER" | "UNAVAILABLE", string>> = {
+  PLACEHOLDER: "Placeholder from the data source, not a real reading",
+  UNAVAILABLE: "Not available from the data source",
+};
+
+/**
+ * Why a watchlist figure must not be shown as a number: the provenance of it or one of its
+ * inputs is PLACEHOLDER or UNAVAILABLE. Undefined when the figure is real.
+ */
+export function unrealMetric(
+  item: WatchlistCandidateItem,
+  metric: WatchlistMetric,
+): "PLACEHOLDER" | "UNAVAILABLE" | undefined {
+  const provenance = item.metricProvenance;
+  if (!provenance) return undefined;
+  let found: "PLACEHOLDER" | "UNAVAILABLE" | undefined;
+  for (const key of METRIC_INPUTS[metric]) {
+    const value: Provenance | undefined = provenance[key];
+    if (value === "UNAVAILABLE") return "UNAVAILABLE";
+    if (value === "PLACEHOLDER") found = "PLACEHOLDER";
+  }
+  return found;
 }
 
 export interface WatchlistProps {
@@ -48,8 +94,9 @@ export function Watchlist({ items }: WatchlistProps) {
     <section className="block" aria-label="Watchlist Table">
       <div className="block-head">
         <h2>Watchlist</h2>
-        <span className="meta">
-          {active.length} active · {dropped.length} dropped
+        <span className="meta" data-testid="watch-count">
+          {items.length} {items.length === 1 ? "token" : "tokens"} watched
+          {dropped.length > 0 ? ` · ${dropped.length} dropped` : ""}
         </span>
       </div>
 
@@ -77,9 +124,15 @@ export function Watchlist({ items }: WatchlistProps) {
                       Market cap
                     </th>
                     <th scope="col" className="num">
+                      <abbr title="Liquidity ÷ market cap">L/MC</abbr>
+                    </th>
+                    <th scope="col" className="num">
                       Volume 5m
                     </th>
                     <th scope="col">Buys / sells 5m</th>
+                    <th scope="col" className="num">
+                      LP burn
+                    </th>
                     <th scope="col" className="num">
                       Age
                     </th>
@@ -113,6 +166,13 @@ export function Watchlist({ items }: WatchlistProps) {
 
 function WatchlistRow({ item }: { readonly item: WatchlistCandidateItem }) {
   const status = STATUS_WORDS[item.status] ?? sentenceCase(item.status);
+  const droppedWhy =
+    item.status === "DROPPED"
+      ? item.rejectionReason
+        ? rejectionReasonWords(item.rejectionReason)
+        : "no reason recorded"
+      : undefined;
+  const buysSellsUnreal = unrealMetric(item, "buysSells");
   return (
     <tr
       className={`watch-${item.status.toLowerCase()}`}
@@ -120,32 +180,55 @@ function WatchlistRow({ item }: { readonly item: WatchlistCandidateItem }) {
       data-status={item.status}
     >
       <td>
-        <a
-          href={birdeyeTokenUrl(item.mintAddress)}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="token-link"
-          title={`View ${item.symbol} on Birdeye`}
+        <TokenLink mintAddress={item.mintAddress} symbol={item.symbol} />
+        <span
+          className="sub"
+          data-testid="watch-status"
+          title={item.status === "DROPPED" ? item.rejectionReason : undefined}
         >
-          {item.symbol}
-        </a>
-        <span className="sub" title={item.rejectionReason}>
           {status}
+          {droppedWhy === undefined ? "" : ` · ${droppedWhy}`}
         </span>
       </td>
-      <td className="num" title={`$${item.liquidityUsd.toLocaleString("en-US")}`}>
+      <MetricCell item={item} metric="liquidity" exact={usdExact(item.liquidityUsd)}>
         {formatUsdShort(item.liquidityUsd)}
-      </td>
-      <td className="num" title={`$${item.marketCapUsd.toLocaleString("en-US")}`}>
+      </MetricCell>
+      <MetricCell item={item} metric="marketCap" exact={usdExact(item.marketCapUsd)}>
         {formatUsdShort(item.marketCapUsd)}
-      </td>
-      <td className="num" title={`$${item.volume5mUsd.toLocaleString("en-US")}`}>
+      </MetricCell>
+      <MetricCell
+        item={item}
+        metric="lmc"
+        exact={finite(item.lmcRatio) ? String(item.lmcRatio) : undefined}
+      >
+        {finite(item.lmcRatio) ? item.lmcRatio.toFixed(2) : undefined}
+      </MetricCell>
+      <MetricCell item={item} metric="volume" exact={usdExact(item.volume5mUsd)}>
         {formatUsdShort(item.volume5mUsd)}
+      </MetricCell>
+      <td data-metric="buysSells">
+        {buysSellsUnreal ? (
+          <NotShown why={buysSellsUnreal} />
+        ) : (
+          <span className="buy-sell-cell">
+            <BuySellBar buys={item.buys5m} sells={item.sells5m} />
+            <BuySellRatio item={item} />
+          </span>
+        )}
       </td>
-      <td>
-        <BuySellBar buys={item.buys5m} sells={item.sells5m} />
-      </td>
-      <td className="num">{formatDurationShort(item.assetAgeSeconds)}</td>
+      <MetricCell
+        item={item}
+        metric="lpBurn"
+        exact={item.lpBurnPct === null ? undefined : `${item.lpBurnPct}%`}
+        missing="No LP burn reading"
+      >
+        {item.lpBurnPct === null || !finite(item.lpBurnPct)
+          ? undefined
+          : `${trimPct(item.lpBurnPct)}%`}
+      </MetricCell>
+      <MetricCell item={item} metric="age">
+        {formatDurationShort(item.assetAgeSeconds)}
+      </MetricCell>
       <td>
         <span className="mint">
           <code title={item.mintAddress}>{shortenMint(item.mintAddress)}</code>
@@ -153,6 +236,79 @@ function WatchlistRow({ item }: { readonly item: WatchlistCandidateItem }) {
         </span>
       </td>
     </tr>
+  );
+}
+
+const finite = (value: number) => Number.isFinite(value);
+
+function usdExact(value: number): string | undefined {
+  return finite(value) ? `$${value.toLocaleString("en-US")}` : undefined;
+}
+
+function trimPct(value: number): string {
+  return (Math.round(value * 10) / 10).toFixed(1).replace(/\.0$/, "");
+}
+
+/** Buys per sell over 5m; "—" when it is not real or there were no trades to compare. */
+function BuySellRatio({ item }: { readonly item: WatchlistCandidateItem }) {
+  const unreal = unrealMetric(item, "ratio");
+  const why = unreal
+    ? NOT_REAL_WORDS[unreal]
+    : item.buys5m + item.sells5m === 0
+      ? "No buys or sells in 5m"
+      : !finite(item.buyToSellRatio)
+        ? "No ratio reported"
+        : undefined;
+  return (
+    <span className="buy-sell-ratio" data-testid="buy-sell-ratio" title={why ?? "Buys per sell"}>
+      {why === undefined ? `${item.buyToSellRatio.toFixed(2)}×` : <NotShown why={why} />}
+    </span>
+  );
+}
+
+/** A right-aligned figure, or "—" with a tooltip when it is a placeholder or missing. */
+function MetricCell({
+  item,
+  metric,
+  exact,
+  missing = "No reading",
+  children,
+}: {
+  readonly item: WatchlistCandidateItem;
+  readonly metric: WatchlistMetric;
+  readonly exact?: string | undefined;
+  readonly missing?: string;
+  readonly children: ReactNode;
+}) {
+  const unreal = unrealMetric(item, metric);
+  if (unreal) {
+    return (
+      <td className="num" data-metric={metric}>
+        <NotShown why={unreal} />
+      </td>
+    );
+  }
+  if (children === undefined) {
+    return (
+      <td className="num" data-metric={metric}>
+        <NotShown why={missing} />
+      </td>
+    );
+  }
+  return (
+    <td className="num" data-metric={metric} title={exact}>
+      {children}
+    </td>
+  );
+}
+
+function NotShown({ why }: { readonly why: string }) {
+  const words = why in NOT_REAL_WORDS ? NOT_REAL_WORDS[why as keyof typeof NOT_REAL_WORDS] : why;
+  return (
+    <span className="not-shown" title={words} data-testid="not-shown">
+      <span aria-hidden="true">—</span>
+      <span className="sr-only">{words}</span>
+    </span>
   );
 }
 

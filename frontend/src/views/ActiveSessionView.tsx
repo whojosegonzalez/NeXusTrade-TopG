@@ -1,12 +1,9 @@
-import type {
-  ActiveSessionTelemetry,
-  LivePaperPosition,
-  RatchetTier,
-  SessionControlAction,
-} from "@nexustrade/shared";
+import type { LivePaperPosition, RatchetTier, SessionControlAction } from "@nexustrade/shared";
 
 import { EquityChart } from "../components/EquityChart.js";
-import { Watchlist, birdeyeTokenUrl } from "../components/Watchlist.js";
+import { StopLadder } from "../components/StopLadder.js";
+import { TokenLink } from "../components/TokenLink.js";
+import { Watchlist } from "../components/Watchlist.js";
 import {
   direction,
   exitReasonWords,
@@ -18,7 +15,7 @@ import {
   sentenceCase,
   shortenMint,
 } from "../format.js";
-import type { OverviewSession, SessionClosedTrade } from "../sessionTypes.js";
+import type { OverviewPosition, OverviewSession, SessionClosedTrade } from "../sessionTypes.js";
 
 export interface ActiveSessionViewProps {
   readonly session?: OverviewSession | undefined;
@@ -35,7 +32,9 @@ const TIER_WORDS: Readonly<Record<RatchetTier, string>> = {
 };
 
 /** The session's own clock: its start plus the elapsed time the feed reports. */
-export function sessionNowMs(session: ActiveSessionTelemetry): number {
+export function sessionNowMs(
+  session: Pick<OverviewSession, "startedAtMs" | "elapsedSeconds">,
+): number {
   return session.startedAtMs + session.elapsedSeconds * 1000;
 }
 
@@ -51,6 +50,37 @@ export function positionOpenedAtMs(position: LivePaperPosition): number | undefi
     if (Number.isFinite(parsed)) return parsed;
   }
   return undefined;
+}
+
+/**
+ * A position's unrealized P/L in SOL: tokens held at the current price, less the SOL still at
+ * cost. This is the daemon's own formula for `totalUnrealizedPnlSol`. Undefined when the feed
+ * doesn't carry the position's size.
+ */
+export function positionUnrealizedSol(position: OverviewPosition): number | undefined {
+  const { tokensHeld, costBasisSol, spotPriceSol } = position;
+  if (
+    tokensHeld === undefined ||
+    costBasisSol === undefined ||
+    !Number.isFinite(tokensHeld) ||
+    !Number.isFinite(costBasisSol) ||
+    !Number.isFinite(spotPriceSol)
+  ) {
+    return undefined;
+  }
+  return tokensHeld * spotPriceSol - costBasisSol;
+}
+
+/** SOL at cost across the open positions; undefined unless every position reports it. */
+export function openCostBasisSol(positions: readonly OverviewPosition[]): number | undefined {
+  let total = 0;
+  for (const position of positions) {
+    if (position.costBasisSol === undefined || !Number.isFinite(position.costBasisSol)) {
+      return undefined;
+    }
+    total += position.costBasisSol;
+  }
+  return total > 0 ? total : undefined;
 }
 
 /** Closed trades, newest first. */
@@ -98,6 +128,7 @@ export function ActiveSessionView({ session, onSendCommand }: ActiveSessionViewP
             </span>{" "}
             <span className="muted">this session</span>
           </p>
+          {session.openPositions.length > 0 && <HeroUnrealized session={session} />}
           <p className="hero-meta">
             <code>{session.sessionId}</code>
             {session.haltReason ? ` · ${sentenceCase(session.haltReason)}` : ""}
@@ -123,6 +154,12 @@ export function ActiveSessionView({ session, onSendCommand }: ActiveSessionViewP
             </dd>
           </div>
           <div className="figure">
+            <dt>Unrealized P/L</dt>
+            <dd className={direction(session.unrealizedPnlSol)}>
+              {formatSignedSol(session.unrealizedPnlSol)} SOL
+            </dd>
+          </div>
+          <div className="figure">
             <dt>Wins</dt>
             <dd>
               {session.winsCount} <span className="of">of {session.closedTradesCount} closed</span>
@@ -135,10 +172,6 @@ export function ActiveSessionView({ session, onSendCommand }: ActiveSessionViewP
               <span className="of">of {session.maxConcurrentPositions}</span>
             </dd>
           </div>
-          <div className="figure">
-            <dt>Tokens watched</dt>
-            <dd>{session.watchlist.length}</dd>
-          </div>
         </dl>
       </section>
 
@@ -146,6 +179,23 @@ export function ActiveSessionView({ session, onSendCommand }: ActiveSessionViewP
       <Trades session={session} />
       <Watchlist items={session.watchlist} />
     </div>
+  );
+}
+
+function HeroUnrealized({ session }: { readonly session: OverviewSession }) {
+  const costBasis = openCostBasisSol(session.openPositions);
+  const pct = costBasis === undefined ? undefined : (session.unrealizedPnlSol / costBasis) * 100;
+  const count = session.openPositions.length;
+  return (
+    <p className="hero-unrealized" data-testid="hero-unrealized">
+      <span className={direction(session.unrealizedPnlSol)}>
+        {formatSignedSol(session.unrealizedPnlSol)} SOL
+        {pct === undefined ? "" : ` (${formatSignedPct(pct)})`}
+      </span>{" "}
+      <span className="muted">
+        unrealized in {count} open position{count === 1 ? "" : "s"}
+      </span>
+    </p>
   );
 }
 
@@ -186,7 +236,7 @@ function OpenPositions({
   nowMs,
   onAction,
 }: {
-  readonly session: ActiveSessionTelemetry;
+  readonly session: OverviewSession;
   readonly nowMs: number;
   readonly onAction: (action: SessionControlAction, positionId?: string) => void;
 }) {
@@ -216,80 +266,104 @@ function OpenPositions({
                   Entry → current
                 </th>
                 <th scope="col" className="num">
-                  P/L
+                  Unrealized P/L
                 </th>
-                <th scope="col" className="num">
-                  Stop floor
-                </th>
+                <th scope="col">Stop floor → peak</th>
                 <th scope="col">
                   <span className="sr-only">Action</span>
                 </th>
               </tr>
             </thead>
             <tbody>
-              {positions.map((position) => {
-                const name = position.symbol ?? shortenMint(position.mintAddress);
-                const openedAt = positionOpenedAtMs(position);
-                const held =
-                  openedAt === undefined ? "—" : formatDurationShort((nowMs - openedAt) / 1000);
-                const floorDistance = (position.currentPnlBps - position.currentStopFloorBps) / 100;
-                return (
-                  <tr
-                    key={position.positionId}
-                    className={
-                      position.drawdownState === "EVALUATING_DRAWDOWN" ? "row-drawdown" : undefined
-                    }
-                    data-testid={`active-pos-${position.positionId}`}
-                  >
-                    <td>
-                      <a
-                        href={birdeyeTokenUrl(position.mintAddress)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="token-link"
-                        title={`View ${name} on Birdeye`}
-                      >
-                        {name}
-                      </a>
-                      <span className="sub">
-                        {TIER_WORDS[position.activeTier] ?? sentenceCase(position.activeTier)}
-                        {position.drawdownState === "EVALUATING_DRAWDOWN" ? " · smart hold" : ""}
-                      </span>
-                    </td>
-                    <td className="num">
-                      <PriceMove from={position.entryPriceSol} to={position.spotPriceSol} />
-                      <span className="sub">held {held}</span>
-                    </td>
-                    <td className="num">
-                      <span className={direction(position.currentPnlBps / 100, 2)}>
-                        {formatSignedPct(position.currentPnlBps / 100)}
-                      </span>
-                      <span className="sub">
-                        peak {formatSignedPct(position.peakGainBps / 100)}
-                      </span>
-                    </td>
-                    <td className="num">
-                      {formatSignedPct(position.currentStopFloorBps / 100)}
-                      <span className="sub">{floorDistance.toFixed(2)}% away</span>
-                    </td>
-                    <td className="num">
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        aria-label={`Market close position: ${name}`}
-                        onClick={() => onAction("MANUAL_EXIT", position.positionId)}
-                      >
-                        Close
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })}
+              {positions.map((position) => (
+                <PositionRow
+                  key={position.positionId}
+                  position={position}
+                  nowMs={nowMs}
+                  onAction={onAction}
+                />
+              ))}
             </tbody>
           </table>
         </div>
       )}
     </section>
+  );
+}
+
+function PositionRow({
+  position,
+  nowMs,
+  onAction,
+}: {
+  readonly position: OverviewPosition;
+  readonly nowMs: number;
+  readonly onAction: (action: SessionControlAction, positionId?: string) => void;
+}) {
+  const name = position.symbol ?? shortenMint(position.mintAddress);
+  const openedAt = positionOpenedAtMs(position);
+  const held = openedAt === undefined ? "—" : formatDurationShort((nowMs - openedAt) / 1000);
+  const pnlPct = position.currentPnlBps / 100;
+  const pnlDirection = direction(pnlPct, 2);
+  const unrealizedSol = positionUnrealizedSol(position);
+  const aboveStop = (position.currentPnlBps - position.currentStopFloorBps) / 100;
+  return (
+    <tr
+      className={position.drawdownState === "EVALUATING_DRAWDOWN" ? "row-drawdown" : undefined}
+      data-testid={`active-pos-${position.positionId}`}
+    >
+      <td>
+        <TokenLink mintAddress={position.mintAddress} symbol={position.symbol} />
+        <span className="sub" data-testid="position-tier">
+          {TIER_WORDS[position.activeTier] ?? sentenceCase(position.activeTier)}
+          {position.drawdownState === "EVALUATING_DRAWDOWN" ? " · smart hold" : ""}
+        </span>
+      </td>
+      <td className="num">
+        <PriceMove from={position.entryPriceSol} to={position.spotPriceSol} />
+        <span className="sub">held {held}</span>
+      </td>
+      <td className="num" data-testid="position-unrealized">
+        {unrealizedSol === undefined ? (
+          <span className={pnlDirection}>{formatSignedPct(pnlPct)}</span>
+        ) : (
+          <>
+            <span className={direction(unrealizedSol)}>{formatSignedSol(unrealizedSol)} SOL</span>
+            <span className={`sub ${pnlDirection}`}>{formatSignedPct(pnlPct)}</span>
+          </>
+        )}
+      </td>
+      <td>
+        <span className="ladder-row">
+          <span className="ladder-end" data-testid="position-stop-floor">
+            {formatSignedPct(position.currentStopFloorBps / 100)}
+          </span>
+          <StopLadder
+            stopFloorBps={position.currentStopFloorBps}
+            currentBps={position.currentPnlBps}
+            peakBps={position.peakGainBps}
+          />
+          <span className="ladder-end" data-testid="position-peak">
+            {formatSignedPct(position.peakGainBps / 100)}
+          </span>
+        </span>
+        <span className="sub">
+          {aboveStop >= 0
+            ? `${aboveStop.toFixed(2)}% above stop`
+            : `${Math.abs(aboveStop).toFixed(2)}% below stop`}
+        </span>
+      </td>
+      <td className="num">
+        <button
+          type="button"
+          className="btn btn-sm"
+          aria-label={`Market close position: ${name}`}
+          onClick={() => onAction("MANUAL_EXIT", position.positionId)}
+        >
+          Close
+        </button>
+      </td>
+    </tr>
   );
 }
 
@@ -328,20 +402,11 @@ function Trades({ session }: { readonly session: OverviewSession }) {
             </thead>
             <tbody>
               {tradesNewestFirst(trades).map((trade) => {
-                const name = trade.symbol ?? shortenMint(trade.mintAddress);
                 const tradeDirection = direction(trade.realizedPnlSol);
                 return (
                   <tr key={trade.positionId} data-testid={`trade-${trade.positionId}`}>
                     <td>
-                      <a
-                        href={birdeyeTokenUrl(trade.mintAddress)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="token-link"
-                        title={`View ${name} on Birdeye`}
-                      >
-                        {name}
-                      </a>
+                      <TokenLink mintAddress={trade.mintAddress} symbol={trade.symbol} />
                       <span className="sub" title={trade.exitReason}>
                         {exitReasonWords(trade.exitReason)}
                       </span>
@@ -372,7 +437,7 @@ function Trades({ session }: { readonly session: OverviewSession }) {
   );
 }
 
-function ActivityFeed({ session }: { readonly session: ActiveSessionTelemetry }) {
+function ActivityFeed({ session }: { readonly session: OverviewSession }) {
   const logs = session.recentActivityLogs;
   return (
     <details className="raw-feed" aria-label="Activity Feed">
@@ -402,15 +467,7 @@ function ActivityFeed({ session }: { readonly session: ActiveSessionTelemetry })
                   <td>
                     {log.mintAddress ? (
                       <>
-                        <a
-                          href={birdeyeTokenUrl(log.mintAddress)}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="token-link"
-                          title={`View ${log.symbol ?? "token"} on Birdeye`}
-                        >
-                          {log.symbol ?? shortenMint(log.mintAddress)}
-                        </a>{" "}
+                        <TokenLink mintAddress={log.mintAddress} symbol={log.symbol} />{" "}
                         <span>{log.message}</span>
                       </>
                     ) : (

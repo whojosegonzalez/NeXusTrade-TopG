@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { ActiveSessionTelemetry } from "@nexustrade/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -128,5 +128,49 @@ describe("TopBar", () => {
     fireEvent.click(stop);
     expect(onSendCommand).toHaveBeenCalledTimes(1);
     expect(onSendCommand).toHaveBeenCalledWith("EMERGENCY_STOP");
+  });
+
+  it("shows the freshness label beside the status pill, amber once a running feed is stale", () => {
+    vi.useFakeTimers();
+    try {
+      const now = new Date(2026, 11, 10, 14, 5, 30).getTime();
+      vi.setSystemTime(now);
+      const { rerender } = render(
+        <TopBar
+          activeTab="ACTIVE_SESSION"
+          onSelectTab={vi.fn()}
+          session={{ ...session, lastTickAtMs: now - 2_000 }}
+        />,
+      );
+      const label = screen.getByTestId("freshness");
+      expect(label).toHaveTextContent("Updated 2s ago");
+      expect(label.previousElementSibling).toHaveClass("session-pill");
+
+      act(() => {
+        vi.advanceTimersByTime(9_000);
+      });
+      expect(label).toHaveTextContent("Updated 11s ago");
+      expect(label).toHaveClass("stale");
+
+      const last = new Date(2026, 11, 10, 13, 2, 3).getTime();
+      rerender(
+        <TopBar
+          activeTab="ACTIVE_SESSION"
+          onSelectTab={vi.fn()}
+          session={{ ...withStatus("STOPPED"), lastTickAtMs: last }}
+        />,
+      );
+      expect(screen.getByTestId("freshness")).toHaveTextContent("Updated 13:02:03");
+      expect(screen.getByTestId("freshness")).not.toHaveClass("stale");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("styles Emergency stop as the red outlined button", () => {
+    render(<TopBar activeTab="ACTIVE_SESSION" onSelectTab={vi.fn()} session={session} />);
+    const stop = screen.getByRole("button", { name: "Emergency stop" });
+    expect(stop).toHaveClass("btn", "btn-stop");
+    expect(stop).not.toHaveClass("btn-danger");
   });
 });
