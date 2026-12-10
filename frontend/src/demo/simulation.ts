@@ -21,10 +21,15 @@ const TOKEN_SUPPLY = 1_000_000_000;
 const MAX_WATCHLIST = 16;
 /** Dropped tokens kept on the list before the oldest makes room. */
 const KEEP_DROPPED = 5;
+/** Dropped tokens kept on a full list so some are always in view. */
+const MIN_DROPPED_SHOWN = 2;
 const DISCOVERY_CHANCE = 0.07;
 const BUY_CHANCE = 0.08;
 const DRIFT_MEAN = -0.0002;
 const DRIFT_SD = 0.0018;
+/** Sellers dominate when the smoothed buy/sell ratio stays below this. */
+const SELLER_DOMINANCE_RATIO = 0.7;
+const RATIO_SMOOTHING = 0.08;
 const MAX_LOGS = 60;
 
 /** Real codes from the scanner and watchlist service. */
@@ -137,7 +142,8 @@ interface SimToken {
   rejectionReason?: string;
   readonly discoveredAtMs: number;
   ticksOnList: number;
-  lowRatioTicks: number;
+  /** The buy/sell ratio, smoothed over the last minute or so. */
+  ratioTrend: number;
 }
 
 interface SimPosition {
@@ -351,7 +357,8 @@ function addToken(state: SimulationState, ageSec: number) {
     symbol,
     mintAddress: demoMint(id),
     poolId: `demo-pool-${id}`,
-    priceSol: 10 ** random.between(-6.3, -3.8),
+    // Market caps of about $25k to $1.5M, like the pump tokens the scanner watches.
+    priceSol: 10 ** random.between(-6.8, -5),
     drift: DRIFT_MEAN + random.normal() * DRIFT_SD,
     vol: random.between(0.008, 0.02),
     lmcRatio: random.between(0.08, 0.9),
@@ -365,7 +372,7 @@ function addToken(state: SimulationState, ageSec: number) {
     status: "WATCHING",
     discoveredAtMs: state.nowMs,
     ticksOnList: 0,
-    lowRatioTicks: 0,
+    ratioTrend: 1.2,
   };
   state.tokens.push(token);
   state.tokensSeen += 1;
@@ -373,9 +380,10 @@ function addToken(state: SimulationState, ageSec: number) {
 }
 
 /**
- * Keeps the watchlist at most MAX_WATCHLIST long: the oldest bought token whose position has
- * closed goes first, or the oldest dropped one once more than a few are kept. False when every
- * entry is still being watched or held.
+ * Keeps the watchlist at most MAX_WATCHLIST long, keeping a few dropped tokens in view: past
+ * KEEP_DROPPED the oldest dropped token goes; otherwise the oldest bought token whose position
+ * has closed; otherwise the oldest dropped one while more than MIN_DROPPED_SHOWN remain. False
+ * when nothing can go, and the new token waits.
  */
 function makeRoom(state: SimulationState): boolean {
   if (state.tokens.length < MAX_WATCHLIST) return true;
@@ -385,7 +393,14 @@ function makeRoom(state: SimulationState): boolean {
   const oldestClosed = state.tokens.findIndex(
     (token) => token.status === "BUY_TRIGGERED" && !held.has(token.id),
   );
-  const index = dropped > KEEP_DROPPED || oldestClosed < 0 ? oldestDropped : oldestClosed;
+  const index =
+    dropped > KEEP_DROPPED
+      ? oldestDropped
+      : oldestClosed >= 0
+        ? oldestClosed
+        : dropped > MIN_DROPPED_SHOWN
+          ? oldestDropped
+          : -1;
   if (index < 0) return false;
   state.tokens.splice(index, 1);
   return true;
@@ -430,12 +445,12 @@ function evaluateWatchlist(state: SimulationState) {
     if (token.status !== "WATCHING") continue;
     const ratio = buyToSellRatio(token);
     const liquidityUsd = token.lmcRatio * marketCapUsd(token);
-    token.lowRatioTicks = ratio < 0.6 ? token.lowRatioTicks + 1 : 0;
+    token.ratioTrend += (ratio - token.ratioTrend) * RATIO_SMOOTHING;
     const maxAgeSec = liquidityUsd >= 20_000 ? 3_600 : 1_200;
 
     if ((token.lpBurnPct === null || token.lpBurnPct < MIN_LP_BURN) && token.ticksOnList >= 2) {
       drop(state, token, "REJECTED_UNLOCKED_LP_RISK");
-    } else if (token.lowRatioTicks >= 10) {
+    } else if (token.ticksOnList >= 20 && token.ratioTrend < SELLER_DOMINANCE_RATIO) {
       drop(state, token, "REJECTED_NET_SELLER_DOMINANCE");
     } else if (token.ageSec > maxAgeSec) {
       drop(

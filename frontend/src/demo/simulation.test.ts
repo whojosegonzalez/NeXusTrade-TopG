@@ -153,6 +153,25 @@ describe("demo simulation", () => {
     expect(state.tokens.length).toBeLessThanOrEqual(16);
   });
 
+  it("keeps some dropped tokens in view and uses every rejection code over a session", () => {
+    const state = simulation(20_261_210);
+    const codes = new Set<string>();
+    let ticks = 0;
+    let withDropped = 0;
+    while (state.status === "RUNNING") {
+      stepSimulation(state);
+      const droppedNow = state.tokens.filter((token) => token.status === "DROPPED");
+      for (const token of droppedNow) codes.add(token.rejectionReason ?? "");
+      // From ten minutes in, once the first tokens have had time to fail.
+      if (state.tick > 200) {
+        ticks += 1;
+        if (droppedNow.length > 0) withDropped += 1;
+      }
+    }
+    expect(withDropped / ticks).toBeGreaterThan(0.9);
+    expect([...codes].sort()).toEqual([...DEMO_REJECTION_CODES].sort());
+  });
+
   it("uses made-up symbols and obviously fake mints", () => {
     const session = toSession(run(simulation(), 400), 0);
     expect(demoMint(7)).toBe(`DEMO0007${"x".repeat(32)}fake`);
