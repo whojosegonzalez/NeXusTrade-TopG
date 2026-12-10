@@ -552,3 +552,310 @@ Q is implemented offline on local commits for review (assessment §8.38.58). `--
 ## 43. Bounded LP Screen Contract (Revision 4, For Review)
 
 [`cpmm-lp-screen-step7-contract.md`](cpmm-lp-screen-step7-contract.md) (assessment §8.38.61) designs the LP screen for §42: one same-slot batch of pool, both vaults and LP mint, evaluated by the accepted Stage 4a evaluator, plus one discovery read only for a pool with no sealed acquisition. Revision 2 makes verification of a retained-path screen take the acquisition explicitly (`--verify <dir> --acquisition-dir <acq>`, digest matched), rebuilds discovery-path batch inputs from the retained discovery response, binds every request and response to the ledger before recomputing, and admits a candidate to the activity check only with a fully reproduced `PASS`. Revision 3 anchors the `25 s` deadline to the session's open time, makes a screen instant at or after the deadline non-definitive, lets a cancellation before the screen instant win, leaves run numbering to the operator packet while the tool enforces the run-ID format and exclusive directory creation, and separates faithfully recorded provider refusals (exit `3`) from evidence contradictions (exit `4`). Revision 4 requires an overflow to keep exactly `16,384` bytes, classifies discovery transport and HTTP status before any rebuild, and requires a dispatch whose timestamp reaches the deadline to send nothing. That last rule needs a one-line change to the shared request session, proposed in the contract's Appendix A and not applied; implementation waits for its review. It is design only. Operators have nothing new to run: no script, packet or approval exists, and the activity page remains a separate check with its own approval.
+
+## 44. Public Shortlist Refresh `lp-refresh-01` (`2026-12-08T03:36:14Z`–`03:36:21Z`): `USELESS/WSOL` Shortlisted as a Clue (Approval Consumed)
+
+`lp-refresh-01` is a completed public-metadata refresh that chose the next LP-screen target (assessment §8.38.62). It followed two LP screens that both reproduced `FAIL` (`BELOW_THRESHOLD`): `cpmm-lp-screen-01` (`CYBERLEEK/WSOL`, retained-acquisition path, `0.00068%` burned, manifest `2b78873d…0dbc`) and `cpmm-lp-screen-02` (`CEO/WSOL`, discovery path, `0%`, manifest `6e8b2d46…69e7`). Raydium `burnPercent` had read above `96%` for pools measured at `0%`, so the refresh replaces it with a supply estimate. The operator ran `.tmp/lp-refresh-packet/lp-shortlist-refresh.mjs` (`5487f21943f57e9711fe200fcc3cce6bf2cef7f24b50b4b6d2d3bdae7584c1a9`, 67 offline tests) with `--live --out .tmp/lp-refresh-01` after separate approval. The run exited `0`. The approval is **consumed**; do not rerun into the same directory.
+
+- **Requests**: `8` of the `10` allowed public GETs, all HTTP `200` and complete, dispatched at least `1,001 ms` apart, with no credentials, RPC, retries or redirects. Order: Raydium list pages `1` and `2` (page 2 because page 1 kept fewer than `10` pools), one DexScreener and one GeckoTerminal request for the `5` kept pools, `3` RugCheck reports, and one Raydium `pools/info/ids` read for the `3` pools whose RugCheck market matched.
+- **Evidence** (`.tmp/lp-refresh-01`, git-ignored, local-only; preserve): `requests.json` (`3559ae8a…b809`), `shortlist.json` (`ea2b47d3…2527`) and `8` bodies in `bodies/`. Every body matches the SHA-256 recorded in `requests.json`. Two independent offline checks reproduced the result: a Codex check matched all eight hashes and the shortlist, and a replay of the bodies through the approved tool reproduced `shortlist.json` byte for byte.
+- **Evaluated pools** (`5` Raydium CPMM pools paired with WSOL, all three mints under SPL Token):
+
+  | Pool                        | Activity fit       | Estimated holder burn       | Raydium `burnPercent` (clue) |
+  | --------------------------- | ------------------ | --------------------------- | ---------------------------- |
+  | `USELESS` `Q2sPHPdU…dodSp`  | `MARGINAL`         | **`92.099468%`** (supports) | `98.43`                      |
+  | `MINT` `A3BXHzvt…qt98f`     | `MARGINAL`         | `0%` (below)                | `100`                        |
+  | `READY` `AiP94aqc…S2Drxm`   | `MARGINAL`         | `0%` (below)                | `0`                          |
+  | `TENDIES` `7zgFCRqu…RpYG4E` | `OVER_BUDGET_RISK` | not requested               | `99.99`                      |
+  | `FLOAT` `FJk9sajd…e2bn5A`   | `QUIET_RISK`       | not requested               | `99.99`                      |
+
+- **Shortlist**: one pool, `USELESS/WSOL`: pool `Q2sPHPdUWFMg7M7wwrQKLrn619cAucfRsmhVJffodSp`, mint `Dz9mQ9NzkBcCsuGPFJ3r1bS4wgqKMHBPiVuniW8Mbonk`, LP mint `5rASbyrUYh4eVmZpgN6MxVY2w83dC4PFg9U9WYc9HW7g`. Why it was selected:
+  - **Supply estimate**: Raydium `lpAmount` `3,642.838695486`, so pool `lp_supply` `3,642,838,695,486` and issued `3,642,838,695,386`. RugCheck `lp.tokenSupply` (the LP mint supply) is `287,803,636,001`, so `3,355,035,059,385` is estimated burned (`92.099468%`, `2.1` points above `90%`). The two reads completed `610 ms` apart. RugCheck lists `20` holders summing to `287,778,572,373` (a partial list).
+  - **Authorities**: RugCheck reports mint and freeze authorities `null` and the SPL Token program.
+  - **Activity**: `MARGINAL`. Public swap pace was about `10` per `300 s` in each window (m5 `4`–`6`, h1 `117`–`127`, h6 `684`–`688`; DexScreener and GeckoTerminal agree), inside the budget but above the preferred `5`–`10`. The GeckoTerminal h1 unique-trader lower bound is `14`, below `20`.
+- **Not established**: the shortlist is a clue, not a screen result. The estimate's RugCheck half has been validated on one `0%` pool only, and neither API states its observation time. RugCheck's `lpLockedPct` (`98.43`) equals Raydium's `burnPercent` and counts locked plus burned LP. Public swap counts are lower bounds on address records: USELESS's archived address history (2026-10-25) ran at about `118` records per `300 s`, with `68%` failed, so its fit for the V4 activity limits is unresolved. The holder-burn requirement is unchanged: only a sealed `cpmm-lp-screen-03` that reproduces `PASS` at `90%` admits the pool to the activity check. That screen needs its own packet and approval.
+
+## 45. LP Screen `cpmm-lp-screen-03` (`USELESS/WSOL`, Discovery Path, `2026-12-08T05:16:17Z`): `PASS` Reproduced, Admitted to Activity Screening (Approval Consumed)
+
+The approved LP screen `cpmm-lp-screen-03` on the §44 shortlist pool ran once from `.tmp/lp03-packet/cpmm-lp-screen-03-operator.ps1` (`7a20a25aeb255f977661eaa8d6c73ea970410bcf2b1bd55693f4d362f52c6611`) at commit `9cc5078cca8173e6ec0c44ef25d27173d00bd30e` on a clean `main` (assessment §8.38.63). The operator ran it after separate approval. Run ID `cpmm-lp-screen-03` is **consumed**: the claim `.tmp/lp03-packet/attempt.started` and the sealed run directory are preserved, and the outcome is recorded in `.tmp/lp03-packet/RESULT.md`. Do not rerun.
+
+- **Requests**: `2` Helius requests, the packet's hard cap, both HTTP `200` with complete bodies, no retries or follow-ups. Discovery `getMultipleAccounts([pool])` returned context slot `478870343`. The LP batch `getMultipleAccounts([pool, vault0, vault1, lpMint])` was sent `2,502 ms` later with `minContextSlot` `478870343` and returned context slot `478870354`.
+- **Result**: `EVALUATED`, evaluator `QUALIFIED`, screen result **`PASS`**. Issued LP `3,642,838,695,386`; LP mint supply `287,803,636,001`; burned `3,355,035,059,385`, which is **`92.099468%`** (`9,209` bps, `209` bps above the unchanged `90%` threshold). The sealed LP mint supply equals the RugCheck `lp.tokenSupply` that §44 used, so the refresh estimate is confirmed on chain at that slot.
+- **Exit codes and reproduction**: the operator wrapper and the live CLI exited `0`, and the wrapper's credential-free `--verify` exited `0`. A separate credential-free `--verify` reproduced the result (`REPRODUCED`, first failure none), and Codex independently reproduced `PASS` at `92.099468%`.
+- **Evidence** (`data/research/cpmm-lp-screens/cpmm-lp-screen-03`, git-ignored; preserve): manifest `2154309c13e0db047276a51f16df96a689c4f98b798cd002ab63ff73aafad83d`. No credential or endpoint text appears in the evidence or the decoded bodies.
+- **Gate**: **`USELESS/WSOL` is admitted to activity screening** (fully reproduced `PASS`). This is not qualification or admission: all non-certification flags remain `false`, locks are not counted, the candidate mint account was not read, and only a V4 capture's own check at its own `D` counts.
+- **Next**: activity screen `cpmm-activity-check-04` (one `getSignaturesForAddress` page, limit `20`, `confirmed`, through the unchanged `cpmm-pool-activity-check.ts`) is prepared offline for review in `.tmp/ac04-packet`. It is reviewed against the target-selection proposal's activity heuristics (recency, pace, gaps, clustering, failed records). USELESS's archived address history (about `118` records per `300 s`, `68%` failed) means its V4 fit is still open. No request is authorized until the operator approves that packet separately.
+
+## 46. Activity Check `cpmm-activity-check-04` (`USELESS/WSOL`, `2026-12-08T07:11:31Z`): Page Verified, Outside the Activity Heuristics; V4 Capture Held (Approval Consumed)
+
+The approved activity check `cpmm-activity-check-04` on the §45 pool ran once from `.tmp/ac04-packet/cpmm-activity-check-04-operator.ps1` (revision 2, `5139d82e267062e81bf5e815773e161be72b657fcfa7382decf2ed760a166e88`) at commit `9cc5078cca8173e6ec0c44ef25d27173d00bd30e` on a clean `main` (assessment §8.38.64). The operator ran it after separate approval. Run ID `cpmm-activity-check-04` is **consumed**: the claim `.tmp/ac04-packet/attempt.started` and the sealed run directory are preserved, and the outcome is recorded in `.tmp/ac04-packet/RESULT.md`. Do not rerun.
+
+- **Request**: `1` Helius `getSignaturesForAddress(pool, {limit: 20, commitment: "confirmed"})`, the packet's hard cap, dispatched `2026-12-08T07:11:31.713Z`, HTTP `200`, complete body (`4,965` bytes) in `111 ms`. No retries, transaction retrievals, WebSockets or follow-ups. The live plan digest `31e84bfe5a481ee77a4485ba416949a78398edb94216f4bb7428b157b5ee8442` was printed as reviewed.
+- **Exit codes and reproduction**: the live CLI and the operator wrapper exited `0`; the wrapper's credential-free `--verify` exited `0` (`Integrity: OK`, `PAGE_RECEIVED`, `REPRODUCED`), and its offline criteria report exited `0`. A separate credential-free `--verify` and criteria run reproduced both. Codex matched the manifest and independently reproduced the page and the activity report offline.
+- **Evidence** (`data/research/cpmm-activity-checks/cpmm-activity-check-04`, git-ignored; preserve): manifest `5fb15b290669bdd7aea38109380db85a569a9ba07e45ca1ff42560f4a79d3620`. No credential or endpoint text appears in the evidence or the stored response body.
+- **Page**: `20` records (full page, `POTENTIALLY_TRUNCATED`), all `finalized`, `0` null block times, block times `07:10:08Z`–`07:11:21Z` (`73 s`), slots `478902338`–`478902687`, `8` distinct slots. `7` succeeded and `13` failed (`InstructionError` `Custom: 6005` at instruction `1` (`11`) or `2` (`2`); the page does not identify the program). Each of the `5` slots holding several records holds exactly one success and `2` or `3` failures.
+- **Against the target-selection heuristics** (review only; `2` of `5` within):
+
+  | Signal                           | Observed                                                                    | Heuristic                                | Status  |
+  | -------------------------------- | --------------------------------------------------------------------------- | ---------------------------------------- | ------- |
+  | Newest record age at check start | `10 s`                                                                      | `<= 60 s`                                | within  |
+  | Pace                             | `20` records over `73 s` = `16.44` per minute                               | `2` to `4` per minute                    | outside |
+  | Largest gap                      | `47 s` (`07:10:34Z`–`07:11:21Z`)                                            | `< 60 s`                                 | within  |
+  | Clustering                       | `maxPerSlot 4`; `14` records in one `10 s` window (`07:10:26Z`–`07:10:34Z`) | `maxPerSlot <= 4`; at most `4` in `10 s` | outside |
+  | Failed records                   | `13` of `20`                                                                | `0` preferred                            | outside |
+
+  Extrapolated from this one page only, the pace projects to about `82` address records per `300 s`, against the V4 ceiling of `22` transaction retrievals. That is an extrapolation, not a measurement of any `300 s` window.
+
+- **Decision: the USELESS/WSOL V4 capture is held.** The LP screen remains a reproduced `PASS` at `92.099468%` holder burn (§45). The hold rests on the verified page's pace, burst and failed share; a capture would face retrieval-budget and handoff exhaustion and the pending in-window failed-transaction policy. No `cpmm-active-window-06` packet is prepared. All non-certification flags remain `false`; the page establishes no swaps, completeness or future activity.
+- **Next**: an offline proposal for the next candidate search is in `.tmp/next-candidate-search-proposal.md`, for review. No request is authorized until the operator approves one separately; the `90%` requirement, the screen budgets and the V4 limits are unchanged.
+
+## 47. Public Shortlist Refresh `lp-refresh-02` (`2026-12-08T08:48:08Z`–`08:48:21Z`): `EMPTY_SHORTLIST`, No LP-Screen Candidate (Approval Consumed)
+
+`lp-refresh-02` is the wider public-metadata refresh proposed after §46 (assessment §8.38.65). The operator ran `.tmp/lp-refresh-02-packet/lp-shortlist-refresh.mjs` (revision 4.1, `7094a2bb0a33cddd1d4c357bb44a4d25bfe78bea3bcf609afb20b7b326e30e74`, 90 offline tests) with `--live --out .tmp/lp-refresh-02` after separate approval and a pre-run hash check, exit `0`. The approval is **consumed**; do not rerun into the same directory. Run ID `cpmm-lp-screen-04` remains **unused**: no LP-screen packet is prepared.
+
+- **Requests**: `14` of the `18` allowed public GETs, all HTTP `200`, complete and valid JSON (`347,050` bytes), dispatched at least `1,000 ms` apart, with no credentials, RPC, retries or redirects. Order: Raydium list pages `1`–`5` (stop `PAGE_CAP`; page 5 still reported `hasNextPage: true`), DexScreener and GeckoTerminal for activity batch 1 (`10` pools) and batch 2 (`3` pools), `4` RugCheck reports, and one Raydium `pools/info/ids` read for the `4` matched pools.
+- **Evidence** (`.tmp/lp-refresh-02`, git-ignored, local-only; preserve): `requests.json` (`d71fa1d8…ab9c`), `shortlist.json` (`c459e908…303b`) and `14` bodies. Every body matches the size and SHA-256 recorded in `requests.json`. Codex matched all `14` hashes and reproduced the shortlist byte for byte offline; a separate replay of the bodies through the approved tool, with the recorded URLs and completion times, reproduced `shortlist.json` byte for byte.
+- **Unusable inputs**: none. No `INVALID_JSON`, HTTP error, timeout, paging note, single-source window, `IDS_CAP` or `TIMING` code. The four RugCheck reports completed `1.0`–`3.7 s` before the `ids` read. Recorded but not decisive: conflicting m5 counts for `USELESS` and `TENDIES` (both over budget either way). By design, `2` CPMM/WSOL rows with Token-2022 candidate mints (`LENDR`, `SENSE`) were not kept.
+- **Result**: `13` CPMM/WSOL/SPL pools kept and evaluated; **`EMPTY_SHORTLIST`**.
+
+  | Triage                 | Pools                                    | RugCheck                                               |
+  | ---------------------- | ---------------------------------------- | ------------------------------------------------------ |
+  | `OVER_BUDGET_RISK` (4) | `USELESS`, `TENDIES`, `READY`, `IDLE`    | not requested                                          |
+  | `QUIET_RISK` (5)       | `FLOAT`, `NPC`, `HAROLD`, `Roth`, `HIGH` | not requested                                          |
+  | `NEAR_BAND` (4)        | `MINT`, `timmy`, `AIRTIGHT`, `CEO`       | requested; estimated holder burn **`0%`** for all four |
+
+  The four estimated pools show Raydium `burnPercent` `99.95`–`100`, equal to RugCheck `lpLockedPct`, with `raydium_locker` entries: their LP is locked, not burned. `CEO`'s `0%` estimate matches its sealed `cpmm-lp-screen-02` result. No pool was `IN_BAND`.
+
+- **Not established**: holder burn for the `9` pools not sent to RugCheck; activity at any later time; address-record pace (public swaps are lower bounds). The `90%` holder-burn requirement, the LP-first order and the V4 limits are unchanged.
+- **Next**: an offline proposal for the next search is in `.tmp/next-search-after-lp-refresh-02.md`, for review. No request is authorized until the operator approves one separately.
+
+## 48. Public Shortlist Refresh `lp-refresh-03` (`2026-12-08T10:40:09Z`–`10:40:19Z`): `EMPTY_SHORTLIST`, No LP-Screen Candidate (Approval Consumed)
+
+`lp-refresh-03` is option A of the proposal after §47: it continued the Raydium `default` sort on pages `6`–`10` (assessment §8.38.66). The operator ran `.tmp/lp-refresh-03-packet/lp-shortlist-refresh.mjs` (revision 5.1, `22ecdabf257d73eaa7c8afe70b8641f49bca6bcdb1613f27f8cfa2ca67d3282c`, 98 offline tests) with `--live --out .tmp/lp-refresh-03`, after separate approval and a pre-run hash and output-path check. The run exited `0`. The approval is **consumed**; do not rerun into the same directory. Run ID `cpmm-lp-screen-04` remains **unused**, and no LP-screen packet is prepared.
+
+- **Requests**: `11` of the `18` allowed public GETs. All were HTTP `200`, complete and valid JSON (`293,928` bytes), dispatched at least `1,003 ms` apart, with no credentials, RPC, retries or redirects. In order:
+  - Raydium list pages `6`–`10`;
+  - DexScreener and GeckoTerminal for activity batch 1 (`10` pools) and batch 2 (`4` pools);
+  - `1` RugCheck report;
+  - one Raydium `pools/info/ids` read.
+- **Paging**: the recorded stop was **`VOLUME_FLOOR` on page 10**, whose last row was `$4,404`, below the `$5,000` floor. Page 10 was also the page cap, so paging would have stopped there either way. `VOLUME_FLOOR` took precedence because the tool checks the floor before the page cap. Every page reported `hasNextPage: true`. Each page's last-row volume:
+
+  | Page            | 6         | 7        | 8        | 9        | 10       |
+  | --------------- | --------- | -------- | -------- | -------- | -------- |
+  | Last-row volume | `$10,714` | `$8,278` | `$6,532` | `$5,146` | `$4,404` |
+
+  The list ran from `$13,736` (page 6, first row) down to `$4,404`, with no `day.volume` inversion in the `100` rows. Page 6 started just below `lp-refresh-02`'s page 5 floor of `$13,984`.
+
+- **Overlap**: `100` rows; `3` previously seen IDs, all on page 6; `0` repeated rows; `14` new pools kept. The three seen IDs:
+  - `CYBERLEEK` and `STEADY` were excluded; both would otherwise have been kept (`SEEN_EXCLUDED:2`);
+  - `SENSE` has a Token-2022 mint, so it would not have been kept anyway.
+
+  Pages 7–10 were entirely new ground. Of the `100` rows, `60` were CPMM and `40` AMM v4. `24` were CPMM with exactly one WSOL side, and `16` of those were all-SPL Token.
+
+- **Evidence** (`.tmp/lp-refresh-03`, git-ignored, local-only; preserve): `requests.json` (`e5d7bf78…4603`), `shortlist.json` (`ead36b18…a02c`) and `11` bodies.
+  - Every body matches the size and SHA-256 recorded in `requests.json`.
+  - Codex matched all `11` hashes and sizes, reproduced the request order, and replayed the shortlist byte for byte offline.
+  - A separate replay of the bodies through the approved tool, with fetch disabled and the recorded URLs and completion times, also reproduced `shortlist.json` byte for byte.
+- **Unusable inputs**: none. There was no `INVALID_JSON`, HTTP error, timeout, paging note, single-source window, `IDS_CAP` or `TIMING` code. The RugCheck report completed `715 ms` before the `ids` read. One discrepancy was recorded but not decisive: `Anon` had conflicting m5 counts (`0`/`8`), and it is quiet on h6 either way.
+- **Result**: `14` pools evaluated, **`EMPTY_SHORTLIST`**.
+
+  | Triage                 | Pools                                                                                                    | RugCheck                                  |
+  | ---------------------- | -------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
+  | `OVER_BUDGET_RISK` (1) | `TLOOP` (h1 `115`–`116` at `$13,301` volume)                                                             | not requested                             |
+  | `QUIET_RISK` (12)      | `PURPE`, `SDEX`, `BB84`, `MORI`, `Anon`, `KITTY`, `PEAK`, `MEME`, `KORI`, `Saviour`, `GRASS`, `PHILCOIN` | not requested                             |
+  | `NEAR_BAND` (1)        | `HWAN`                                                                                                   | requested; estimated holder burn **`0%`** |
+
+  `HWAN/WSOL` details:
+  - pool `54GEDRRdaYFg4zCavCrYmcvVZzFMEak3LuWhr7Q8qWi1`, a LaunchLab-migrated pool;
+  - issued LP `4,193,626,133,171`, exactly equal to its LP mint supply;
+  - Raydium `burnPercent` `100`, RugCheck `lpLockedPct` `100`, held in `raydium_locker`;
+  - its LP is locked, not burned.
+
+- **Not established**: holder burn for the `13` pools not sent to RugCheck; activity at any other time; address-record pace (public swaps are lower bounds). The `90%` holder-burn requirement, the LP-first order and the V4 limits are unchanged.
+- **Next**: an offline proposal for the next search is in `.tmp/next-search-after-lp-refresh-03.md` (revision 2). Its option A, a fixed-list burn-estimate pass of at most `9` public GETs, is built offline for review in `.tmp/lp-burn-pass-01-packet`. No request is authorized until the operator approves one separately.
+
+## 49. Public Burn-Estimate Pass `lp-burn-pass-01` (`2026-12-08T20:04:00Z`–`20:04:09Z`): Two LP-Screen Leads, `SDEX` and `FLOAT` (Approval Consumed)
+
+`lp-burn-pass-01` is option A of the proposal after §48 (`.tmp/next-search-after-lp-refresh-03.md`, revision 2; assessment §8.38.67). The operator ran `.tmp/lp-burn-pass-01-packet/lp-burn-estimate-pass.mjs` (`2bd4e1ba2fa0ea4651ec1614cadece9e03d0b9139a132436238b6c54e666f949`, 32 offline tests) with `--live --out .tmp/lp-burn-pass-01`, after separate approval and a pre-run hash and output-path check. The run exited `0`. The approval is **consumed**; do not rerun into the same directory.
+
+- **Targets**: eight fixed pools, frozen in this order before the run: `GRASS`, `HIGH`, `FLOAT`, `SDEX`, `KITTY`, `MEME`, `NPC`, `Anon`. These were the skipped `QUIET_RISK` pools of `lp-refresh-02` and `-03` closest to the quiet floor. `burnPercent` was recorded as an advisory clue only and never selected, ordered or excluded a pool.
+- **Requests**: `9` of the `9` allowed public GETs. All were HTTP `200`, complete and valid JSON (`781,689` bytes), dispatched at least `1,002 ms` apart, with no credentials, RPC, retries, redirects or substitutions. In order: eight RugCheck reports in the frozen order, then one Raydium `pools/info/ids` read for the eight matched pools. The largest RugCheck-to-`ids` gap was `8,313 ms` (`GRASS`), within the `60 s` pairing tolerance.
+- **Evidence** (`.tmp/lp-burn-pass-01`, git-ignored, local-only; preserve): `requests.json` (`4972f4de…e78a`), `burn-pass.json` (`b1863218…bf56`) and `9` bodies.
+  - Every body matches the size and SHA-256 recorded in `requests.json`.
+  - Codex verified all `9` response hashes and reproduced `burn-pass.json` byte for byte offline.
+  - A separate replay of the bodies through the approved tool, with fetch disabled and the recorded URLs, dispatch and completion times, reproduced both `burn-pass.json` and `requests.json` byte for byte.
+- **Usable estimates** (`7`): `burned = (pool lp_supply − 100) − RugCheck LP mint supply`.
+
+  | #   | Pool                    | Estimate                           | State      |
+  | --- | ----------------------- | ---------------------------------- | ---------- |
+  | 4   | `SDEX` `GXgciySr…bxBL`  | `100.000000%` (LP mint supply `0`) | `SUPPORTS` |
+  | 3   | `FLOAT` `FJk9sajd…bn5A` | `99.998652%`                       | `SUPPORTS` |
+  | 7   | `NPC` `FAn5gzoJ…FNh9`   | `99.996376%`                       | `SUPPORTS` |
+  | 5   | `KITTY` `7dNW2mhC…tGPm` | `66.119043%`                       | `BELOW`    |
+  | 8   | `Anon` `AeGBjqTe…4CBg`  | `0.000107%`                        | `BELOW`    |
+  | 1   | `GRASS` `3GsB3iPB…ZhtG` | `0.000000%`                        | `BELOW`    |
+  | 6   | `MEME` `FpsG1kCT…UFis`  | `0.000000%`                        | `BELOW`    |
+
+- **Unknown** (`1`): `HIGH` (`CqvMZmWD…sPMu`) is `UNKNOWN (HOLDERS_EXCEED_SUPPLY)`. Its RugCheck report lists LP holders summing to more than the reported LP mint supply, so the report is internally inconsistent and no estimate is made. Taken at face value it would be about `75.7%`, below the threshold either way; this is not decisive.
+- **Public authority status** (RugCheck, reported apart from the estimates): `DISABLED_SPL_TOKEN` for `HIGH`, `FLOAT`, `SDEX`, `KITTY` and `MEME`; `NOT_MET` for `GRASS`, `NPC` and `Anon`, each of which reports a mint authority.
+- **Result**: **`LEADS_FOR_LP_SCREEN_REVIEW`**, `2` leads. A lead needs a supported estimate (≥ `90%`) and public authorities `DISABLED_SPL_TOKEN`.
+  1. `SDEX/WSOL`: pool `GXgciySr4BWvqeVHhdh4rgfGzfv65b6wze3AcecUbxBL`, mint `J1sHNawTwQrRCga3w5uREEwTbrDZKT5j6WobLQKZSDEX`, LP mint `CP3EqCZkonYvtSQvRR7cMdakDSGN7ZsG3YyF39KdpeEM`, `100.000000%`.
+  2. `FLOAT/WSOL`: pool `FJk9sajdc2Q4heRPPu3yLzkmf2ZByZkpiHQLv9e2bn5A`, mint `Bv1a7cEj5aRnJQhMw4kRQqAFesMSd5LwcDnUzq52BMmr`, LP mint `ELjRVgM9icb5Gg5pD8fxPZ595htAwJSrv5a16LdLGN4v`, `99.998652%`.
+
+  `NPC` supported the burn threshold, but its public authority status is `NOT_MET`, so it is not a lead.
+
+- **Not established**: on-chain holder burn for any pool (the estimates are public clues; a `PASS` needs a sealed, reproduced LP screen); activity, which was not re-measured (`SDEX` and `FLOAT` triaged `QUIET_RISK` when last measured); the candidate mints' on-chain authorities. The `90%` holder-burn requirement, the LP-first order and the V4 limits are unchanged.
+- **Next**: `cpmm-lp-screen-04` is prepared offline for `SDEX/WSOL` in `.tmp/lp04-packet` (discovery path, at most `2` Helius requests, zero retries; the four-account batch only after a successful discovery). Run ID `cpmm-lp-screen-04` is **unclaimed**. No Helius request is authorized until the operator approves one separately. `FLOAT/WSOL` remains a second lead with no packet.
+
+## 50. LP Screen `cpmm-lp-screen-04` (`SDEX/WSOL`, Discovery Path, `2026-12-08T20:44:00Z`): `PASS` at `100%` Reproduced, Admitted to Activity Screening (Approval Consumed)
+
+The approved LP screen `cpmm-lp-screen-04` on the §49 lead ran once from `.tmp/lp04-packet/cpmm-lp-screen-04-operator.ps1` (`0f6b96b319251bcbe51454db7a85381ca2a50bf57e08db22c1832308bc03066e`) at commit `9cc5078cca8173e6ec0c44ef25d27173d00bd30e` on a clean `main` (assessment §8.38.68). The doc records were set aside for the run in a path-scoped stash (`1d930b25476d1d677c46e7814e45eeb5b8efa321`) and restored from it afterwards; the stash is kept as a backup. The operator ran it after separate approval. Run ID `cpmm-lp-screen-04` is **consumed**: the claim `.tmp/lp04-packet/attempt.started` and the sealed run directory are preserved, and the outcome is recorded in `.tmp/lp04-packet/RESULT.md`. Do not rerun.
+
+- **Requests**: `2` Helius requests, the packet's hard cap, both HTTP `200` with complete bodies, no retries or follow-ups. Discovery `getMultipleAccounts([pool])` returned context slot `479131034`. The LP batch `getMultipleAccounts([pool, vault0, vault1, lpMint])` was sent `2,513 ms` later with `minContextSlot` `479131034` and returned context slot `479131047`.
+- **Result**: `EVALUATED`, evaluator `QUALIFIED`, screen result **`PASS`**. Counts are raw LP units (LP mint decimals `9`). Issued LP `1,212,435,565,198` raw units; LP mint supply **`0`**; burned `1,212,435,565,198` raw units, which is **`100%`** (`10,000` bps, `1,000` bps above the unchanged `90%` threshold). The sealed LP mint supply equals the RugCheck value that §49 used, so the burn-pass estimate is confirmed on chain at that slot.
+- **Exit codes and reproduction**: the operator wrapper and the live CLI exited `0`, and the wrapper's credential-free `--verify` exited `0`. A separate credential-free `--verify` reproduced the result (`REPRODUCED`, first failure none), and Codex independently reproduced `PASS` at `100%` holder burn.
+- **Evidence** (`data/research/cpmm-lp-screens/cpmm-lp-screen-04`, git-ignored; preserve): manifest `e57a3c4de895bee0f5971bcb8550440ab2592593f0b909cbe56885e680cf4c2b`; all five sealed files match it. No credential or endpoint text appears in the evidence or the decoded bodies.
+- **Gate**: **`SDEX/WSOL` is admitted to activity screening** (fully reproduced `PASS`). This is not qualification or admission: all non-certification flags remain `false`, locks are not counted, the candidate mint account was not read, and only a V4 capture's own check at its own `D` counts.
+- **Next**: activity screen `cpmm-activity-check-05` (one `getSignaturesForAddress` page, limit `20`, `confirmed`, through the unchanged `cpmm-pool-activity-check.ts`) is prepared offline for review in `.tmp/ac05-packet`, from the executed check-04 packet. Its criteria report covers recency, pace, gaps, clustering and failed records. SDEX was `QUIET_RISK` on public swaps in `lp-refresh-03` (m5 `0`, h1 `6`, h6 `74`), so pace and gaps are the signals to watch. Check 05 is unclaimed, and no request is authorized until the operator approves that packet separately. `FLOAT/WSOL` remains the second burn-pass lead, with no packet.
+
+## 51. Activity Check `cpmm-activity-check-05` (`SDEX/WSOL`, `2026-12-08T22:17:17Z`): Page Verified, Outside the Activity Heuristics on Recency, Pace and Gaps; V4 Capture Held (Approval Consumed)
+
+The approved activity check `cpmm-activity-check-05` on the §50 pool ran once from `.tmp/ac05-packet/cpmm-activity-check-05-operator.ps1` (`ea5ead891232604a311d8e50a4e144c39a0354e1a89b37a7a423448a9bb7bf22`) at commit `9cc5078cca8173e6ec0c44ef25d27173d00bd30e` on a clean `main` (assessment §8.38.69). The doc records were set aside for the run in a path-scoped stash (`59e7b6123bd4824d75891bcc8a9290818309c78b`) and restored from it afterwards; the stash is kept as a backup. The operator ran it after separate approval. Run ID `cpmm-activity-check-05` is **consumed**: the claim `.tmp/ac05-packet/attempt.started` and the sealed run directory are preserved, and the outcome is recorded in `.tmp/ac05-packet/RESULT.md`. Do not rerun.
+
+- **Request**: `1` Helius `getSignaturesForAddress(pool, {limit: 20, commitment: "confirmed"})`, the packet's hard cap, dispatched `2026-12-08T22:17:17.925Z`, HTTP `200`, complete body (`4,511` bytes) in `125 ms`. No retries, transaction retrievals, WebSockets or follow-ups. The live plan digest `ba77bd06b6e7d8acd9aba3b93d4fa3bcb563d17b16d54a21548ee142d71cc973` was printed as reviewed.
+- **Exit codes and reproduction**: the live CLI and the operator wrapper exited `0`; the wrapper's credential-free `--verify` exited `0` (`Integrity: OK`, `PAGE_RECEIVED`, `REPRODUCED`), and its offline criteria report exited `0`. A separate credential-free `--verify` and criteria run reproduced both. Codex matched the manifest and independently reproduced the page and the criteria offline.
+- **Evidence** (`data/research/cpmm-activity-checks/cpmm-activity-check-05`, git-ignored; preserve): manifest `1ed949569d2870c1f2e09b717e666691cf3916174a76d407b1dfd6aca848045b`. No credential or endpoint text appears in the evidence or the stored response body.
+- **Page**: `20` records (full page, `POTENTIALLY_TRUNCATED`), all `finalized`, `0` null block times, block times `19:00:47Z`–`21:43:22Z` (`9,755 s`), slots `479102021`–`479147692`, `7` distinct slots. All `20` succeeded and `0` failed. The records come in `7` bursts, one per slot: six of `3` records with consecutive transaction indices, and the oldest of `2` (probably cut by the page limit). What the bursts are is not established.
+- **Against the target-selection heuristics** (review only; `2` of `5` within):
+
+  | Signal                           | Observed                                                 | Heuristic                                | Status  |
+  | -------------------------------- | -------------------------------------------------------- | ---------------------------------------- | ------- |
+  | Newest record age at check start | `2,035 s`                                                | `<= 60 s`                                | outside |
+  | Pace                             | `20` records over `9,755 s` = `0.12` per minute          | `2` to `4` per minute                    | outside |
+  | Largest gap                      | `3,057 s` (`19:14:12Z`–`20:05:09Z`)                      | `< 60 s`                                 | outside |
+  | Clustering                       | `maxPerSlot 3`; at most `3` records in any `10 s` window | `maxPerSlot <= 4`; at most `4` in `10 s` | within  |
+  | Failed records                   | `0` of `20`                                              | `0` preferred                            | within  |
+
+- **Capture decision**: **held** on recency, pace and the largest gap. At this pace a `300 s` window would expect about `0.6` address records (V4 ceiling `22` retrievals), so a V4 capture would most likely see nothing. Clustering and failed records were within the heuristics. No active-window packet is prepared for this pool. The LP screen remains a reproduced `PASS` at `100%` (§50).
+- **Next**: `cpmm-lp-screen-05` is prepared offline for `FLOAT/WSOL`, the second `lp-burn-pass-01` lead (§49), in `.tmp/lp05-packet`, from the executed run-04 packet: discovery path, at most `2` Helius requests, zero retries, the four-account batch only after a successful discovery. The pool, the FLOAT mint `Bv1a7cEj5aRnJQhMw4kRQqAFesMSd5LwcDnUzq52BMmr` and the LP mint `ELjRVgM9icb5Gg5pD8fxPZ595htAwJSrv5a16LdLGN4v` (the CPMM PDA) were bound offline against two Raydium list pages, the RugCheck report and the Raydium `ids` read. Run ID `cpmm-lp-screen-05` is **unclaimed**, and no request is authorized until the operator approves that packet separately. FLOAT was `QUIET_RISK` in `lp-refresh-01` and `-02` (h1 `31`–`32`, then `7`), so its activity is also uncertain.
+
+## 52. LP Screen `cpmm-lp-screen-05` (`FLOAT/WSOL`, Discovery Path, `2026-12-08T23:50:14Z`): `PASS` at `99.998652%` Reproduced, Admitted to Activity Screening (Approval Consumed)
+
+The approved LP screen `cpmm-lp-screen-05` on the second §49 lead ran once from `.tmp/lp05-packet/cpmm-lp-screen-05-operator.ps1` (`3b65c7cb6d1bd63bc4bd18eb0dbc3707966f0a03b0f6001f33f782eda43a62be`) at commit `9cc5078cca8173e6ec0c44ef25d27173d00bd30e` on a clean `main` (assessment §8.38.70). The doc records were set aside for the run in a path-scoped stash (`1e4691712047cecc8d6ed52879e36d7686751708`) and restored from it afterwards; the stash is kept as a backup. The operator ran it after separate approval. Run ID `cpmm-lp-screen-05` is **consumed**: the claim `.tmp/lp05-packet/attempt.started` and the sealed run directory are preserved, and the outcome is recorded in `.tmp/lp05-packet/RESULT.md`. Do not rerun.
+
+- **Requests**: `2` Helius requests, the packet's hard cap, both HTTP `200` with complete bodies, no retries or follow-ups. Discovery `getMultipleAccounts([pool])` returned context slot `479183318`. The LP batch `getMultipleAccounts([pool, vault0, vault1, lpMint])` was sent `2,501 ms` later with `minContextSlot` `479183318` and returned context slot `479183330`.
+- **Result**: `EVALUATED`, evaluator `QUALIFIED`, screen result **`PASS`**. Counts are raw LP units (LP mint decimals `9`). Issued LP `10,188,608,425,375` raw units; LP mint supply `137,273,358`; burned `10,188,471,152,017` raw units, which is **`99.998652%`** (`9,999` bps, `999` bps above the unchanged `90%` threshold). The sealed LP mint supply equals the RugCheck value that §49 used, so the burn-pass estimate is confirmed on chain at that slot.
+- **Exit codes and reproduction**: the operator wrapper and the live CLI exited `0`, and the wrapper's credential-free `--verify` exited `0`. A separate credential-free `--verify` reproduced the result (`REPRODUCED`, first failure none, gate `ADMITTED`), and Codex independently reproduced `PASS`.
+- **Evidence** (`data/research/cpmm-lp-screens/cpmm-lp-screen-05`, git-ignored; preserve): manifest `c99e0e1084f2eba65833c766c7976a8f6dffb00ad18b81d20210633baee2bff6`; all five sealed files match it. No credential or endpoint text appears in the evidence.
+- **Pool flags**: unlike SDEX, the sealed FLOAT pool account has the creator fee enabled (`enable_creator_fee` `1`, `creator_fee_on` `1`, upstream `OnlyToken0`, i.e. WSOL). The reviewed pool-state adapter accepts these values. This screen does not assess what the flags mean for a capture.
+- **Gate**: **`FLOAT/WSOL` is admitted to activity screening** (fully reproduced `PASS`). This is not qualification or admission: all non-certification flags remain `false`, locks are not counted, the candidate mint account was not read, and only a V4 capture's own check at its own `D` counts.
+- **Next**: activity screen `cpmm-activity-check-06` (one `getSignaturesForAddress` page, limit `20`, `confirmed`, through the unchanged `cpmm-pool-activity-check.ts`) is prepared offline for review in `.tmp/ac06-packet`, from the executed check-05 packet, with the same five criteria. FLOAT was `QUIET_RISK` on public swaps in `lp-refresh-01` and `-02` (h1 `31`–`32`, then `7`), so recency, pace and gaps are the signals to watch. Check 06 is unclaimed, and no request is authorized until the operator approves that packet separately.
+
+## 53. Activity Check `cpmm-activity-check-06` (`FLOAT/WSOL`, `2026-12-09T00:19:41Z`): Page Verified, Outside the Activity Heuristics on Recency, Pace, Gaps and Failed Records; V4 Capture Held; Live Candidate Runs Paused (Approval Consumed)
+
+The approved activity check `cpmm-activity-check-06` on the §52 pool ran once from `.tmp/ac06-packet/cpmm-activity-check-06-operator.ps1` (`96a25fc208b2f32ec96023291104fc47c854af9795f7de0be4e79e0efe87d768`) at commit `9cc5078cca8173e6ec0c44ef25d27173d00bd30e` on a clean `main` (assessment §8.38.71). The doc records were set aside for the run in a path-scoped stash (`15dff7cb01751eb920e231d7381fbae35aaccad0`) and restored from it afterwards; the stash is kept as a backup. The operator ran it after separate approval. Run ID `cpmm-activity-check-06` is **consumed**: the claim `.tmp/ac06-packet/attempt.started` and the sealed run directory are preserved, and the outcome is recorded in `.tmp/ac06-packet/RESULT.md`. Do not rerun.
+
+- **Request**: `1` Helius `getSignaturesForAddress(pool, {limit: 20, commitment: "confirmed"})`, the packet's hard cap, dispatched `2026-12-09T00:19:41.826Z`, HTTP `200`, complete body (`4,694` bytes) in `115 ms`. No retries, transaction retrievals, WebSockets or follow-ups. The live plan digest `9898794079d36dfad8473ea39990ed4af259968eb0f3c9722144b9fae3501e45` was printed as reviewed.
+- **Exit codes and reproduction**: the live CLI and the operator wrapper exited `0`; the wrapper's credential-free `--verify` exited `0` (`Integrity: OK`, `PAGE_RECEIVED`, `REPRODUCED`), and its offline criteria report exited `0`. A separate credential-free `--verify` and criteria run (fetch blocked) reproduced both and left the sealed files byte-identical. Codex matched the manifest and independently reproduced the page and the criteria offline.
+- **Evidence** (`data/research/cpmm-activity-checks/cpmm-activity-check-06`, git-ignored; preserve): manifest `1efa995f391695344d130eafbfc462f56ab0b6e70e0fca841dc32f7cea3fc6c2`. No credential or endpoint text appears in the evidence or the stored response body.
+- **Page**: `20` records (full page, `POTENTIALLY_TRUNCATED`), all `finalized`, `0` null block times, `0` memos, block times `23:15:20Z`–`00:14:31Z` (`3,551 s`), slots `479173516`–`479190134`, `16` distinct slots. `15` succeeded and `5` failed, with four different `InstructionError` codes (`Custom 1005` at instruction `4`; `Custom 1` and twice `Custom 1510146049` at instruction `0`; `Custom 6001` at instruction `1`); the page does not identify the programs. Only two slots hold several records: `479177901` (`23:30:55Z`, `4` records, `2` failed) and `479176245` (`23:25:00Z`, `2` records, `1` failed).
+- **Against the target-selection heuristics** (review only; `1` of `5` within):
+
+  | Signal                           | Observed                                                 | Heuristic                                | Status  |
+  | -------------------------------- | -------------------------------------------------------- | ---------------------------------------- | ------- |
+  | Newest record age at check start | `310 s`                                                  | `<= 60 s`                                | outside |
+  | Pace                             | `20` records over `3,551 s` = `0.34` per minute          | `2` to `4` per minute                    | outside |
+  | Largest gap                      | `1,041 s` (`23:47:45Z`–`00:05:06Z`)                      | `< 60 s`                                 | outside |
+  | Clustering                       | `maxPerSlot 4`; at most `4` records in any `10 s` window | `maxPerSlot <= 4`; at most `4` in `10 s` | within  |
+  | Failed records                   | `5` of `20`                                              | `0` preferred                            | outside |
+
+- **Capture decision**: **held** on recency (`310 s`), pace (`0.34` per minute), the largest gap (`1,041 s`) and failed records (`5` of `20`). At this pace a `300 s` window would expect about `1.7` address records (V4 ceiling `22` retrievals), and any in-window failure would invoke the pending failed-transaction policy. Clustering was within the heuristic. **FLOAT's LP `PASS` stands** (§52). No active-window packet is prepared.
+- **Pause**: live candidate runs are **paused**. All three reproduced LP passes are held on activity: `USELESS` too busy with many failures (§46), `SDEX` too quiet (§51) and `FLOAT` quiet with failures (this section). No refresh, LP screen, activity check or V4 packet is prepared. The summary and the proposed conditions for reopening target selection are in assessment §8.38.72 (revision 4), for review. A held pool reopens only on a usable public counts read that passes the quiet and over-budget checks together, with no `UNKNOWN` window. The `30`-minute freshness limit applies when the Helius page would run; if the read has gone stale by then, the page does not run and the case returns for review. There is no waiting period. The first option for review is the `cpmm-public-counts-01` packet (`.tmp/pc01-packet`, assessment §8.38.74): at most `4` credential-free GETs for `SDEX` and `FLOAT`. `USELESS` is left out: about `82` address records per `300 s`, extrapolated from one page. Any later Helius page needs a plausible fit from that read and separate approval. A new refresh needs a stated reason to reach meaningfully different pools. Every public-to-address comparison records its windows, overlap and coverage, and labels public window endpoints `INFERRED` when they come from the host completion time. A numeric rate ratio is given only when comparable coverage is established; otherwise it is omitted. The in-window failed-transaction refusal is reviewed offline in assessment §8.38.73 and kept, with a checklist for the Step 8 handoff. The `90%` holder-burn requirement, the five activity heuristics, the LP-first order, the screen budgets and the V4 limits are unchanged, and any new request needs the operator's separate approval.
+
+## 54. Public Counts Packet `cpmm-public-counts-01` (SDEX, FLOAT; Built Offline, Not Run) and Step 8 Handoff Design
+
+- **Packet**: `.tmp/pc01-packet` (revision 3), tool `public-counts-check.mjs` (`3eafdaa15e00ca5cdeb4d9012547f06dd47972273e5fa32bd9bb54a452469ebe`; revisions 1 `2f2cd253…27ad` and 2 `967e38b5…95f4` are superseded).
+  - **Requests**: exactly `4` credential-free GETs (DexScreener and GeckoTerminal, one each per pool), with zero retries and zero redirects.
+  - **Identity**: exact pool identity checks.
+  - **Checks**: the existing quiet and over-budget checks, applied together. `PLAUSIBLE_FIT` needs usable exact-pool responses from both sources, each with at least one usable count window. With one source down, or with an exact-pool response that has no usable count window, the other's counts stay visible and the fit is `UNKNOWN`, or `NOT_A_FIT` if those counts fail a check.
+  - **Labels**: inferred window endpoints, no ratio.
+  - **Freshness**: a `30`-minute Helius dispatch deadline per pool.
+  - **Evidence**: written to `.tmp/public-counts-01`; `--verify` reproduces the result offline and rejects any ledger record whose outcome disagrees with its HTTP status (`LEDGER_STATUS`).
+  - **Offline checks**: `33` of `33` tests and `20` of `20` mutations. See assessment §8.38.74 and the packet `README.md`.
+- **Run**: once, on `2026-12-09`, after the operator's separate approval; both pools `NOT_A_FIT` (§55).
+- **Not run** (as built): the live read needs the operator's separate approval. If approved, the operator runs, from the repository root:
+
+  ```powershell
+  node .tmp/pc01-packet/public-counts-check.mjs --live --expected-sha256 3eafdaa15e00ca5cdeb4d9012547f06dd47972273e5fa32bd9bb54a452469ebe
+  ```
+
+  Then they share the output for review.
+
+- **After the read**: a Helius activity page needs a `PLAUSIBLE_FIT`, its own packet, separate approval and dispatch before the recorded deadline.
+- **Step 8**: [`cpmm-step8-evidence-handoff-design.md`](cpmm-step8-evidence-handoff-design.md), design only and report-only. It covers the handoff principles, the V4-to-strategy field mapping, the typed path to the exact recomputed LP `burned` and `issued` amounts, decisions D1–D8 (the market-input decisions are carried forward for review) and the acceptance-test matrix. The operator accepted the LP extraction design (§3.3, path P1) to carry forward as report-only on 2026-12-08; no decision is adopted. Strategy wiring follows a reviewed V4 evidence capture.
+- **Unchanged**: the failed-transaction refusal, the `90%` holder-burn requirement, the activity criteria and the request budgets. Live candidate runs stay paused until a request is approved.
+
+## 55. Public Counts Read `cpmm-public-counts-01` (SDEX, FLOAT; `2026-12-09T01:36:51Z`): Both `NOT_A_FIT` on the Quiet Check; Activity Holds Stand (Approval Consumed)
+
+The approved read `cpmm-public-counts-01` (§54; assessment §8.38.75) ran once. The operator ran it after separate approval, from the repository root, with tool `.tmp/pc01-packet/public-counts-check.mjs` revision 3 (`3eafdaa15e00ca5cdeb4d9012547f06dd47972273e5fa32bd9bb54a452469ebe`). A PowerShell block first checked the tool hash and that `.tmp/public-counts-01` did not exist. Run ID `cpmm-public-counts-01` is **consumed**: its evidence directory is created exclusively, so the tool refuses a rerun.
+
+- **Requests**: `4` of `4` credential-free GETs, all HTTP `200` with complete bodies, `1,004`–`1,010 ms` apart, no retries or redirects. Dispatched `01:36:51.537Z`–`01:36:54.742Z`: DexScreener SDEX (`2,652` bytes, `196 ms`), GeckoTerminal SDEX (`1,691`, `292 ms`), DexScreener FLOAT (`2,670`, `108 ms`), GeckoTerminal FLOAT (`1,737`, `185 ms`). All four named the exact pool. No Helius, RPC or other request.
+- **Result** (swaps per `300 s`, lower–higher of the two sources):
+
+  | Pool         | m5     | h1            | h6            | Over-budget | Quiet           | Fit                                    |
+  | ------------ | ------ | ------------- | ------------- | ----------- | --------------- | -------------------------------------- |
+  | `SDEX/WSOL`  | `0.00` | `0.50`        | `0.93`        | `PASS`      | `FAIL` (h1, h6) | **`NOT_A_FIT`** (`CHECK_FAILED:quiet`) |
+  | `FLOAT/WSOL` | `0.00` | `0.83`–`0.92` | `0.85`–`0.86` | `PASS`      | `FAIL` (h1, h6) | **`NOT_A_FIT`** (`CHECK_FAILED:quiet`) |
+
+  Both sources were usable for both pools: no single-source, missing or conflicting window.
+
+- **Freshness cutoffs, recorded as cutoffs only**:
+  - SDEX: read at `2026-12-09T01:36:51.733Z`, cutoff `2026-12-09T02:06:51.733Z`;
+  - FLOAT: read at `2026-12-09T01:36:53.661Z`, cutoff `2026-12-09T02:06:53.661Z`.
+
+  Each cutoff is the latest dispatch time a Helius page could have used against this read. Neither is a count-window endpoint or an activity time, and neither authorizes anything. No page is proposed from this read.
+
+- **Verification**: the operator's offline `--verify` reproduced all four responses and both results. A separate credential-free `--verify` with `fetch` blocked returned `VERIFIED` (exit `0`) and left the evidence byte-identical.
+- **Evidence** (`.tmp/public-counts-01`, git-ignored; **preserve**, never delete or rewrite): `requests.json` `961510c8eb7eb4652ebdab99fe63fe732d37fb64f90d75f98c19b595e0caed12`, `public-counts.json` `b0e8559c258713a722c63bcecbf202f458c32abe033715df5714daf6f58c8d25`, and four bodies (hashes in assessment §8.38.75).
+- **Holds**: **the SDEX (§51) and FLOAT (§53) activity holds stand.** Their LP `PASS`es stand as admission evidence. No activity check, LP screen or V4 packet is prepared, and live candidate runs stay paused.
+- **Next**: an offline proposal on whether to run another candidate search is in `.tmp/next-search-after-pc01.md`, for review. Any new request needs separate approval.
+  - **Revision 2 (2026-12-09)** corrects the overlap: `4` pool IDs were shared overall, and `0` eligible CPMM/WSOL/SPL IDs.
+  - It also narrows S3 to a one-GET probe that stops after page 1. At revision 2 the probe was not yet requested; it has since run once (§56).
+  - **Packet built (2026-12-09), then run once (§56)**: `.tmp/txo01-packet` (`cpmm-tx-order-probe-01`).
+    - Tool SHA-256: `699067519b43a5ae287593a70435b7e19124f5755457f2b78f26623f6c12286a`.
+    - The request: one pinned page-1 GET, with `1` attempt, `0` retries and no redirects.
+    - Offline `--verify` recomputes the verdict.
+    - `26` tests pass, and `28` of `28` mutations are caught.
+    - Evidence would go to `.tmp/tx-order-probe-01`, which must not exist before the run.
+    - The run needs the operator's separate approval (assessment §8.38.75).
+    - **Ran once on 2026-12-09:** `ABOVE_BAND`, recorded in §56.
+  - Live requests stay paused.
+
+## 56. Transaction-Ordered List Probe `cpmm-tx-order-probe-01` (S3; `2026-12-09T02:58:57Z`): `ABOVE_BAND`, Last Row `3,679` Swaps in 24 Hours, No Unseen WSOL Row in the Band (Approval Consumed)
+
+The operator ran the approved S3 probe once from the repository root (§55; assessment §8.38.76), using tool `.tmp/txo01-packet/tx-order-probe.mjs` (`699067519b43a5ae287593a70435b7e19124f5755457f2b78f26623f6c12286a`). A PowerShell block first checked the tool hash and that `.tmp/tx-order-probe-01` did not exist. Run ID `cpmm-tx-order-probe-01` is **consumed**.
+
+- **Request**: `1` of `1` GET, HTTP `200`, a complete `32,809`-byte body in `193 ms`. There were no retries or redirects, and no credentials, RPC or Helius.
+- **Result**: **`ABOVE_BAND`** (`LAST_ROW_ABOVE_BAND`), as expected in advance.
+  - **The page**: form verified, `20` Raydium rows; the h24 order is verified on page 1, from `33,845` down to `3,679`.
+  - **Last row** (`#20`, `58fzJMbX…q3z9`, already seen, WSOL): **`3,679` swaps in 24 hours**, above the `2,304` over-budget line.
+  - **Discovery band** (`576`–`1,728`): no row.
+  - **Unseen WSOL rows**: `5` (`#4`, `#8`, `#9`, `#14`, `#15`), at `5,424`–`13,984`. **None is in the band**; all are above the over-budget line.
+  - **Overlap**: `12` of `20` rows were already seen.
+- **Verification**:
+  - the operator's offline verification and independent recompute both gave `ABOVE_BAND`;
+  - a credential-free `--verify` with `fetch` blocked returned `VERIFIED` (exit `0`);
+  - a recompute without tool code, with the seen set rebuilt from the retained list bodies, matched.
+- **Evidence** (`.tmp/tx-order-probe-01`, git-ignored; **preserve**): `requests.json` `75401bb3250954843bdc1fb301281becea2feb9a572e127e66cefc5d160f3537`, `probe.json` `f57912afa66b23930a43fd42fc15216a3467f55864526728aae47de9be234698`, and the body `bee68d9ada8757dcf575669f5c6a7e3b199730d8f4f3a763e1beafb37bce85be`. The record is in `.tmp/txo01-packet/RESULT.md`.
+- **Process shutdown (separate from the result)**: after the last summary line, the process printed `Assertion failed: !(handle->flags & UV_HANDLE_CLOSING), file src\win\async.c, line 94`, and PowerShell reported exit code `-1073740791` (`0xC0000409`).
+  - The evidence was complete before the exit and verifies.
+  - An offline investigation (`.tmp/txo01-shutdown-lab/README.md`) did not reproduce the assertion in `2,820` local runs, so whether the forced `process.exit()` causes it is not established.
+  - The five earlier operator-run fetch tools, which end the same way, exited `0`.
+  - **Closed as unreproduced** (operator decision, 2026-12-09). The executed packet and its evidence are preserved unchanged.
+  - **Mitigation for the next probe packet** (only when a separately reviewed reason to build one exists; effect on the assertion **unconfirmed**): use `process.exitCode` instead of `process.exit()`. Before review, check that:
+    - successful and refused paths keep their exit codes (`0` / `1` / `2`);
+    - a Windows loopback run writes evidence that verifies.
+
+    A pre-check on a lab copy of this tool passed: all `13` exit-code cases matched the executed tool, and `25` loopback runs verified.
+
+- **Next**: S3 stops here, as its rule says for `ABOVE_BAND`. Live candidate requests stay paused. Any provider request or deeper search needs the operator's separate approval.
