@@ -208,6 +208,36 @@ code {
   border-radius: var(--radius);
   padding: var(--space-1) var(--space-2);
 }
+/* Demo mode: a solid badge, unlike Paper's tint, so it can't be mistaken for real data. */
+.demo-badge {
+  font-size: var(--fs-sm);
+  font-weight: 700;
+  color: var(--bg);
+  background: var(--accent);
+  border-radius: var(--radius);
+  padding: var(--space-1) var(--space-2);
+  white-space: nowrap;
+}
+.speed-toggle {
+  display: inline-flex;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.speed-option {
+  font: inherit;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  background: none;
+  border: 0;
+  color: var(--text-muted);
+  padding: var(--space-1) var(--space-2);
+  cursor: pointer;
+}
+.speed-option[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
 .session-pill {
   display: inline-flex;
   align-items: center;
@@ -465,6 +495,10 @@ caption {
 .token-link:focus-visible {
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+.token-name {
+  font-weight: 600;
+  white-space: nowrap;
 }
 .external-icon {
   flex: none;

@@ -167,6 +167,36 @@ describe("TopBar", () => {
     }
   });
 
+  it("shows Paper, and no speed control, outside demo mode", () => {
+    render(<TopBar activeTab="ACTIVE_SESSION" onSelectTab={vi.fn()} session={session} />);
+    expect(screen.getByText("Paper")).toHaveClass("paper-badge");
+    expect(screen.queryByText("Demo data")).not.toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Demo speed" })).not.toBeInTheDocument();
+  });
+
+  it("replaces Paper with a Demo data badge and a 1× / 10× control in demo mode", () => {
+    const onSpeedChange = vi.fn();
+    render(
+      <TopBar
+        activeTab="ACTIVE_SESSION"
+        onSelectTab={vi.fn()}
+        session={session}
+        demo={{ speed: 1, onSpeedChange }}
+      />,
+    );
+    expect(screen.getByText("Demo data")).toHaveClass("demo-badge");
+    expect(screen.queryByText("Paper")).not.toBeInTheDocument();
+
+    const speed = screen.getByRole("group", { name: "Demo speed" });
+    const [slow, fast] = within(speed).getAllByRole("button");
+    expect(slow).toHaveTextContent("1×");
+    expect(slow).toHaveAttribute("aria-pressed", "true");
+    expect(fast).toHaveTextContent("10×");
+    expect(fast).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(fast!);
+    expect(onSpeedChange).toHaveBeenCalledWith(10);
+  });
+
   it("styles Emergency stop as the red outlined button", () => {
     render(<TopBar activeTab="ACTIVE_SESSION" onSelectTab={vi.fn()} session={session} />);
     const stop = screen.getByRole("button", { name: "Emergency stop" });

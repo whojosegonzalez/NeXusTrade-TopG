@@ -25,14 +25,21 @@ export function isSessionRunning(session: { readonly status: string } | undefine
 export const EMERGENCY_STOP_CONFIRMATION =
   "EMERGENCY STOP: Close all positions and halt immediately?";
 
+/** Demo mode's controls; when present, a "Demo data" badge replaces "Paper". */
+export interface TopBarDemo {
+  readonly speed: 1 | 10;
+  readonly onSpeedChange: (speed: 1 | 10) => void;
+}
+
 export interface TopBarProps {
   readonly activeTab: DashboardTab;
   readonly onSelectTab: (tab: DashboardTab) => void;
   readonly session?: OverviewSession | undefined;
   readonly onSendCommand?: (action: SessionControlAction, targetPositionId?: string) => void;
+  readonly demo?: TopBarDemo | undefined;
 }
 
-export function TopBar({ activeTab, onSelectTab, session, onSendCommand }: TopBarProps) {
+export function TopBar({ activeTab, onSelectTab, session, onSendCommand, demo }: TopBarProps) {
   const running = isSessionRunning(session);
 
   return (
@@ -55,9 +62,33 @@ export function TopBar({ activeTab, onSelectTab, session, onSendCommand }: TopBa
         </nav>
 
         <div className="top-bar-status">
-          <span className="paper-badge" title="Paper trading: no real funds are used">
-            Paper
-          </span>
+          {demo ? (
+            <>
+              <span
+                className="demo-badge"
+                title="Simulated in this browser tab: made-up tokens, no daemon, no wallet"
+              >
+                Demo data
+              </span>
+              <div className="speed-toggle" role="group" aria-label="Demo speed">
+                {([1, 10] as const).map((option) => (
+                  <button
+                    key={option}
+                    type="button"
+                    className="speed-option"
+                    aria-pressed={demo.speed === option}
+                    onClick={() => demo.onSpeedChange(option)}
+                  >
+                    {option}×
+                  </button>
+                ))}
+              </div>
+            </>
+          ) : (
+            <span className="paper-badge" title="Paper trading: no real funds are used">
+              Paper
+            </span>
+          )}
           <SessionPill session={session} running={running} />
           {session && <Freshness lastTickAtMs={session.lastTickAtMs} running={running} />}
           {running && (

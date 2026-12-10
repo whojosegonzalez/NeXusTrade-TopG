@@ -1,4 +1,9 @@
+import { createContext, useContext } from "react";
+
 import { shortenMint } from "../format.js";
+
+/** Off in demo mode, where every token is made up and has no Birdeye page. */
+export const TokenLinksContext = createContext(true);
 
 export function birdeyeTokenUrl(mintAddress: string): string {
   return `https://birdeye.so/solana/token/${encodeURIComponent(mintAddress)}?tab=trades&trades_layout=table`;
@@ -13,6 +18,8 @@ export interface TokenLinkProps {
 /** A token name that opens the token's Birdeye page in a new tab. */
 export function TokenLink({ mintAddress, symbol }: TokenLinkProps) {
   const name = symbol ?? shortenMint(mintAddress);
+  const linked = useContext(TokenLinksContext);
+  if (!linked) return <span className="token-name">{name}</span>;
   return (
     <a
       href={birdeyeTokenUrl(mintAddress)}
