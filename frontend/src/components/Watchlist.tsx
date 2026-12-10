@@ -199,9 +199,9 @@ function WatchlistRow({ item }: { readonly item: WatchlistCandidateItem }) {
       <MetricCell
         item={item}
         metric="lmc"
-        exact={finite(item.lmcRatio) ? String(item.lmcRatio) : undefined}
+        exact={finite(item.lmcRatio) ? `Liquidity ÷ market cap = ${item.lmcRatio}` : undefined}
       >
-        {finite(item.lmcRatio) ? item.lmcRatio.toFixed(2) : undefined}
+        {finite(item.lmcRatio) ? formatLmcPct(item.lmcRatio) : undefined}
       </MetricCell>
       <MetricCell item={item} metric="volume" exact={usdExact(item.volume5mUsd)}>
         {formatUsdShort(item.volume5mUsd)}
@@ -243,6 +243,11 @@ const finite = (value: number) => Number.isFinite(value);
 
 function usdExact(value: number): string | undefined {
   return finite(value) ? `$${value.toLocaleString("en-US")}` : undefined;
+}
+
+/** L/MC as a whole percentage, as Settings shows its thresholds: 0.25 → "25%". */
+export function formatLmcPct(ratio: number): string {
+  return `${(ratio * 100).toFixed(0)}%`;
 }
 
 function trimPct(value: number): string {

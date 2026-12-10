@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import type { WatchlistCandidateItem, WatchlistCandidateStatus } from "@nexustrade/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { Watchlist, sortWatchlist, unrealMetric } from "./Watchlist.js";
+import { Watchlist, formatLmcPct, sortWatchlist, unrealMetric } from "./Watchlist.js";
 
 function item(
   symbol: string,
@@ -113,12 +113,13 @@ describe("Watchlist", () => {
     const cell = (symbol: string, metric: string) =>
       screen.getByTestId(`watchlist-pool-${symbol}`).querySelector(`[data-metric="${metric}"]`);
 
-    expect(cell("A", "lmc")).toHaveTextContent("0.18");
+    expect(cell("A", "lmc")).toHaveTextContent(/^18%$/);
+    expect(cell("A", "lmc")).toHaveAttribute("title", "Liquidity ÷ market cap = 0.18");
     expect(
       within(screen.getByTestId("watchlist-pool-A")).getByTestId("buy-sell-ratio"),
     ).toHaveTextContent("4.17×");
     expect(cell("A", "lpBurn")).toHaveTextContent("100%");
-    expect(cell("B", "lmc")).toHaveTextContent("1.10");
+    expect(cell("B", "lmc")).toHaveTextContent(/^110%$/);
     expect(
       within(screen.getByTestId("watchlist-pool-B")).getByTestId("buy-sell-ratio"),
     ).toHaveTextContent("0.50×");
@@ -134,6 +135,13 @@ describe("Watchlist", () => {
     expect(
       within(cell("C", "lpBurn") as HTMLElement).getByTitle("No LP burn reading"),
     ).toBeDefined();
+  });
+
+  it("writes L/MC as a whole percentage, as Settings does", () => {
+    expect(formatLmcPct(0.25)).toBe("25%");
+    expect(formatLmcPct(0.1792)).toBe("18%");
+    expect(formatLmcPct(1.1008)).toBe("110%");
+    expect(formatLmcPct(0)).toBe("0%");
   });
 
   it("gives each dropped token its rejection reason in plain words", () => {
