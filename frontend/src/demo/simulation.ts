@@ -705,8 +705,9 @@ export function toSession(state: SimulationState, lastTickAtMs: number): Overvie
   const realizedPnlSol = state.trades.reduce((total, trade) => total + trade.realizedPnlSol, 0);
   const currentPortfolioSol = state.cashSol + positionValue;
   const netSessionPnlSol = currentPortfolioSol - config.initialPortfolioSol;
-  const wins = state.trades.filter((trade) => trade.realizedPnlBps >= 100).length;
-  const losses = state.trades.filter((trade) => trade.realizedPnlBps < -100).length;
+  // As the daemon's ledger counts them: above 0 SOL wins, below 0 loses, exactly 0 scratches.
+  const wins = state.trades.filter((trade) => trade.realizedPnlSol > 0).length;
+  const losses = state.trades.filter((trade) => trade.realizedPnlSol < 0).length;
 
   return {
     sessionId: config.sessionId,

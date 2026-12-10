@@ -16,9 +16,10 @@ export function EquityCurveChart({
   trades,
 }: EquityCurveChartProps) {
   const totalClosed = trades.length;
-  const wins = trades.filter((t) => t.realizedPnlBps > 150).length;
-  const scratches = trades.filter((t) => t.realizedPnlBps >= 0 && t.realizedPnlBps <= 150).length;
-  const losses = trades.filter((t) => t.realizedPnlBps < 0).length;
+  // The ledger's rule: above 0 SOL wins, below 0 loses, exactly 0 scratches.
+  const wins = trades.filter((t) => t.realizedPnlSol > 0).length;
+  const scratches = trades.filter((t) => t.realizedPnlSol === 0).length;
+  const losses = trades.filter((t) => t.realizedPnlSol < 0).length;
 
   const winRate = totalClosed > 0 ? ((wins / totalClosed) * 100).toFixed(1) : "0.0";
   const scratchRate = totalClosed > 0 ? ((scratches / totalClosed) * 100).toFixed(1) : "0.0";

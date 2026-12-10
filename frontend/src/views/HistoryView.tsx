@@ -34,6 +34,7 @@ import {
   tierWords,
   tradesOf,
   dayBounds,
+  WIN_RULE_WORDS,
   type BreakdownRow,
   type HistoryRange,
 } from "../historyStats.js";
@@ -224,7 +225,7 @@ function HistoryBody({
       <section className="block" aria-labelledby="history-calendar-heading">
         <div className="block-head">
           <h2 id="history-calendar-heading">Daily P/L</h2>
-          <span className="meta">Select a day to list its sessions</span>
+          <span className="meta">By trade close, local time · select a day for its sessions</span>
         </div>
         <PnlCalendar days={days} selectedDay={day} onSelectDay={onSelectDay} nowMs={nowMs} />
       </section>
@@ -304,6 +305,26 @@ function Figure({
   );
 }
 
+/** What the time-weighted return is, for its tooltip. */
+export function timeWeightedWords(walletResets: number): string {
+  const resets =
+    walletResets === 0
+      ? ""
+      : walletResets === 1
+        ? " The wallet reset between sessions is stepped over, so refilling the wallet counts as neither a gain nor a loss."
+        : ` The ${walletResets} wallet resets between sessions are stepped over, so refilling the wallet counts as neither a gain nor a loss.`;
+  return `Time-weighted return: each session's return on the capital it started with, compounded in order.${resets} Net P/L in SOL is the plain sum of every session's P/L.`;
+}
+
+/** "43 wins · 75 losses", and scratches when there are any. */
+function outcomeWords(wins: number, losses: number, scratches: number, separator: string): string {
+  return [
+    plural(wins, "win", "wins"),
+    plural(losses, "loss", "losses"),
+    ...(scratches > 0 ? [plural(scratches, "scratch", "scratches")] : []),
+  ].join(separator);
+}
+
 function plural(count: number, one: string, many: string): string {
   return `${count} ${count === 1 ? one : many}`;
 }
@@ -322,8 +343,10 @@ function HeadlineFigures({ summary }: { readonly summary: ReturnType<typeof summ
     netPnlSol,
     netPnlPct,
     tradeCount,
+    walletResets,
     wins,
     losses,
+    scratches,
     winRatePct,
     averageWin,
     averageLoss,
@@ -344,18 +367,22 @@ function HeadlineFigures({ summary }: { readonly summary: ReturnType<typeof summ
           label="Net P/L"
           value={solText(netPnlSol)}
           tone={netPnlSol === undefined ? undefined : direction(netPnlSol)}
-          sub={netPnlPct === undefined ? undefined : `${formatSignedPct(netPnlPct)} compounded`}
-          title="Each session's return compounded; a wallet reset doesn't count as a loss"
+          sub={
+            netPnlPct === undefined ? undefined : (
+              <span className="has-tip">{formatSignedPct(netPnlPct)} time-weighted</span>
+            )
+          }
+          title={timeWeightedWords(walletResets)}
         />
         <Figure
-          label="Win rate"
+          label="Win rate (P/L > 0)"
           value={winRatePct === undefined ? DASH : `${winRatePct.toFixed(1)}%`}
           sub={
-            wins + losses > 0
-              ? `${plural(wins, "win", "wins")} · ${plural(losses, "loss", "losses")}`
+            wins + losses + scratches > 0
+              ? outcomeWords(wins, losses, scratches, " · ")
               : "No trades"
           }
-          title="A trade wins when its P/L is above zero, as the ledger counts it"
+          title={WIN_RULE_WORDS}
         />
         <Figure
           label="Trades"
@@ -446,7 +473,7 @@ function SessionsTable({
             <th scope="col" className="num">
               Trades
             </th>
-            <th scope="col" className="num">
+            <th scope="col" className="num" title={WIN_RULE_WORDS}>
               Win rate
             </th>
             <th scope="col" className="num">
@@ -528,7 +555,7 @@ function SessionRows({
           className="num"
           title={
             figures.wins !== undefined && figures.losses !== undefined && !noTrades
-              ? `${plural(figures.wins, "win", "wins")}, ${plural(figures.losses, "loss", "losses")}`
+              ? outcomeWords(figures.wins, figures.losses, figures.scratches ?? 0, ", ")
               : undefined
           }
         >

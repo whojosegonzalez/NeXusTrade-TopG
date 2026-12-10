@@ -32,8 +32,9 @@ export function TradeHistoryTable({ trades }: TradeHistoryTableProps) {
           </thead>
           <tbody>
             {trades.map((trade) => {
-              const isWin = trade.realizedPnlBps > 0;
-              const isScratch = trade.realizedPnlBps >= 0 && trade.realizedPnlBps <= 150;
+              // The ledger's rule: above 0 SOL wins, below 0 loses, exactly 0 scratches.
+              const isWin = trade.realizedPnlSol > 0;
+              const isScratch = trade.realizedPnlSol === 0;
               const pnlPct = (trade.realizedPnlBps / 100).toFixed(2);
 
               return (

@@ -70,18 +70,28 @@ function scoredTrades(trades: readonly HistoricalTrade[]): HistoricalTrade[] {
 }
 
 /**
- * The ledger's own rule, the one behind its winsCount: a trade wins when its P/L is above zero,
- * and loses otherwise.
+ * The ledger's own rule (PaperTradingDaemon's winsCount, lossesCount and scratchesCount): a trade
+ * wins when its P/L is above 0 SOL, loses below 0, and scratches at exactly 0. Win rate is wins
+ * over all trades.
  */
 export function isWin(trade: HistoricalTrade): boolean {
   return finite(trade.finalPnlSol) && trade.finalPnlSol > 0;
 }
+
+export function isLoss(trade: HistoricalTrade): boolean {
+  return finite(trade.finalPnlSol) && trade.finalPnlSol < 0;
+}
+
+/** Words for the rule, for tooltips. */
+export const WIN_RULE_WORDS =
+  "Counted as the daemon's ledger counts them: a win is a trade closed with P/L above 0 SOL, a loss below 0, and a scratch at exactly 0. Win rate is wins over all trades.";
 
 export interface SessionFigures {
   /** Undefined when neither the trades nor a count were recorded. */
   readonly tradeCount: number | undefined;
   readonly wins: number | undefined;
   readonly losses: number | undefined;
+  readonly scratches: number | undefined;
   /** Undefined for a session without trades. */
   readonly winRatePct: number | undefined;
   readonly netPnlSol: number | undefined;
@@ -99,19 +109,22 @@ export function sessionFigures(session: HistoricalSessionSummary): SessionFigure
   let tradeCount: number | undefined;
   let wins: number | undefined;
   let losses: number | undefined;
+  let scratches: number | undefined;
   if (trades) {
     const scored = scoredTrades(trades);
     tradeCount = trades.length;
     wins = scored.filter(isWin).length;
-    losses = scored.length - wins;
+    losses = scored.filter(isLoss).length;
+    scratches = scored.length - wins - losses;
   } else {
     tradeCount = finite(session.totalTrades) ? session.totalTrades : undefined;
     wins = finite(session.winsCount) ? session.winsCount : undefined;
     losses = finite(session.lossesCount) ? session.lossesCount : undefined;
+    scratches = finite(session.scratchesCount) ? session.scratchesCount : undefined;
   }
-  const decided = (wins ?? 0) + (losses ?? 0);
+  const counted = (wins ?? 0) + (losses ?? 0) + (scratches ?? 0);
   const winRatePct =
-    wins !== undefined && losses !== undefined && decided > 0 ? (wins / decided) * 100 : undefined;
+    wins !== undefined && losses !== undefined && counted > 0 ? (wins / counted) * 100 : undefined;
 
   const netPnlSol = finite(session.netPnlSol)
     ? session.netPnlSol
@@ -130,6 +143,7 @@ export function sessionFigures(session: HistoricalSessionSummary): SessionFigure
     tradeCount,
     wins,
     losses,
+    scratches,
     winRatePct,
     netPnlSol,
     netPnlPct,
@@ -181,10 +195,16 @@ export interface HistorySummary {
   readonly sessionCount: number;
   readonly tradeCount: number | undefined;
   readonly netPnlSol: number | undefined;
-  /** Each session's return compounded, so a wallet reset doesn't count as a loss. */
+  /**
+   * Time-weighted return: each session's return compounded in order, so a wallet reset between
+   * sessions counts as neither a gain nor a loss.
+   */
   readonly netPnlPct: number | undefined;
+  /** Wallet resets the time-weighted return steps over. */
+  readonly walletResets: number;
   readonly wins: number;
   readonly losses: number;
+  readonly scratches: number;
   readonly winRatePct: number | undefined;
   readonly averageWin: TradeAverage | undefined;
   readonly averageLoss: TradeAverage | undefined;
@@ -219,8 +239,12 @@ export function summarizeHistory(sessions: readonly HistoricalSessionSummary[]):
     trades.filter(isWin).length +
     sessionsWithoutTrades.reduce((total, figure) => total + (figure.wins ?? 0), 0);
   const losses =
-    trades.filter((trade) => !isWin(trade)).length +
+    trades.filter(isLoss).length +
     sessionsWithoutTrades.reduce((total, figure) => total + (figure.losses ?? 0), 0);
+  const scratches =
+    trades.filter((trade) => !isWin(trade) && !isLoss(trade)).length +
+    sessionsWithoutTrades.reduce((total, figure) => total + (figure.scratches ?? 0), 0);
+  const equity = buildHistoryEquity(sessions);
 
   const byPnl = [...trades].sort((left, right) => right.finalPnlSol - left.finalPnlSol);
   return {
@@ -231,14 +255,17 @@ export function summarizeHistory(sessions: readonly HistoricalSessionSummary[]):
       pcts.length > 0
         ? (pcts.reduce((growth, pct) => growth * (1 + pct / 100), 1) - 1) * 100
         : undefined,
+    walletResets: equity.resets.length,
     wins,
     losses,
-    winRatePct: wins + losses > 0 ? (wins / (wins + losses)) * 100 : undefined,
+    scratches,
+    winRatePct:
+      wins + losses + scratches > 0 ? (wins / (wins + losses + scratches)) * 100 : undefined,
     averageWin: average(trades.filter(isWin)),
-    averageLoss: average(trades.filter((trade) => !isWin(trade))),
+    averageLoss: average(trades.filter(isLoss)),
     bestTrade: byPnl[0],
     worstTrade: byPnl.at(-1),
-    worstDrawdown: worstDrawdown(buildHistoryEquity(sessions)),
+    worstDrawdown: worstDrawdown(equity),
   };
 }
 

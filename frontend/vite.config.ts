@@ -240,11 +240,11 @@ export function nexusDevApiPlugin(options?: NexusDevApiPluginOptions): Plugin {
               const netPnlSol = current - initial;
               const netPnlPct = (netPnlSol / initial) * 100;
               const closedTrades = raw.closedTrades || [];
-              const wins = closedTrades.filter(
-                (t: RawDaemonTrade) => t.realizedPnlBps >= 100,
-              ).length;
+              // The ledger's rule (PaperTradingDaemon's winsCount): P/L above 0 SOL is a win,
+              // below 0 a loss, and exactly 0 a scratch.
+              const wins = closedTrades.filter((t: RawDaemonTrade) => t.realizedPnlSol > 0).length;
               const losses = closedTrades.filter(
-                (t: RawDaemonTrade) => t.realizedPnlBps < -100,
+                (t: RawDaemonTrade) => t.realizedPnlSol < 0,
               ).length;
               const scratches = closedTrades.length - wins - losses;
               const now = Date.now();

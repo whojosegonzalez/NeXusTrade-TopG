@@ -121,6 +121,12 @@ describe("ActiveSessionView (Overview)", () => {
     ).toBeDefined();
   });
 
+  it("notes scratches under Wins only when there are some", () => {
+    render(<ActiveSessionView session={{ ...mockSession, scratchesCount: 1 }} />);
+    const figures = screen.getByRole("region", { name: "Performance Counters" });
+    expect(within(figures).getByText(/1 scratch at\s+exactly 0 SOL/)).toBeDefined();
+  });
+
   it("shows portfolio equity with the session change, and the four figures", () => {
     render(<ActiveSessionView session={mockSession} />);
 
@@ -133,7 +139,12 @@ describe("ActiveSessionView (Overview)", () => {
     const labels = within(figures)
       .getAllByRole("term")
       .map((term) => term.textContent);
-    expect(labels).toEqual(["Realized P/L", "Unrealized P/L", "Wins", "Open positions"]);
+    expect(labels).toEqual(["Realized P/L", "Unrealized P/L", "Wins (P/L > 0)", "Open positions"]);
+    expect(within(figures).getByText("Wins (P/L > 0)").parentElement).toHaveAttribute(
+      "title",
+      expect.stringContaining("a win is a trade closed with P/L above 0 SOL"),
+    );
+    expect(within(figures).queryByText(/scratch/)).not.toBeInTheDocument();
     expect(within(figures).getByText("+0.7500 SOL")).toHaveClass("gain");
     expect(within(figures).getByText("+0.1250 SOL")).toHaveClass("gain");
     expect(within(figures).getByText("of 2 closed")).toBeDefined();

@@ -43,7 +43,31 @@ describe("headline figures", () => {
     expect(summary.netPnlPct).toBeCloseTo((1.03 * (1 - 0.038835) * 1 * 0.99 - 1) * 100, 9);
     expect(summary.wins).toBe(3);
     expect(summary.losses).toBe(3);
+    expect(summary.scratches).toBe(0);
     expect(summary.winRatePct).toBe(50);
+    expect(summary.walletResets).toBe(1);
+  });
+
+  it("counts a trade closed at exactly 0 SOL as a scratch, and win rate over all trades", () => {
+    const flat = makeTrade({
+      tradeId: "flat",
+      exitedAt: at(10, 3, 15),
+      finalPnlSol: 0,
+      finalPnlBps: 0,
+    });
+    const tiny = makeTrade({ tradeId: "tiny", exitedAt: at(10, 3, 16), finalPnlSol: 0.0001 });
+    const session = makeSession({ ...sessionOne, trades: [...sessionOne.trades, flat, tiny] });
+    const figures = sessionFigures(session);
+    expect(figures.wins).toBe(2);
+    expect(figures.losses).toBe(1);
+    expect(figures.scratches).toBe(1);
+    expect(figures.winRatePct).toBe(50);
+
+    const summary = summarizeHistory([session]);
+    expect(summary.scratches).toBe(1);
+    expect(summary.winRatePct).toBe(50);
+    // A scratch is neither a win nor a loss in the averages.
+    expect(summary.averageLoss?.sol).toBeCloseTo(sessionOne.trades[1]!.finalPnlSol, 9);
   });
 
   it("averages wins and losses and finds the best and worst trade", () => {
@@ -122,6 +146,10 @@ describe("per-session figures", () => {
     expect(figures.wins).toBe(1);
     expect(figures.losses).toBe(1);
     expect(figures.winRatePct).toBe(50);
+
+    const withScratch = { ...counted, totalTrades: 3, scratchesCount: 1 };
+    expect(sessionFigures(withScratch).scratches).toBe(1);
+    expect(sessionFigures(withScratch).winRatePct).toBeCloseTo(100 / 3, 9);
   });
 });
 

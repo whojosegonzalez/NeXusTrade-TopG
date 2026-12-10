@@ -15,6 +15,7 @@ import {
   sentenceCase,
   shortenMint,
 } from "../format.js";
+import { WIN_RULE_WORDS } from "../historyStats.js";
 import type { OverviewPosition, OverviewSession, SessionClosedTrade } from "../sessionTypes.js";
 
 export interface ActiveSessionViewProps {
@@ -159,11 +160,17 @@ export function ActiveSessionView({ session, onSendCommand }: ActiveSessionViewP
               {formatSignedSol(session.unrealizedPnlSol)} SOL
             </dd>
           </div>
-          <div className="figure">
-            <dt>Wins</dt>
+          <div className="figure" title={WIN_RULE_WORDS}>
+            <dt>Wins (P/L &gt; 0)</dt>
             <dd>
               {session.winsCount} <span className="of">of {session.closedTradesCount} closed</span>
             </dd>
+            {session.scratchesCount > 0 && (
+              <dd className="figure-sub">
+                {session.scratchesCount} scratch{session.scratchesCount === 1 ? "" : "es"} at
+                exactly 0 SOL
+              </dd>
+            )}
           </div>
           <div className="figure">
             <dt>Open positions</dt>

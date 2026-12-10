@@ -47,8 +47,18 @@ describe("HistoryView", () => {
   it("shows the headline figures", () => {
     render(<HistoryView sessions={LEDGER} nowMs={FIXTURE_NOW} />);
     expect(figure("Net P/L")).toHaveTextContent("−0.2000 SOL");
-    expect(figure("Net P/L")).toHaveTextContent(/−1\.\d\d% compounded/);
-    expect(figure("Win rate")).toHaveTextContent("50.0%3 wins · 3 losses");
+    expect(figure("Net P/L")).toHaveTextContent(/−1\.\d\d% time-weighted/);
+    expect(figure("Net P/L")).toHaveAttribute(
+      "title",
+      expect.stringMatching(
+        /^Time-weighted return: each session's return .* compounded in order\. The wallet reset between sessions is stepped over/,
+      ),
+    );
+    expect(figure("Win rate (P/L > 0)")).toHaveTextContent("50.0%3 wins · 3 losses");
+    expect(figure("Win rate (P/L > 0)")).toHaveAttribute(
+      "title",
+      expect.stringContaining("a win is a trade closed with P/L above 0 SOL"),
+    );
     expect(figure("Trades")).toHaveTextContent("6in 4 sessions");
     expect(figure("Average win")).toHaveTextContent("+0.2667 SOL+53.33%");
     expect(figure("Average loss")).toHaveTextContent("−0.3333 SOL−66.67%");
@@ -81,6 +91,20 @@ describe("HistoryView", () => {
     expect(within(chart).getAllByTestId("equity-segment")).toHaveLength(1);
     expect(within(chart).queryByTestId("wallet-reset")).not.toBeInTheDocument();
     expect(chart).not.toHaveTextContent("The line breaks");
+  });
+
+  it("labels the calendar by trade close in local time, and counts scratches in words", () => {
+    const flat = makeTrade({ tradeId: "flat", exitedAt: at(10, 3, 15), finalPnlSol: 0 });
+    render(
+      <HistoryView
+        sessions={[makeSession({ ...sessionOne, trades: [...sessionOne.trades, flat] })]}
+        nowMs={FIXTURE_NOW}
+      />,
+    );
+    const calendar = screen.getByRole("region", { name: "Daily P/L" });
+    expect(calendar).toHaveTextContent("By trade close, local time");
+    expect(figure("Win rate (P/L > 0)")).toHaveTextContent("1 win · 1 loss · 1 scratch");
+    expect(cells(rows()[0]!)[3]).toHaveAttribute("title", "1 win, 1 loss, 1 scratch");
   });
 
   it("filters the session list to a day picked on the calendar, and clears it", () => {
@@ -168,7 +192,7 @@ describe("HistoryView", () => {
     for (const cell of [duration, trades, winRate, pnl]) expect(cell).toHaveTextContent(/^—$/);
     expect(capital).toHaveTextContent("— → —");
     expect(figure("Net P/L")).toHaveTextContent(/^Net P\/L—$/);
-    expect(figure("Win rate")).toHaveTextContent("—No trades");
+    expect(figure("Win rate (P/L > 0)")).toHaveTextContent("—No trades");
     expect(figure("Trades")).toHaveTextContent(/^Trades—in 1 session$/);
     expect(figure("Worst drawdown")).toHaveTextContent(/^Worst drawdown—$/);
     expect(screen.getByText("No trades in this range.")).toBeInTheDocument();
