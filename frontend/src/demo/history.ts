@@ -95,8 +95,9 @@ export function generateDemoHistory(
       endedAtMs = simulation.nowMs;
     }
 
-    const wins = trades.filter((trade) => trade.realizedPnlBps >= 100).length;
-    const losses = trades.filter((trade) => trade.realizedPnlBps < -100).length;
+    // As the daemon's ledger counts them: a win is any trade with P/L above zero.
+    const wins = trades.filter((trade) => trade.realizedPnlSol > 0).length;
+    const losses = trades.length - wins;
     const netPnlSol = endingCapital - capital;
     sessions.push({
       sessionId,
@@ -112,7 +113,7 @@ export function generateDemoHistory(
       sellsCount: trades.length,
       winsCount: wins,
       lossesCount: losses,
-      scratchesCount: trades.length - wins - losses,
+      scratchesCount: 0,
       // The daemon writes 0 for a session without trades.
       winRatePct: trades.length > 0 ? (wins / trades.length) * 100 : 0,
       coinsWatchedCount: tokensSeen,

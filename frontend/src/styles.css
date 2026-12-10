@@ -39,12 +39,6 @@
   --radius: 8px;
   --content-width: 1120px;
 
-  /* Read by HistoryView's inline styles until that view is restructured. */
-  --card-bg: transparent;
-  --header-bg: transparent;
-  --border-color: var(--line);
-  --color-warning: var(--accent);
-
   font-family: var(--font-sans);
   color: var(--text);
   background: var(--bg);
@@ -793,7 +787,213 @@ caption {
 }
 
 /* ==========================================================================
-   History and Settings (styling only in this slice)
+   History
+   ========================================================================== */
+
+.view-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3) var(--space-5);
+  padding-top: var(--space-3);
+}
+.view-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+}
+.view-controls .range {
+  margin-top: 0;
+}
+.view-scope {
+  margin-top: var(--space-1);
+}
+.history-figures {
+  row-gap: var(--space-5);
+}
+.figure dd.figure-sub {
+  margin-top: 2px;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--text-muted);
+}
+.equity-grid {
+  stroke: var(--line);
+  stroke-width: 1;
+}
+.equity-reset {
+  stroke: var(--accent);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+.equity-reset-label {
+  fill: var(--accent);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+.equity-caption {
+  margin-top: var(--space-2);
+}
+
+/* Daily P/L calendar: months side by side, wrapping; each day's colour deepens with its size. */
+.calendar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-5) var(--space-6);
+}
+.calendar-month {
+  flex: 1 1 18rem;
+  max-width: 26rem;
+}
+.calendar-title {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-bottom: var(--space-2);
+}
+.calendar-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 3px;
+}
+.calendar-weekday {
+  font-size: var(--fs-sm);
+  color: var(--text-faint);
+  text-align: center;
+  text-decoration: none;
+  padding-bottom: var(--space-1);
+}
+.calendar-day {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: space-between;
+  min-height: 3.1rem;
+  padding: 4px 5px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  font: inherit;
+  text-align: left;
+  color: var(--text);
+  background: none;
+  overflow: hidden;
+}
+.calendar-day.idle {
+  color: var(--text-faint);
+  border-color: var(--line);
+  border-style: dashed;
+  opacity: 0.6;
+}
+button.calendar-day {
+  cursor: pointer;
+  border-color: var(--line-strong);
+}
+.calendar-day.gain {
+  background: color-mix(in srgb, var(--gain) calc(var(--strength) * 100%), transparent);
+  border-color: transparent;
+}
+.calendar-day.loss {
+  background: color-mix(in srgb, var(--loss) calc(var(--strength) * 100%), transparent);
+  border-color: transparent;
+}
+.calendar-day.gain,
+.calendar-day.loss,
+.calendar-day.flat {
+  color: var(--text);
+}
+.calendar-day[aria-pressed="true"] {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.calendar-date {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  line-height: 1.1;
+}
+.calendar-pnl {
+  font-size: 0.6875rem;
+  line-height: 1.1;
+  white-space: nowrap;
+}
+.link-button {
+  font: inherit;
+  color: var(--accent);
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+.link-button:hover {
+  text-decoration: underline;
+}
+
+.sessions-table .row-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  font: inherit;
+  font-weight: 600;
+  color: var(--text);
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.row-toggle .chevron {
+  flex: none;
+  color: var(--text-muted);
+  transition: transform 0.15s ease;
+}
+.row-toggle[aria-expanded="true"] .chevron {
+  transform: rotate(90deg);
+}
+.sub.mono {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+.session-detail > td {
+  padding: 0 0 var(--space-4) var(--space-5);
+  background: var(--bg-raised);
+}
+.trades-table th,
+.trades-table td {
+  padding-top: var(--space-2);
+  padding-bottom: var(--space-2);
+}
+.trades-table th:first-child,
+.trades-table td:first-child {
+  padding-left: var(--space-3);
+}
+.trades-table th:last-child,
+.trades-table td:last-child {
+  padding-right: var(--space-3);
+}
+.breakdowns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+  gap: var(--space-2) var(--space-6);
+}
+.breakdown-table caption {
+  padding-top: 0;
+}
+.breakdown-table tbody th {
+  font-size: var(--fs-md);
+  font-weight: 500;
+  color: var(--text);
+  white-space: normal;
+  padding-top: var(--space-2);
+  padding-bottom: var(--space-2);
+}
+.breakdown-table td {
+  padding-top: var(--space-2);
+  padding-bottom: var(--space-2);
+}
+
+/* ==========================================================================
+   Settings (styling only in this slice)
    ========================================================================== */
 
 .view-header {
@@ -875,12 +1075,6 @@ caption {
 .badge-success {
   color: var(--accent);
   border-color: var(--accent);
-}
-.day-ledger-card {
-  margin-top: var(--space-4);
-}
-.day-ledger-card table {
-  margin: 0;
 }
 .form-grid {
   display: grid;

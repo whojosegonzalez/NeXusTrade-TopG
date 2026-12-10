@@ -98,9 +98,18 @@ describe("demo mode makes no requests", () => {
     const controller = createDemoController({ seed: 7 });
     render(<DemoApp controller={controller} defaultTab="HISTORY" />);
     expect(screen.getByTestId("history-view")).toBeInTheDocument();
-    expect(
-      screen.queryByText("No historical trading sessions found in archive."),
-    ).not.toBeInTheDocument();
+    const rows = screen.getAllByTestId("session-row");
+    expect(rows).toHaveLength(controller.getHistory().length);
+    for (const row of rows) expect(row).toHaveTextContent(/demo-session-\d\d/);
+    // No Ledger / Archive switch: the archive is real data.
+    expect(screen.queryByRole("group", { name: "Session source" })).not.toBeInTheDocument();
+
+    // Expanded trades name their made-up tokens without linking them.
+    const traded = rows.find((row) => !/—/.test(row.children[2]!.textContent ?? ""))!;
+    fireEvent.click(within(traded).getByRole("button"));
+    expect(screen.getAllByTestId("trade-row").length).toBeGreaterThan(0);
+    expect(document.querySelectorAll("a").length).toBe(0);
+    expect(document.querySelector(".trades-table .token-name")).not.toBeNull();
     expect(network.urls()).toEqual([]);
   });
 });

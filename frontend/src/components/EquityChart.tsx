@@ -1,5 +1,3 @@
-import { useLayoutEffect, useState } from "react";
-
 import { buildEquityPoints, layoutEquity, type ChartFrame } from "../equity.js";
 import {
   direction,
@@ -9,6 +7,7 @@ import {
   formatSignedSol,
   shortenMint,
 } from "../format.js";
+import { useElementWidth } from "../hooks/useElementWidth.js";
 import type { SessionClosedTrade } from "../sessionTypes.js";
 
 const HEIGHT = 220;
@@ -69,7 +68,7 @@ function EquityPlot({
   readonly nowMs: number;
   readonly trades: readonly SessionClosedTrade[];
 }) {
-  const { width, ref } = useElementWidth();
+  const { width, ref } = useElementWidth(FALLBACK_WIDTH);
   const frame: ChartFrame = {
     width,
     height: HEIGHT,
@@ -135,29 +134,4 @@ function EquityPlot({
 
 function formatClock(ms: number): string {
   return new Date(ms).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-}
-
-/** Tracks an element's width so the SVG draws in real pixels; a fixed width without ResizeObserver. */
-function useElementWidth(): {
-  readonly width: number;
-  readonly ref: (element: HTMLDivElement | null) => void;
-} {
-  const [width, setWidth] = useState(FALLBACK_WIDTH);
-  const [element, setElement] = useState<HTMLDivElement | null>(null);
-
-  useLayoutEffect(() => {
-    if (!element || typeof ResizeObserver === "undefined") return;
-    const measure = (measured: number) => {
-      if (measured > 0) setWidth(Math.round(measured));
-    };
-    measure(element.getBoundingClientRect().width);
-    const observer = new ResizeObserver((entries) => {
-      const entry = entries[0];
-      if (entry) measure(entry.contentRect.width);
-    });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [element]);
-
-  return { width, ref: setElement };
 }

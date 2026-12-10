@@ -9,6 +9,7 @@ import type {
 
 import { TopBar, type DashboardTab } from "./components/TopBar.js";
 import { loadDashboardData, type DashboardData } from "./dashboardData.js";
+import { loadArchivedSessions } from "./historyArchive.js";
 import { useLiveSessionState } from "./hooks/useLiveSessionState.js";
 import { ActiveSessionView } from "./views/ActiveSessionView.js";
 import { HistoryView } from "./views/HistoryView.js";
@@ -72,7 +73,9 @@ export function App({ load = loadDashboardData, defaultTab = "ACTIVE_SESSION" }:
           />
         )}
 
-        {activeTab === "HISTORY" && <HistoryView sessions={liveState.historySessions} />}
+        {activeTab === "HISTORY" && (
+          <HistoryView sessions={liveState.historySessions} loadArchive={loadArchivedSessions} />
+        )}
 
         {activeTab === "ARCHIVE" &&
           (error ? (

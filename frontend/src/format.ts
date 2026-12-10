@@ -222,3 +222,15 @@ export function formatClockTime(timestampMs: number, nowMs: number): string {
   const year = at.getFullYear() === now.getFullYear() ? "" : `, ${at.getFullYear()}`;
   return `${MONTHS[at.getMonth()]} ${at.getDate()}${year}, ${hoursMinutes}`;
 }
+
+/** A local date: "Oct 13", or "Oct 13, 2025" in another year than `nowMs`. */
+export function formatDay(timestampMs: number, nowMs: number): string {
+  const at = new Date(timestampMs);
+  const year = at.getFullYear() === new Date(nowMs).getFullYear() ? "" : `, ${at.getFullYear()}`;
+  return `${MONTHS[at.getMonth()]} ${at.getDate()}${year}`;
+}
+
+/** A month heading: "October 2026". */
+export function formatMonth(year: number, month: number): string {
+  return new Date(year, month, 1).toLocaleDateString("en-US", { month: "long", year: "numeric" });
+}

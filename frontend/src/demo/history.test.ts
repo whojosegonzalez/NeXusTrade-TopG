@@ -51,7 +51,10 @@ describe("generated demo history", () => {
         trades.reduce((total, trade) => total + trade.finalPnlSol, 0),
         9,
       );
-      expect(session.winsCount + session.lossesCount + session.scratchesCount).toBe(trades.length);
+      // The ledger's rule: a win is any trade with P/L above zero, everything else a loss.
+      expect(session.winsCount).toBe(trades.filter((trade) => trade.finalPnlSol > 0).length);
+      expect(session.winsCount + session.lossesCount).toBe(trades.length);
+      expect(session.scratchesCount).toBe(0);
       for (const trade of trades) {
         const ratio = trade.exitPriceSol / trade.entryPriceSol;
         expect(trade.finalPnlSol).toBeCloseTo(trade.sizeSol * (ratio - 1), 12);

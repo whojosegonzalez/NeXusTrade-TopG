@@ -1,359 +1,743 @@
-import type { HistoricalSessionSummary } from "@nexustrade/shared";
+import type { HistoricalSessionSummary, HistoricalTrade } from "@nexustrade/shared";
+import { Fragment, useState, type ReactNode } from "react";
+
+import { HistoryEquityChart } from "../components/HistoryEquityChart.js";
+import { PnlCalendar } from "../components/PnlCalendar.js";
+import { TokenLink } from "../components/TokenLink.js";
+import {
+  direction,
+  exitReasonWords,
+  formatDay,
+  formatDurationShort,
+  formatNumber,
+  formatPriceSol,
+  formatSignedPct,
+  formatSignedSol,
+  sentenceCase,
+  shortenMint,
+} from "../format.js";
+import {
+  HISTORY_RANGES,
+  breakdown,
+  buildHistoryEquity,
+  dailyPnl,
+  finite,
+  givenBack,
+  sessionEndMs,
+  sessionFigures,
+  sessionStartMs,
+  sessionsInRange,
+  sessionsNewestFirst,
+  sessionsOnDay,
+  summarizeHistory,
+  tierBreakdown,
+  tierWords,
+  tradesOf,
+  dayBounds,
+  type BreakdownRow,
+  type HistoryRange,
+} from "../historyStats.js";
+
+const DASH = "—";
 
 export interface HistoryViewProps {
   readonly sessions?: readonly HistoricalSessionSummary[];
+  /** Loads the archived sessions. Without it there is no Ledger / Archive switch (demo mode). */
+  readonly loadArchive?: () => Promise<readonly HistoricalSessionSummary[]>;
+  /** The clock the 1W and 1M ranges count back from; defaults to now. */
+  readonly nowMs?: number;
 }
 
-interface DaySessionGroup {
-  readonly dateLabel: string;
-  readonly dateKey: string;
-  readonly sessions: HistoricalSessionSummary[];
-  readonly dayStartingCapital: number;
-  readonly dayEndingCapital: number;
-  readonly dayNetPnlSol: number;
-  readonly dayNetPnlPct: number;
-  readonly totalBuys: number;
-  readonly totalSells: number;
-  readonly totalWatched: number;
-  readonly totalMissed: number;
-}
+type Source = "LEDGER" | "ARCHIVE";
 
-function formatSessionDate(isoString: string): string {
-  try {
-    const d = new Date(isoString);
-    return d.toLocaleDateString("en-US", {
-      year: "numeric",
-      month: "long",
-      day: "numeric",
-      timeZone: "UTC",
-    });
-  } catch {
-    return isoString.slice(0, 10);
-  }
-}
+type ArchiveState =
+  | { readonly status: "idle" | "loading" }
+  | { readonly status: "loaded"; readonly sessions: readonly HistoricalSessionSummary[] }
+  | { readonly status: "failed"; readonly message: string };
 
-function formatTimeWindow(startedAt: string, endedAt: string): string {
-  try {
-    const d1 = new Date(startedAt);
-    const d2 = new Date(endedAt);
-    const t1 = d1.toLocaleTimeString("en-US", {
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-      timeZone: "UTC",
-    });
-    const t2 = d2.toLocaleTimeString("en-US", {
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-      timeZone: "UTC",
-    });
-    return `${t1} - ${t2} UTC`;
-  } catch {
-    return `${startedAt.slice(11, 16)} - ${endedAt.slice(11, 16)} UTC`;
-  }
-}
+export function HistoryView({ sessions = [], loadArchive, nowMs: fixedNowMs }: HistoryViewProps) {
+  const [source, setSource] = useState<Source>("LEDGER");
+  const [archive, setArchive] = useState<ArchiveState>({ status: "idle" });
+  const [range, setRange] = useState<HistoryRange>("ALL");
+  const [selectedDay, setSelectedDay] = useState<string>();
+  const nowMs = fixedNowMs ?? Date.now();
 
-function formatDuration(minutes: number): string {
-  const h = Math.floor(minutes / 60);
-  const m = minutes % 60;
-  if (h > 0) {
-    return `${h}h ${m.toString().padStart(2, "0")}m`;
-  }
-  return `${m}m`;
-}
+  const chooseSource = (next: Source) => {
+    setSource(next);
+    setSelectedDay(undefined);
+    if (
+      next === "ARCHIVE" &&
+      loadArchive &&
+      (archive.status === "idle" || archive.status === "failed")
+    ) {
+      setArchive({ status: "loading" });
+      loadArchive().then(
+        (loaded) => setArchive({ status: "loaded", sessions: loaded }),
+        (error: unknown) =>
+          setArchive({
+            status: "failed",
+            message: error instanceof Error ? error.message : String(error),
+          }),
+      );
+    }
+  };
 
-function groupSessionsByDate(
-  sessions: readonly HistoricalSessionSummary[],
-): readonly DaySessionGroup[] {
-  const map = new Map<string, HistoricalSessionSummary[]>();
-
-  for (const session of sessions) {
-    const dateKey = session.startedAt.slice(0, 10);
-    const existing = map.get(dateKey) ?? [];
-    existing.push(session);
-    map.set(dateKey, existing);
-  }
-
-  const groups: DaySessionGroup[] = [];
-  const sortedDateKeys = Array.from(map.keys()).sort().reverse();
-
-  for (const dateKey of sortedDateKeys) {
-    const daySessions = (map.get(dateKey) ?? []).slice().sort((a, b) => {
-      return new Date(a.startedAt).getTime() - new Date(b.startedAt).getTime();
-    });
-
-    if (daySessions.length === 0) continue;
-
-    const firstSession = daySessions[0]!;
-    const lastSession = daySessions[daySessions.length - 1]!;
-    const dayStartingCapital = firstSession.startingCapitalSol;
-    const dayEndingCapital = lastSession.endingCapitalSol;
-    const dayNetPnlSol = daySessions.reduce((acc, s) => acc + s.netPnlSol, 0);
-    const dayNetPnlPct = dayStartingCapital > 0 ? (dayNetPnlSol / dayStartingCapital) * 100 : 0;
-    const totalBuys = daySessions.reduce((acc, s) => acc + (s.buysCount ?? s.totalTrades), 0);
-    const totalSells = daySessions.reduce((acc, s) => acc + (s.sellsCount ?? s.totalTrades), 0);
-    const totalWatched = daySessions.reduce((acc, s) => acc + (s.coinsWatchedCount ?? 0), 0);
-    const totalMissed = daySessions.reduce((acc, s) => acc + (s.missedOpportunitiesCount ?? 0), 0);
-
-    groups.push({
-      dateLabel: formatSessionDate(firstSession.startedAt),
-      dateKey,
-      sessions: daySessions,
-      dayStartingCapital,
-      dayEndingCapital,
-      dayNetPnlSol,
-      dayNetPnlPct,
-      totalBuys,
-      totalSells,
-      totalWatched,
-      totalMissed,
-    });
-  }
-
-  return groups;
-}
-
-export function HistoryView({ sessions = [] }: HistoryViewProps) {
-  if (sessions.length === 0) {
-    return (
-      <div className="view-container" data-testid="history-view">
-        <div className="view-header">
-          <h1>Past Sessions & Daily Performance Ledger</h1>
-          <p className="subtitle">
-            Audit daily operational track records, portfolio capital progression, and macro
-            discovery flow without noise.
-          </p>
-        </div>
-        <div className="empty-card">
-          <p>No historical trading sessions found in archive.</p>
-          <p className="hint">
-            Completed sessions recorded by the daemon will automatically populate here.
-          </p>
-        </div>
-      </div>
-    );
-  }
-
-  const dateGroups = groupSessionsByDate(sessions);
-
-  // Aggregate high-level stats across all sessions
-  const totalSessions = sessions.length;
-  const totalTrades = sessions.reduce((acc, s) => acc + s.totalTrades, 0);
-  const totalWins = sessions.reduce((acc, s) => acc + s.winsCount, 0);
-  const totalLosses = sessions.reduce((acc, s) => acc + s.lossesCount, 0);
-  const totalScratches = sessions.reduce((acc, s) => acc + s.scratchesCount, 0);
-  const totalNetPnlSol = sessions.reduce((acc, s) => acc + s.netPnlSol, 0);
-  const overallWinRate = totalTrades > 0 ? (totalWins / totalTrades) * 100 : 0;
-  const isCumulativePositive = totalNetPnlSol >= 0;
-
-  const totalBuysAll = sessions.reduce((acc, s) => acc + (s.buysCount ?? s.totalTrades), 0);
-  const totalSellsAll = sessions.reduce((acc, s) => acc + (s.sellsCount ?? s.totalTrades), 0);
-  const totalWatchedAll = sessions.reduce((acc, s) => acc + (s.coinsWatchedCount ?? 0), 0);
-  const totalMissedAll = sessions.reduce((acc, s) => acc + (s.missedOpportunitiesCount ?? 0), 0);
+  const active: readonly HistoricalSessionSummary[] =
+    source === "LEDGER" ? sessions : archive.status === "loaded" ? archive.sessions : [];
+  const inRange = sessionsInRange(active, range, nowMs);
+  const rangeWords = HISTORY_RANGES.find((option) => option.id === range)!.words;
 
   return (
-    <div className="view-container" data-testid="history-view">
-      <div className="view-header">
-        <h1>Past Sessions & Daily Performance Ledger</h1>
-        <p className="subtitle">
-          Audit daily operational track records, portfolio capital progression, and macro discovery
-          flow without noise.
-        </p>
+    <div className="view history" data-testid="history-view">
+      <div className="view-head">
+        <h1>History</h1>
+        <div className="view-controls">
+          {loadArchive && (
+            <Segmented
+              label="Session source"
+              value={source}
+              options={[
+                { id: "LEDGER", label: "Ledger" },
+                { id: "ARCHIVE", label: "Archive" },
+              ]}
+              onChange={chooseSource}
+            />
+          )}
+          <Segmented
+            label="Range"
+            value={range}
+            options={HISTORY_RANGES}
+            onChange={(next) => {
+              setRange(next);
+              setSelectedDay(undefined);
+            }}
+          />
+        </div>
       </div>
 
-      {/* 1. High-Level Executive Summary Cards */}
-      <section className="dashboard-section" aria-label="Cumulative Stats">
-        <h2>Executive Portfolio Overview</h2>
-        <div className="telemetry-grid">
-          <div
-            className={`stat-card main-pnl ${isCumulativePositive ? "pnl-card-pos" : "pnl-card-neg"}`}
-          >
-            <span className="stat-label">Cumulative Net P/L</span>
-            <span className="stat-value big">
-              {isCumulativePositive ? "+" : ""}
-              {totalNetPnlSol.toFixed(4)} SOL
-            </span>
-            <span className="stat-sub">
-              {totalSessions} session{totalSessions > 1 ? "s" : ""} across {dateGroups.length}{" "}
-              trading day{dateGroups.length > 1 ? "s" : ""}
-            </span>
-          </div>
-
-          <div className="stat-card">
-            <span className="stat-label">Win Rate & Execution</span>
-            <span className="stat-value text-green">{overallWinRate.toFixed(1)}%</span>
-            <span className="stat-sub">
-              {totalWins}W / {totalLosses}L / {totalScratches}S ({totalTrades} closed trades)
-            </span>
-          </div>
-
-          <div className="stat-card">
-            <span className="stat-label">Discovery & Filter Efficiency</span>
-            <span className="stat-value">{totalWatchedAll}</span>
-            <span className="stat-sub">
-              {totalWatchedAll} candidates watched · {totalMissedAll} missed opportunities
-            </span>
-          </div>
-
-          <div className="stat-card">
-            <span className="stat-label">Total Execution Orders</span>
-            <span className="stat-value">
-              {totalBuysAll} / {totalSellsAll}
-            </span>
-            <span className="stat-sub">Buys / Sells filled</span>
-          </div>
+      {source === "ARCHIVE" && archive.status === "loading" ? (
+        <p className="empty-line">Loading the archive…</p>
+      ) : source === "ARCHIVE" && archive.status === "failed" ? (
+        <div className="empty-line">
+          <p>Couldn&apos;t load the archive. {archive.message}</p>
+          <button type="button" className="btn btn-sm" onClick={() => chooseSource("ARCHIVE")}>
+            Try again
+          </button>
         </div>
+      ) : active.length === 0 ? (
+        <p className="empty-line">
+          {source === "ARCHIVE" ? "The archive has no sessions." : "No past sessions yet."}
+        </p>
+      ) : inRange.length === 0 ? (
+        <p className="empty-line">
+          No sessions ended in {rangeWords}. <LastSessionNote sessions={active} nowMs={nowMs} />
+        </p>
+      ) : (
+        <HistoryBody
+          sessions={inRange}
+          selectedDay={selectedDay}
+          onSelectDay={setSelectedDay}
+          nowMs={nowMs}
+        />
+      )}
+    </div>
+  );
+}
+
+function LastSessionNote({
+  sessions,
+  nowMs,
+}: {
+  readonly sessions: readonly HistoricalSessionSummary[];
+  readonly nowMs: number;
+}) {
+  const ends = sessions.map(sessionEndMs).filter(finite);
+  if (ends.length === 0) return null;
+  return <>The last one ended {formatDay(Math.max(...ends), nowMs)}.</>;
+}
+
+function Segmented<T extends string>({
+  label,
+  value,
+  options,
+  onChange,
+}: {
+  readonly label: string;
+  readonly value: T;
+  readonly options: readonly { readonly id: T; readonly label: string }[];
+  readonly onChange: (value: T) => void;
+}) {
+  return (
+    <div className="range" role="group" aria-label={label}>
+      {options.map((option) => (
+        <button
+          key={option.id}
+          type="button"
+          className="range-option"
+          aria-pressed={value === option.id}
+          onClick={() => onChange(option.id)}
+        >
+          {option.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function HistoryBody({
+  sessions,
+  selectedDay,
+  onSelectDay,
+  nowMs,
+}: {
+  readonly sessions: readonly HistoricalSessionSummary[];
+  readonly selectedDay: string | undefined;
+  readonly onSelectDay: (key: string | undefined) => void;
+  readonly nowMs: number;
+}) {
+  const summary = summarizeHistory(sessions);
+  const equity = buildHistoryEquity(sessions);
+  const days = dailyPnl(sessions);
+  const day = selectedDay !== undefined && days.has(selectedDay) ? selectedDay : undefined;
+  const listed = sessionsNewestFirst(day ? sessionsOnDay(sessions, day) : sessions);
+  const trades = sessions.flatMap((session) => tradesOf(session) ?? []);
+  const starts = sessions.map(sessionStartMs).filter(finite);
+  const ends = sessions.map(sessionEndMs).filter(finite);
+
+  return (
+    <>
+      <p className="meta view-scope">
+        {sessions.length} {sessions.length === 1 ? "session" : "sessions"}
+        {starts.length > 0 && ends.length > 0
+          ? `, ${formatDay(Math.min(...starts), nowMs)} – ${formatDay(Math.max(...ends), nowMs)}`
+          : ""}
+      </p>
+      <HeadlineFigures summary={summary} />
+
+      <section className="block" aria-labelledby="history-equity-heading">
+        <div className="block-head">
+          <h2 id="history-equity-heading">Cumulative equity</h2>
+        </div>
+        <HistoryEquityChart equity={equity} sessionCount={sessions.length} nowMs={nowMs} />
       </section>
 
-      {/* 2. Date-Grouped Performance Sections */}
-      <section className="dashboard-section" aria-label="Daily Performance Ledger">
-        <h2>Daily Performance Ledger</h2>
-        <div className="daily-ledger-container">
-          {dateGroups.map((group) => {
-            const isDayPos = group.dayNetPnlSol >= 0;
-            return (
-              <div
-                key={group.dateKey}
-                className="day-ledger-card"
-                data-testid={`day-section-${group.dateKey}`}
-                style={{
-                  marginBottom: "24px",
-                  background: "var(--card-bg, #1a1a24)",
-                  border: "1px solid var(--border-color, #2a2a38)",
-                  borderRadius: "8px",
-                  overflow: "hidden",
-                }}
-              >
-                {/* Date Section Summary Bar */}
-                <div
-                  className="day-summary-bar"
-                  style={{
-                    display: "flex",
-                    flexWrap: "wrap",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    padding: "14px 20px",
-                    background: "var(--header-bg, #222230)",
-                    borderBottom: "1px solid var(--border-color, #2a2a38)",
-                  }}
+      <section className="block" aria-labelledby="history-calendar-heading">
+        <div className="block-head">
+          <h2 id="history-calendar-heading">Daily P/L</h2>
+          <span className="meta">Select a day to list its sessions</span>
+        </div>
+        <PnlCalendar days={days} selectedDay={day} onSelectDay={onSelectDay} nowMs={nowMs} />
+      </section>
+
+      <section className="block" aria-labelledby="history-sessions-heading">
+        <div className="block-head">
+          <h2 id="history-sessions-heading">Sessions</h2>
+          <span className="meta" data-testid="session-count">
+            {day ? (
+              <>
+                {listed.length} on {formatDay(dayBounds(day).start, nowMs)} ·{" "}
+                <button
+                  type="button"
+                  className="link-button"
+                  onClick={() => onSelectDay(undefined)}
                 >
-                  <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-                    <span style={{ fontSize: "1.1rem", fontWeight: 700 }}>
-                      📅 {group.dateLabel}
-                    </span>
-                    <span
-                      className="badge"
-                      style={{
-                        fontSize: "0.8rem",
-                        padding: "2px 8px",
-                        background: "rgba(255,255,255,0.1)",
-                        borderRadius: "4px",
-                      }}
-                    >
-                      {group.sessions.length} Session{group.sessions.length > 1 ? "s" : ""} Ran
-                    </span>
-                  </div>
+                  Show all {sessions.length}
+                </button>
+              </>
+            ) : (
+              `${sessions.length} ${sessions.length === 1 ? "session" : "sessions"}`
+            )}
+          </span>
+        </div>
+        <SessionsTable sessions={listed} nowMs={nowMs} />
+      </section>
 
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: "24px",
-                      fontSize: "0.95rem",
-                    }}
-                  >
-                    <div>
-                      <span style={{ color: "var(--text-muted, #888)", marginRight: "6px" }}>
-                        Day Capital:
-                      </span>
-                      <strong>
-                        {group.dayStartingCapital.toFixed(4)} → {group.dayEndingCapital.toFixed(4)}{" "}
-                        SOL
-                      </strong>
-                    </div>
+      <section className="block" aria-labelledby="history-breakdown-heading">
+        <div className="block-head">
+          <h2 id="history-breakdown-heading">Breakdown</h2>
+          <span className="meta">
+            {trades.length} {trades.length === 1 ? "trade" : "trades"}
+          </span>
+        </div>
+        {trades.length === 0 ? (
+          <p className="empty-line">No trades in this range.</p>
+        ) : (
+          <div className="breakdowns">
+            <BreakdownTable
+              title="By exit reason"
+              keyHeading="Exit reason"
+              rows={breakdown(trades, (trade) => trade.exitReason)}
+              labelOf={(key) => (key ? exitReasonWords(key) : "Not recorded")}
+            />
+            <BreakdownTable
+              title="By final tier"
+              keyHeading="Final tier"
+              rows={tierBreakdown(trades)}
+              labelOf={(key) => tierWords(key) ?? (key ? sentenceCase(key) : "Not recorded")}
+            />
+          </div>
+        )}
+      </section>
+    </>
+  );
+}
 
-                    <div>
-                      <span style={{ color: "var(--text-muted, #888)", marginRight: "6px" }}>
-                        Cumulative Day P/L:
-                      </span>
-                      <strong className={isDayPos ? "text-green" : "text-red"}>
-                        {isDayPos ? "+" : ""}
-                        {group.dayNetPnlSol.toFixed(4)} SOL ({isDayPos ? "+" : ""}
-                        {group.dayNetPnlPct.toFixed(2)}%)
-                      </strong>
-                    </div>
-                  </div>
-                </div>
+function Figure({
+  label,
+  value,
+  tone,
+  sub,
+  title,
+}: {
+  readonly label: string;
+  readonly value: ReactNode;
+  readonly tone?: string | undefined;
+  readonly sub?: ReactNode;
+  readonly title?: string | undefined;
+}) {
+  return (
+    <div className="figure" title={title}>
+      <dt>{label}</dt>
+      <dd className={tone}>{value}</dd>
+      {sub !== undefined && <dd className="figure-sub">{sub}</dd>}
+    </div>
+  );
+}
 
-                {/* Executive Sessions Table (Zero Coin Clutter) */}
-                <div className="table-responsive">
-                  <table className="history-table" style={{ width: "100%", margin: 0 }}>
-                    <thead>
-                      <tr>
-                        <th>Time Window</th>
-                        <th>Duration</th>
-                        <th>Buys / Sells</th>
-                        <th>Coins Watched</th>
-                        <th>Missed Opportunities</th>
-                        <th>Session P/L</th>
-                        <th>Capital Delta</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {group.sessions.map((s) => {
-                        const isPos = s.netPnlSol >= 0;
-                        return (
-                          <tr
-                            key={s.sessionId}
-                            className="session-summary-row"
-                            data-testid={`session-row-${s.sessionId}`}
-                          >
-                            <td>
-                              <strong>{formatTimeWindow(s.startedAt, s.endedAt)}</strong>
-                              <div
-                                style={{ fontSize: "0.75rem", color: "var(--text-muted, #888)" }}
-                              >
-                                <code>{s.sessionId}</code>
-                              </div>
-                            </td>
-                            <td>{formatDuration(s.durationMinutes)}</td>
-                            <td>
-                              {s.buysCount ?? s.totalTrades} / {s.sellsCount ?? s.totalTrades}
-                            </td>
-                            <td>{s.coinsWatchedCount ?? 0} candidates</td>
-                            <td>
-                              <span
-                                style={{
-                                  color:
-                                    (s.missedOpportunitiesCount ?? 0) > 0
-                                      ? "var(--color-warning, #f59e0b)"
-                                      : "inherit",
-                                }}
-                              >
-                                {s.missedOpportunitiesCount ?? 0} missed
-                              </span>
-                            </td>
-                            <td className={isPos ? "text-green font-bold" : "text-red font-bold"}>
-                              {isPos ? "+" : ""}
-                              {s.netPnlSol.toFixed(4)} SOL ({isPos ? "+" : ""}
-                              {s.netPnlPct.toFixed(2)}%)
-                            </td>
-                            <td>
-                              {s.startingCapitalSol.toFixed(4)} → {s.endingCapitalSol.toFixed(4)}{" "}
-                              SOL
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
+function plural(count: number, one: string, many: string): string {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+function tradeName(trade: HistoricalTrade): string {
+  if (typeof trade.symbol === "string" && trade.symbol) return trade.symbol;
+  return typeof trade.mintAddress === "string" ? shortenMint(trade.mintAddress) : DASH;
+}
+
+function solText(value: number | undefined): string {
+  return value === undefined ? DASH : `${formatSignedSol(value)} SOL`;
+}
+
+function HeadlineFigures({ summary }: { readonly summary: ReturnType<typeof summarizeHistory> }) {
+  const {
+    netPnlSol,
+    netPnlPct,
+    tradeCount,
+    wins,
+    losses,
+    winRatePct,
+    averageWin,
+    averageLoss,
+    bestTrade,
+    worstTrade,
+    worstDrawdown,
+  } = summary;
+  const traded = tradeCount !== undefined && tradeCount > 0;
+  const tradeSub = (trade: HistoricalTrade | undefined) =>
+    trade
+      ? `${tradeName(trade)}${finite(trade.finalPnlBps) ? ` · ${formatSignedPct(trade.finalPnlBps / 100)}` : ""}`
+      : undefined;
+
+  return (
+    <section aria-label="Headline figures">
+      <dl className="figures history-figures">
+        <Figure
+          label="Net P/L"
+          value={solText(netPnlSol)}
+          tone={netPnlSol === undefined ? undefined : direction(netPnlSol)}
+          sub={netPnlPct === undefined ? undefined : `${formatSignedPct(netPnlPct)} compounded`}
+          title="Each session's return compounded; a wallet reset doesn't count as a loss"
+        />
+        <Figure
+          label="Win rate"
+          value={winRatePct === undefined ? DASH : `${winRatePct.toFixed(1)}%`}
+          sub={
+            wins + losses > 0
+              ? `${plural(wins, "win", "wins")} · ${plural(losses, "loss", "losses")}`
+              : "No trades"
+          }
+          title="A trade wins when its P/L is above zero, as the ledger counts it"
+        />
+        <Figure
+          label="Trades"
+          value={traded ? String(tradeCount) : DASH}
+          sub={`in ${plural(summary.sessionCount, "session", "sessions")}`}
+        />
+        <Figure
+          label="Average win"
+          value={solText(averageWin?.sol)}
+          tone={averageWin ? direction(averageWin.sol) : undefined}
+          sub={averageWin?.pct === undefined ? undefined : formatSignedPct(averageWin.pct)}
+        />
+        <Figure
+          label="Average loss"
+          value={solText(averageLoss?.sol)}
+          tone={averageLoss ? direction(averageLoss.sol) : undefined}
+          sub={averageLoss?.pct === undefined ? undefined : formatSignedPct(averageLoss.pct)}
+        />
+        <Figure
+          label="Best trade"
+          value={solText(bestTrade?.finalPnlSol)}
+          tone={bestTrade ? direction(bestTrade.finalPnlSol) : undefined}
+          sub={tradeSub(bestTrade)}
+        />
+        <Figure
+          label="Worst trade"
+          value={solText(worstTrade?.finalPnlSol)}
+          tone={worstTrade ? direction(worstTrade.finalPnlSol) : undefined}
+          sub={tradeSub(worstTrade)}
+        />
+        <Figure
+          label="Worst drawdown"
+          value={worstDrawdown === undefined ? DASH : formatSignedPct(worstDrawdown.pct)}
+          tone={worstDrawdown && worstDrawdown.pct < 0 ? "loss" : undefined}
+          sub={
+            worstDrawdown === undefined
+              ? undefined
+              : worstDrawdown.sol < 0
+                ? `${formatSignedSol(worstDrawdown.sol)} SOL from ${formatNumber(worstDrawdown.peakSol, 4)}`
+                : "Never below a peak"
+          }
+          title="Largest fall from a running peak of equity, trade by trade; a wallet reset starts a new peak"
+        />
+      </dl>
+    </section>
+  );
+}
+
+function formatStarted(ms: number, nowMs: number): string {
+  const at = new Date(ms);
+  const two = (value: number) => String(value).padStart(2, "0");
+  return `${formatDay(ms, nowMs)}, ${two(at.getHours())}:${two(at.getMinutes())}`;
+}
+
+function sessionKey(session: HistoricalSessionSummary, index: number): string {
+  return `${String(session.sessionId)}-${String(session.startedAt)}-${index}`;
+}
+
+function SessionsTable({
+  sessions,
+  nowMs,
+}: {
+  readonly sessions: readonly HistoricalSessionSummary[];
+  readonly nowMs: number;
+}) {
+  const [open, setOpen] = useState<ReadonlySet<string>>(() => new Set());
+  const toggle = (key: string) =>
+    setOpen((current) => {
+      const next = new Set(current);
+      if (!next.delete(key)) next.add(key);
+      return next;
+    });
+
+  return (
+    <div
+      className="table-scroll"
+      role="region"
+      aria-label="Sessions; scroll horizontally for all columns"
+      tabIndex={0}
+    >
+      <table className="sessions-table">
+        <thead>
+          <tr>
+            <th scope="col">Started</th>
+            <th scope="col" className="num">
+              Duration
+            </th>
+            <th scope="col" className="num">
+              Trades
+            </th>
+            <th scope="col" className="num">
+              Win rate
+            </th>
+            <th scope="col" className="num">
+              P/L
+            </th>
+            <th scope="col" className="num">
+              Capital
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {sessions.map((session, index) => {
+            const key = sessionKey(session, index);
+            return (
+              <SessionRows
+                key={key}
+                id={`session-trades-${index}`}
+                session={session}
+                expanded={open.has(key)}
+                onToggle={() => toggle(key)}
+                nowMs={nowMs}
+              />
             );
           })}
-        </div>
-      </section>
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function SessionRows({
+  id,
+  session,
+  expanded,
+  onToggle,
+  nowMs,
+}: {
+  readonly id: string;
+  readonly session: HistoricalSessionSummary;
+  readonly expanded: boolean;
+  readonly onToggle: () => void;
+  readonly nowMs: number;
+}) {
+  const figures = sessionFigures(session);
+  const started = sessionStartMs(session);
+  const noTrades = figures.tradeCount === 0;
+  const showPnl = figures.netPnlSol !== undefined && !(noTrades && figures.netPnlSol === 0);
+  const capital = (value: number | undefined) =>
+    value === undefined ? DASH : formatNumber(value, 4);
+
+  return (
+    <Fragment>
+      <tr className="session-row" data-testid="session-row">
+        <td>
+          <button
+            type="button"
+            className="row-toggle"
+            aria-expanded={expanded}
+            aria-controls={id}
+            onClick={onToggle}
+          >
+            <svg className="chevron" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+              <path d="M4 2.5 7.5 6 4 9.5" fill="none" stroke="currentColor" strokeWidth="1.6" />
+            </svg>
+            <span className="sr-only">Trades of the session started </span>
+            {started === undefined ? DASH : formatStarted(started, nowMs)}
+          </button>
+          {typeof session.sessionId === "string" && (
+            <span className="sub mono">{session.sessionId}</span>
+          )}
+        </td>
+        <td className="num">
+          {figures.durationSeconds === undefined
+            ? DASH
+            : formatDurationShort(figures.durationSeconds)}
+        </td>
+        <td className="num">{figures.tradeCount ? figures.tradeCount : DASH}</td>
+        <td
+          className="num"
+          title={
+            figures.wins !== undefined && figures.losses !== undefined && !noTrades
+              ? `${plural(figures.wins, "win", "wins")}, ${plural(figures.losses, "loss", "losses")}`
+              : undefined
+          }
+        >
+          {figures.winRatePct === undefined ? DASH : `${figures.winRatePct.toFixed(1)}%`}
+        </td>
+        <td className="num">
+          {showPnl ? (
+            <>
+              <span className={direction(figures.netPnlSol!)}>{solText(figures.netPnlSol)}</span>
+              {figures.netPnlPct !== undefined && (
+                <span className={`sub ${direction(figures.netPnlSol!)}`}>
+                  {formatSignedPct(figures.netPnlPct)}
+                </span>
+              )}
+            </>
+          ) : (
+            DASH
+          )}
+        </td>
+        <td className="num">
+          {capital(figures.startSol)} → {capital(figures.endSol)}
+        </td>
+      </tr>
+      {expanded && (
+        <tr className="session-detail" id={id}>
+          <td colSpan={6}>
+            <SessionTrades session={session} tradeCount={figures.tradeCount} nowMs={nowMs} />
+          </td>
+        </tr>
+      )}
+    </Fragment>
+  );
+}
+
+function SessionTrades({
+  session,
+  tradeCount,
+  nowMs,
+}: {
+  readonly session: HistoricalSessionSummary;
+  readonly tradeCount: number | undefined;
+  readonly nowMs: number;
+}) {
+  const trades = tradesOf(session);
+  if (!trades) {
+    return (
+      <p className="empty-line">
+        {tradeCount
+          ? `This ledger entry records ${plural(tradeCount, "trade", "trades")} but not their details.`
+          : "This ledger entry doesn't record its trades."}
+      </p>
+    );
+  }
+  if (trades.length === 0) return <p className="empty-line">No trades in this session.</p>;
+  const ordered = [...trades].sort(
+    (left, right) => (Date.parse(left.exitedAt) || 0) - (Date.parse(right.exitedAt) || 0),
+  );
+
+  return (
+    <table className="trades-table">
+      <caption className="sr-only">Trades of {String(session.sessionId)}</caption>
+      <thead>
+        <tr>
+          <th scope="col">Token</th>
+          <th scope="col" className="num">
+            Entry → exit
+          </th>
+          <th scope="col">Exit reason</th>
+          <th scope="col" className="num">
+            Held
+          </th>
+          <th scope="col" className="num">
+            P/L
+          </th>
+          <th scope="col" className="num">
+            Given back
+          </th>
+        </tr>
+      </thead>
+      <tbody>
+        {ordered.map((trade, index) => (
+          <TradeRow key={`${String(trade.tradeId)}-${index}`} trade={trade} nowMs={nowMs} />
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function priceText(value: unknown) {
+  return finite(value) ? formatPriceSol(value) : { display: DASH, full: "not recorded" };
+}
+
+function TradeRow({ trade, nowMs }: { readonly trade: HistoricalTrade; readonly nowMs: number }) {
+  const entry = priceText(trade.entryPriceSol);
+  const exit = priceText(trade.exitPriceSol);
+  const exitedAt = Date.parse(trade.exitedAt);
+  const tier =
+    typeof trade.finalTier === "string"
+      ? (tierWords(trade.finalTier) ?? sentenceCase(trade.finalTier))
+      : undefined;
+  const back = givenBack(trade);
+  const pnl = finite(trade.finalPnlSol) ? trade.finalPnlSol : undefined;
+
+  return (
+    <tr data-testid="trade-row">
+      <td>
+        {typeof trade.mintAddress === "string" && trade.mintAddress ? (
+          <TokenLink mintAddress={trade.mintAddress} symbol={trade.symbol || undefined} />
+        ) : (
+          <span className="token-name">{tradeName(trade)}</span>
+        )}
+        <span className="sub">
+          {Number.isFinite(exitedAt) ? `Closed ${formatStarted(exitedAt, nowMs)}` : DASH}
+        </span>
+      </td>
+      <td className="num" title={`Entry ${entry.full} SOL, exit ${exit.full} SOL`}>
+        {entry.display} → {exit.display}
+      </td>
+      <td>
+        {typeof trade.exitReason === "string" && trade.exitReason
+          ? exitReasonWords(trade.exitReason)
+          : DASH}
+        <span className="sub">{tier ? `Final tier: ${tier}` : DASH}</span>
+      </td>
+      <td className="num">
+        {finite(trade.holdDurationSeconds) ? formatDurationShort(trade.holdDurationSeconds) : DASH}
+      </td>
+      <td className="num">
+        {pnl === undefined ? (
+          DASH
+        ) : (
+          <>
+            <span className={direction(pnl)}>{solText(pnl)}</span>
+            {finite(trade.finalPnlBps) && (
+              <span className={`sub ${direction(pnl)}`}>
+                {formatSignedPct(trade.finalPnlBps / 100)}
+              </span>
+            )}
+          </>
+        )}
+      </td>
+      <td
+        className="num"
+        title={
+          back
+            ? `Peak ${formatSignedPct(trade.peakGainBps / 100)}, exit ${formatSignedPct(trade.finalPnlBps / 100)}`
+            : finite(trade.peakGainBps)
+              ? "Never above its entry price"
+              : "Peak not recorded"
+        }
+      >
+        {back ? (
+          <>
+            {back.points.toFixed(2)} pts
+            {back.sol !== undefined && <span className="sub">{formatNumber(back.sol, 4)} SOL</span>}
+          </>
+        ) : (
+          DASH
+        )}
+      </td>
+    </tr>
+  );
+}
+
+function BreakdownTable({
+  title,
+  keyHeading,
+  rows,
+  labelOf,
+}: {
+  readonly title: string;
+  readonly keyHeading: string;
+  readonly rows: readonly BreakdownRow[];
+  readonly labelOf: (key: string) => string;
+}) {
+  return (
+    <div
+      className="table-scroll"
+      role="region"
+      aria-label={`${title}; scroll horizontally for all columns`}
+      tabIndex={0}
+    >
+      <table className="breakdown-table">
+        <caption>{title}</caption>
+        <thead>
+          <tr>
+            <th scope="col">{keyHeading}</th>
+            <th scope="col" className="num">
+              Trades
+            </th>
+            <th scope="col" className="num">
+              Win rate
+            </th>
+            <th scope="col" className="num">
+              P/L
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row) => (
+            <tr key={row.key} data-testid="breakdown-row">
+              <th scope="row">{labelOf(row.key)}</th>
+              <td className="num">{row.trades}</td>
+              <td className="num">{row.winRatePct.toFixed(1)}%</td>
+              <td className={`num ${direction(row.pnlSol)}`}>{solText(row.pnlSol)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }
