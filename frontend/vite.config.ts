@@ -298,6 +298,7 @@ export function nexusDevApiPlugin(options?: NexusDevApiPluginOptions): Plugin {
                 openPositionCount: openPositions.length,
                 maxConcurrentPositions: raw.maxOpenPositions || 5,
                 closedTradesCount: closedTrades.length,
+                closedTrades,
                 winsCount: wins,
                 lossesCount: losses,
                 scratchesCount: scratches,

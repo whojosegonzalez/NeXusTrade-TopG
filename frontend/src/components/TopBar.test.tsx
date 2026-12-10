@@ -1,0 +1,132 @@
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import type { ActiveSessionTelemetry } from "@nexustrade/shared";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { EMERGENCY_STOP_CONFIRMATION, TopBar, isSessionRunning } from "./TopBar.js";
+
+const session: ActiveSessionTelemetry = {
+  sessionId: "session-test-01",
+  status: "RUNNING",
+  startedAtMs: 1_000_000,
+  durationHours: 4,
+  elapsedSeconds: 3_900,
+  initialPortfolioSol: 10,
+  currentPortfolioSol: 10,
+  realizedPnlSol: 0,
+  unrealizedPnlSol: 0,
+  netSessionPnlSol: 0,
+  netSessionPnlPct: 0,
+  openPositionCount: 0,
+  maxConcurrentPositions: 3,
+  closedTradesCount: 0,
+  winsCount: 0,
+  lossesCount: 0,
+  scratchesCount: 0,
+  openPositions: [],
+  watchlist: [],
+  recentActivityLogs: [],
+};
+
+function withStatus(status: string): ActiveSessionTelemetry {
+  // The dev API passes the daemon's status through, which can be outside the enum ("STOPPED").
+  return { ...session, status: status as ActiveSessionTelemetry["status"] };
+}
+
+describe("TopBar", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("shows the renamed tabs in order and keeps their ids", () => {
+    const onSelectTab = vi.fn();
+    render(<TopBar activeTab="HISTORY" onSelectTab={onSelectTab} />);
+
+    const nav = screen.getByRole("navigation", { name: "Main Navigation" });
+    const tabs = within(nav).getAllByRole("button");
+    expect(tabs.map((tab) => tab.textContent)).toEqual([
+      "Overview",
+      "History",
+      "Settings",
+      "Research",
+    ]);
+    expect(within(nav).getByRole("button", { name: "History" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+
+    tabs.forEach((tab) => fireEvent.click(tab));
+    expect(onSelectTab.mock.calls.map(([id]) => id)).toEqual([
+      "ACTIVE_SESSION",
+      "HISTORY",
+      "SETTINGS",
+      "ARCHIVE",
+    ]);
+  });
+
+  it("shows the Paper badge and the session status with elapsed of planned", () => {
+    const { rerender } = render(<TopBar activeTab="ACTIVE_SESSION" onSelectTab={vi.fn()} />);
+    expect(screen.getByText("Paper")).toBeDefined();
+    expect(screen.getByText("No session")).toBeDefined();
+
+    rerender(<TopBar activeTab="ACTIVE_SESSION" onSelectTab={vi.fn()} session={session} />);
+    expect(screen.getByText("Running")).toBeDefined();
+    expect(screen.getByText("1h 5m of 4h")).toBeDefined();
+
+    rerender(
+      <TopBar
+        activeTab="ACTIVE_SESSION"
+        onSelectTab={vi.fn()}
+        session={{ ...withStatus("STOPPED"), elapsedSeconds: 4_620, durationHours: 24 }}
+      />,
+    );
+    expect(screen.getByText("Stopped")).toBeDefined();
+    expect(screen.getByText("1h 17m of 24h")).toBeDefined();
+  });
+
+  it.each(["RUNNING", "PAUSED", "EXITING"])("offers Emergency stop while %s", (status) => {
+    render(
+      <TopBar activeTab="ACTIVE_SESSION" onSelectTab={vi.fn()} session={withStatus(status)} />,
+    );
+    expect(screen.getByRole("button", { name: "Emergency stop" })).toBeDefined();
+    expect(isSessionRunning(withStatus(status))).toBe(true);
+  });
+
+  it.each(["IDLE", "COMPLETED", "HALTED", "STOPPED"])("hides Emergency stop when %s", (status) => {
+    render(
+      <TopBar activeTab="ACTIVE_SESSION" onSelectTab={vi.fn()} session={withStatus(status)} />,
+    );
+    expect(screen.queryByRole("button", { name: "Emergency stop" })).toBeNull();
+    expect(isSessionRunning(withStatus(status))).toBe(false);
+  });
+
+  it("hides Emergency stop with no session", () => {
+    render(<TopBar activeTab="ACTIVE_SESSION" onSelectTab={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: "Emergency stop" })).toBeNull();
+  });
+
+  it("asks for confirmation, then sends EMERGENCY_STOP", () => {
+    const onSendCommand = vi.fn();
+    const confirm = vi
+      .spyOn(window, "confirm")
+      .mockReturnValueOnce(false)
+      .mockReturnValueOnce(true);
+    render(
+      <TopBar
+        activeTab="ACTIVE_SESSION"
+        onSelectTab={vi.fn()}
+        session={session}
+        onSendCommand={onSendCommand}
+      />,
+    );
+    const stop = screen.getByRole("button", { name: "Emergency stop" });
+
+    fireEvent.click(stop);
+    expect(confirm).toHaveBeenCalledWith(EMERGENCY_STOP_CONFIRMATION);
+    expect(onSendCommand).not.toHaveBeenCalled();
+
+    fireEvent.click(stop);
+    expect(onSendCommand).toHaveBeenCalledTimes(1);
+    expect(onSendCommand).toHaveBeenCalledWith("EMERGENCY_STOP");
+  });
+});

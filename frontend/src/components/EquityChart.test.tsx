@@ -1,0 +1,142 @@
+import { cleanup, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
+
+import { buildEquityPoints, layoutEquity } from "../equity.js";
+import type { SessionClosedTrade } from "../sessionTypes.js";
+import { EquityChart } from "./EquityChart.js";
+
+const START_MS = 1_000_000;
+
+function trade(
+  id: string,
+  closedAtMs: number,
+  realizedPnlSol: number,
+  symbol?: string,
+): SessionClosedTrade {
+  return {
+    positionId: id,
+    mintAddress: `${id}MintAddress1111111111111111111111pump`,
+    ...(symbol ? { symbol } : {}),
+    entryPriceSol: 0.000002,
+    exitPriceSol: 0.0000018,
+    costBasisSol: 0.5,
+    proceedsSol: 0.5 + realizedPnlSol,
+    realizedPnlSol,
+    realizedPnlBps: Math.round((realizedPnlSol / 0.5) * 10_000),
+    exitReason: "CATASTROPHIC_HARD_STOP",
+    openedAtMs: closedAtMs - 60_000,
+    closedAtMs,
+  };
+}
+
+describe("equity chart points", () => {
+  it("starts at the starting equity and steps through each trade, oldest first", () => {
+    const trades = [
+      trade("c", START_MS + 300_000, 0.2),
+      trade("a", START_MS + 100_000, -0.05),
+      trade("b", START_MS + 200_000, -0.1),
+    ];
+
+    const points = buildEquityPoints(8, START_MS, trades);
+
+    expect(points.map((point) => point.t)).toEqual([
+      START_MS,
+      START_MS + 100_000,
+      START_MS + 200_000,
+      START_MS + 300_000,
+    ]);
+    expect(points.map((point) => point.trade?.positionId)).toEqual([undefined, "a", "b", "c"]);
+    expect(points[0]!.equitySol).toBe(8);
+    expect(points[1]!.equitySol).toBeCloseTo(7.95, 10);
+    expect(points[2]!.equitySol).toBeCloseTo(7.85, 10);
+    expect(points[3]!.equitySol).toBeCloseTo(8.05, 10);
+  });
+
+  it("has only the starting point before the first trade", () => {
+    expect(buildEquityPoints(10, START_MS, [])).toEqual([{ t: START_MS, equitySol: 10 }]);
+  });
+
+  it("lays the points out as a step line with the start line and one marker per trade", () => {
+    const points = buildEquityPoints(8, START_MS, [
+      trade("a", START_MS + 100_000, 0.5),
+      trade("b", START_MS + 200_000, -1),
+    ]);
+    const frame = { width: 400, height: 200, padTop: 0, padRight: 0, padBottom: 0, padLeft: 0 };
+
+    const layout = layoutEquity(points, frame, START_MS + 400_000);
+
+    // Values 8 → 8.5 → 7.5, padded 12% of the 1 SOL spread: the domain is 7.38 to 8.62.
+    const y = (sol: number) => Math.round(((8.62 - sol) / 1.24) * 200 * 100) / 100;
+    expect(layout.startY).toBeCloseTo(y(8), 1);
+    expect(layout.markers.map((marker) => marker.x)).toEqual([100, 200]);
+    expect(layout.markers.map((marker) => marker.y)).toEqual([
+      expect.closeTo(y(8.5), 1),
+      expect.closeTo(y(7.5), 1),
+    ]);
+    // Flat until each trade closes, then a vertical step; extended to "now" at x = 400.
+    expect(layout.stepPath).toMatch(/^M 0 [\d.]+ H 100 V [\d.]+ H 200 V [\d.]+ H 400$/);
+  });
+});
+
+describe("EquityChart", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("draws a marker per closed trade and a dashed start line", () => {
+    const { container } = render(
+      <EquityChart
+        startingSol={8}
+        startedAtMs={START_MS}
+        nowMs={START_MS + 400_000}
+        trades={[
+          trade("a", START_MS + 100_000, -0.05, "NEIL"),
+          trade("b", START_MS + 200_000, 0.1),
+        ]}
+        closedTradesCount={2}
+      />,
+    );
+
+    expect(screen.getAllByTestId("equity-marker")).toHaveLength(2);
+    expect(container.querySelector(".equity-start")).not.toBeNull();
+    expect(container.querySelector(".equity-line.gain")).not.toBeNull();
+    expect(
+      screen.getByRole("img", { name: "Equity from 8.0000 to 8.0500 SOL across 2 closed trades." }),
+    ).toBeDefined();
+    expect(screen.getByText("NEIL · Hard stop hit · −0.0500 SOL (−10.00%)")).toBeDefined();
+    expect(screen.getByRole("button", { name: "Session" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("shows an empty state before the first trade", () => {
+    render(
+      <EquityChart
+        startingSol={8}
+        startedAtMs={START_MS}
+        nowMs={START_MS}
+        trades={[]}
+        closedTradesCount={0}
+      />,
+    );
+
+    expect(
+      screen.getByText("No closed trades yet. The equity line starts with the first one."),
+    ).toBeDefined();
+    expect(screen.queryByTestId("equity-marker")).toBeNull();
+  });
+
+  it("says so when the feed counts closed trades but does not include them", () => {
+    render(
+      <EquityChart
+        startingSol={8}
+        startedAtMs={START_MS}
+        nowMs={START_MS}
+        trades={undefined}
+        closedTradesCount={3}
+      />,
+    );
+
+    expect(
+      screen.getByText(/3 closed trades, but this session feed doesn't include them/),
+    ).toBeDefined();
+  });
+});

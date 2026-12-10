@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type {
   DashboardCandidate,
   DashboardCohort,
@@ -253,23 +253,36 @@ describe("App", () => {
 
   it("navigates across all 4 top-level tabs", async () => {
     render(<App load={async () => ({ manifest, runs, cohorts, candidates })} />);
+    const nav = screen.getByRole("navigation", { name: "Main Navigation" });
 
-    // Default tab is Active Session
+    // Default tab is Overview (the active session)
     expect(screen.getByTestId("active-session-view")).toBeDefined();
+    expect(within(nav).getByRole("button", { name: "Overview" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
 
-    // Switch to Settings tab
-    const settingsTab = screen.getByText("⚙️ Settings & Control");
-    fireEvent.click(settingsTab);
-    expect(screen.getByTestId("settings-view")).toBeDefined();
-
-    // Switch to Past Sessions tab
-    const historyTab = screen.getByText("📜 Past Sessions");
-    fireEvent.click(historyTab);
+    // Switch to History tab
+    fireEvent.click(within(nav).getByRole("button", { name: "History" }));
     expect(screen.getByTestId("history-view")).toBeDefined();
 
-    // Switch to Archive Explorer tab
-    const archiveTab = screen.getByText("🔬 Archive Explorer");
-    fireEvent.click(archiveTab);
+    // Switch to Settings tab
+    fireEvent.click(within(nav).getByRole("button", { name: "Settings" }));
+    expect(screen.getByTestId("settings-view")).toBeDefined();
+
+    // Switch to Research (archive explorer) tab
+    fireEvent.click(within(nav).getByRole("button", { name: "Research" }));
     expect(await screen.findByText("PAPER / shadow-only")).toBeDefined();
+
+    // Back to Overview
+    fireEvent.click(within(nav).getByRole("button", { name: "Overview" }));
+    expect(screen.getByTestId("active-session-view")).toBeDefined();
+  });
+
+  it("shows the Paper badge and no Emergency stop without a running session", () => {
+    render(<App load={async () => ({ manifest, runs, cohorts, candidates })} />);
+    expect(screen.getByText("Paper")).toBeDefined();
+    expect(screen.getByText("No session")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Emergency stop" })).toBeNull();
   });
 });
