@@ -996,5 +996,6 @@ rule.
 6. Admitting version `5` at S1, if V5 is adopted.
 
 **Separate decisions, none made:** implementation beyond the offline foundation (S0–S6 and S8,
-merged into `main` at `1273b29`; plan §17), a new packet, the V5 profile constant in code, any
-capture and any live request.
+merged into `main` at `1273b29`; plan §17), a new packet, adopting V5 for capture (the proposed
+`PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V5` constant is coded offline in S3, and
+`--profile v5 --live` is refused), any capture and any live request.

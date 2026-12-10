@@ -781,9 +781,9 @@ Owner code and the ledger fix when that record exists:
 
 - **CI run `48442883301`** failed the Prettier check on the S0 golden. It was fixed in `1273b29` (§16).
 - **CI run `48447219683`** was green on Windows and Ubuntu, on the merge ref `d520f22`, whose tree equals `1273b29`'s.
-- **The fast-forward:** `main` moved `9cc5078` → `1273b29` at 2026-12-10T01:37:11Z, with no merge commit.
+- **The fast-forward:** `main` moved `9cc5078` → `1273b29` at 2026-12-10T01:37:10Z, by GitHub's push record for `main`, with no merge commit. GitHub recorded PR #3 as merged at 01:37:11Z.
 - **Push run `48449888894`** was green on Windows and Ubuntu, on `1273b29` itself.
 - **The main checkout** was synced to `1273b29` by fast-forward at 2026-12-10T01:57:52Z. Its stale untracked copies of the contract and this plan are kept in `.tmp/pre-sync-v5-docs-2026-12-10/`.
-- **V4-R4** (`cpmm-active-window-v4-sealed-goldens.test.ts`) is in no CI config. It was verified locally, with `V4_SEALED_RESULTS_PROJECT_ROOT` set (§13 to §15).
+- **V4-R4** (`cpmm-active-window-v4-sealed-goldens.test.ts`) is in no CI config. It was verified locally with `V4_SEALED_RESULTS_PROJECT_ROOT` set: for the earlier candidates in §13 to §15, and at `1273b29` (1 of 1) by the developer and the independent reviewer.
 
 V5 stays offline only, with its live mode disabled, and V4 stays the path for the first qualifying capture. A new packet and any live request remain separate decisions.
