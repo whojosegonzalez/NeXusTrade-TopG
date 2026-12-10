@@ -2,45 +2,35 @@
   "cpmm-active-window-01": {
     "manifestVersion": 1,
     "status": "ANALYSIS_UNAVAILABLE",
-    "codes": [
-      "ANALYSIS_CREDENTIALS_NOT_SUPPLIED"
-    ],
+    "codes": ["ANALYSIS_CREDENTIALS_NOT_SUPPLIED"],
     "outcome": "DECIDED_REFUSED",
     "sha256": "01f87eb5b62fdff4ff08730dae3e2e5a7d9f921d622e6386bebfccf39b442cf6"
   },
   "cpmm-active-window-02": {
     "manifestVersion": 1,
     "status": "ANALYSIS_UNAVAILABLE",
-    "codes": [
-      "ANALYSIS_CREDENTIALS_NOT_SUPPLIED"
-    ],
+    "codes": ["ANALYSIS_CREDENTIALS_NOT_SUPPLIED"],
     "outcome": "OBSERVATION_ENDED_BEFORE_DECISION",
     "sha256": "cbe38eff4ea4a79345f5dd3da1155eeef0c1a0c35b8b29daa0d4c66e90a72683"
   },
   "cpmm-active-window-03": {
     "manifestVersion": 1,
     "status": "ANALYSIS_UNAVAILABLE",
-    "codes": [
-      "ANALYSIS_CREDENTIALS_NOT_SUPPLIED"
-    ],
+    "codes": ["ANALYSIS_CREDENTIALS_NOT_SUPPLIED"],
     "outcome": "DECIDED_REFUSED",
     "sha256": "b2ccd3383a89bcb9245f3d23ed86130ccabd8e9f5d593747e2d5c6e6fdfa120a"
   },
   "cpmm-active-window-04": {
     "manifestVersion": 2,
     "status": "ANALYSIS_UNAVAILABLE",
-    "codes": [
-      "ANALYSIS_CREDENTIALS_NOT_SUPPLIED"
-    ],
+    "codes": ["ANALYSIS_CREDENTIALS_NOT_SUPPLIED"],
     "outcome": "DECIDED_PAPER_FLOW_ELIGIBLE",
     "sha256": "4b1b554ffd2495624db9c00e0b77544155ae9fa44ea7d0f34d72bf0774c1f7aa"
   },
   "cpmm-active-window-05": {
     "manifestVersion": 4,
     "status": "ANALYSIS_UNAVAILABLE",
-    "codes": [
-      "ANALYSIS_CREDENTIALS_NOT_SUPPLIED"
-    ],
+    "codes": ["ANALYSIS_CREDENTIALS_NOT_SUPPLIED"],
     "outcome": "DECIDED_REFUSED",
     "sha256": "8e77bf4fa81e86a87d212859d7016b428e0e604d7b751f92aa57b0318269ebed"
   }
