@@ -172,7 +172,13 @@ describe("TopBar", () => {
     expect(screen.getByText("Paper")).toHaveClass("paper-badge");
     expect(screen.queryByText("Demo data")).not.toBeInTheDocument();
     expect(screen.queryByRole("group", { name: "Demo speed" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Demo scenario" })).not.toBeInTheDocument();
   });
+
+  const scenarios = [
+    { id: "mixed", label: "Mixed", title: "A choppy session" },
+    { id: "profitable", label: "Profitable", title: "A good session" },
+  ];
 
   it("replaces Paper with a Demo data badge and a 1× / 10× control in demo mode", () => {
     const onSpeedChange = vi.fn();
@@ -181,7 +187,7 @@ describe("TopBar", () => {
         activeTab="ACTIVE_SESSION"
         onSelectTab={vi.fn()}
         session={session}
-        demo={{ speed: 1, onSpeedChange }}
+        demo={{ speed: 1, onSpeedChange, scenario: "mixed", scenarios, onScenarioChange: vi.fn() }}
       />,
     );
     expect(screen.getByText("Demo data")).toHaveClass("demo-badge");
@@ -195,6 +201,37 @@ describe("TopBar", () => {
     expect(fast).toHaveAttribute("aria-pressed", "false");
     fireEvent.click(fast!);
     expect(onSpeedChange).toHaveBeenCalledWith(10);
+  });
+
+  it("puts a Mixed / Profitable scenario picker by the Demo data badge", () => {
+    const onScenarioChange = vi.fn();
+    render(
+      <TopBar
+        activeTab="ACTIVE_SESSION"
+        onSelectTab={vi.fn()}
+        session={session}
+        demo={{
+          speed: 1,
+          onSpeedChange: vi.fn(),
+          scenario: "profitable",
+          scenarios,
+          onScenarioChange,
+        }}
+      />,
+    );
+    const picker = screen.getByRole("group", { name: "Demo scenario" });
+    expect(picker.previousElementSibling).toBe(screen.getByText("Demo data"));
+    const [mixed, profitable] = within(picker).getAllByRole("button");
+    expect(mixed).toHaveTextContent("Mixed");
+    expect(mixed).toHaveAttribute("aria-pressed", "false");
+    expect(profitable).toHaveTextContent("Profitable");
+    expect(profitable).toHaveAttribute("aria-pressed", "true");
+    expect(mixed).toHaveAttribute(
+      "title",
+      expect.stringContaining("restarts the demo from 10 SOL"),
+    );
+    fireEvent.click(mixed!);
+    expect(onScenarioChange).toHaveBeenCalledWith("mixed");
   });
 
   it("styles Emergency stop as the red outlined button", () => {

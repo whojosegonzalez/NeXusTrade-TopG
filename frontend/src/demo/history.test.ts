@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { DEMO_SEEDS } from "./controller.js";
 import { generateDemoHistory } from "./history.js";
 import { DEMO_EXIT_CODES } from "./simulation.js";
 
@@ -65,6 +66,29 @@ describe("generated demo history", () => {
         expect(trade.mintAddress).toMatch(/^DEMO\d{4}x{32}fake$/);
       }
     }
+  });
+
+  it("trends up in the profitable scenario, with at least one losing day", () => {
+    const sessions = generateDemoHistory(DEMO_SEEDS.profitable, now, "profitable");
+    const oldestFirst = [...sessions].reverse();
+    expect(oldestFirst[0]!.startingCapitalSol).toBe(10);
+    // No wallet reset: each session starts with what the previous one ended with.
+    for (let index = 1; index < oldestFirst.length; index += 1) {
+      expect(oldestFirst[index]!.startingCapitalSol).toBe(oldestFirst[index - 1]!.endingCapitalSol);
+    }
+    expect(sessions[0]!.endingCapitalSol).toBeGreaterThan(11);
+
+    // One session a day, so a losing session is a losing day.
+    const days = new Set(sessions.map((session) => new Date(session.endedAt).toDateString()));
+    expect(days.size).toBe(sessions.length);
+    const traded = sessions.filter((session) => session.totalTrades > 0);
+    const losing = traded.filter((session) => session.netPnlSol < 0).length;
+    const winning = traded.filter((session) => session.netPnlSol > 0).length;
+    expect(losing).toBeGreaterThanOrEqual(1);
+    expect(winning).toBeGreaterThan(2 * losing);
+    expect(traded.flatMap((session) => session.trades).some((trade) => trade.finalPnlSol < 0)).toBe(
+      true,
+    );
   });
 
   it("includes one session that never traded", () => {

@@ -13,17 +13,28 @@ import {
   isFinished,
   stepSimulation,
   toSession,
+  type DemoScenario,
   type SimulationState,
 } from "./simulation.js";
 
 export type DemoSpeed = 1 | 10;
 
-export const DEFAULT_DEMO_SEED = 20_261_210;
+/** Each scenario's fixed seed: switching to a scenario always replays the same session. */
+export const DEMO_SEEDS: Readonly<Record<DemoScenario, number>> = {
+  mixed: 20_261_210,
+  profitable: 20_261_411,
+};
+
+export const DEFAULT_DEMO_SEED = DEMO_SEEDS.mixed;
 
 export interface DemoController {
-  readonly seed: number;
+  getScenario(): DemoScenario;
+  getSeed(): number;
+  /** Restarts from the starting balance with the scenario's fixed seed. */
+  setScenario(scenario: DemoScenario): void;
   /** The latest snapshot; the same object until the next tick or command. */
   getSession(): OverviewSession;
+  /** Generated past sessions for the current scenario, made on first use. */
   getHistory(): readonly HistoricalSessionSummary[];
   getSpeed(): DemoSpeed;
   setSpeed(speed: DemoSpeed): void;
@@ -35,6 +46,9 @@ export interface DemoController {
 }
 
 export interface DemoControllerOptions {
+  /** Defaults to "mixed". */
+  readonly scenario?: DemoScenario;
+  /** Overrides the scenario's fixed seed for the first session. */
   readonly seed?: number;
   /** Wall-clock time the simulated session starts at; defaults to now. */
   readonly nowMs?: number;
@@ -43,21 +57,27 @@ export interface DemoControllerOptions {
 }
 
 export function createDemoController(options: DemoControllerOptions = {}): DemoController {
-  const seed = options.seed ?? DEFAULT_DEMO_SEED;
   const clock = options.clock ?? (() => Date.now());
-  const startedAtMs = options.nowMs ?? clock();
-  const simulation: SimulationState = createSimulation({
-    ...DEFAULT_DEMO_CONFIG,
-    seed,
-    sessionId: `demo-session-${seed}`,
-    startedAtMs,
-  });
+  let scenario: DemoScenario = options.scenario ?? "mixed";
+  let seed = options.seed ?? DEMO_SEEDS[scenario];
+  let startedAtMs = options.nowMs ?? clock();
+  let simulation = simulate();
   const listeners = new Set<() => void>();
   let speed: DemoSpeed = 1;
   let timer: ReturnType<typeof setInterval> | undefined;
   let lastWriteMs = startedAtMs;
   let snapshot = snapshotOf();
   let history: readonly HistoricalSessionSummary[] | undefined;
+
+  function simulate(): SimulationState {
+    return createSimulation({
+      ...DEFAULT_DEMO_CONFIG,
+      seed,
+      scenario,
+      sessionId: `demo-session-${scenario}-${seed}`,
+      startedAtMs,
+    });
+  }
 
   function snapshotOf(): OverviewSession {
     return toSession(simulation, lastWriteMs);
@@ -93,10 +113,21 @@ export function createDemoController(options: DemoControllerOptions = {}): DemoC
   let running = false;
 
   return {
-    seed,
+    getScenario: () => scenario,
+    getSeed: () => seed,
+    setScenario: (next) => {
+      scenario = next;
+      seed = DEMO_SEEDS[next];
+      startedAtMs = clock();
+      lastWriteMs = startedAtMs;
+      simulation = simulate();
+      history = undefined;
+      if (running) startTimer();
+      publish();
+    },
     getSession: () => snapshot,
     getHistory: () => {
-      history ??= generateDemoHistory(seed, startedAtMs);
+      history ??= generateDemoHistory(seed, startedAtMs, scenario);
       return history;
     },
     getSpeed: () => speed,

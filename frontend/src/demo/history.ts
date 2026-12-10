@@ -5,7 +5,13 @@
 import type { HistoricalSessionSummary, HistoricalTrade } from "@nexustrade/shared";
 
 import { deriveSeed } from "./random.js";
-import { DEFAULT_DEMO_CONFIG, createSimulation, runToEnd, type SimTrade } from "./simulation.js";
+import {
+  DEFAULT_DEMO_CONFIG,
+  createSimulation,
+  runToEnd,
+  type DemoScenario,
+  type SimTrade,
+} from "./simulation.js";
 
 const DAY_MS = 86_400_000;
 
@@ -19,7 +25,7 @@ interface SessionPlan {
 }
 
 // Oldest first. One reset and one session with no trades, as the real ledger has.
-const PLAN: readonly SessionPlan[] = [
+const MIXED_PLAN: readonly SessionPlan[] = [
   { daysAgo: 26, hours: 2 },
   { daysAgo: 22, hours: 3 },
   { daysAgo: 18, hours: 1.5 },
@@ -31,6 +37,12 @@ const PLAN: readonly SessionPlan[] = [
   { daysAgo: 2, hours: 2.5 },
   { daysAgo: 1, hours: 2 },
 ];
+
+const PLANS: Readonly<Record<DemoScenario, readonly SessionPlan[]>> = {
+  mixed: MIXED_PLAN,
+  // The same days in a good market. The wallet only grows, so it is never reset.
+  profitable: MIXED_PLAN.map((plan) => ({ ...plan, reset: false })),
+};
 
 const round4 = (value: number) => Math.round(value * 10_000) / 10_000;
 
@@ -61,11 +73,12 @@ function toHistoricalTrade(trade: SimTrade): HistoricalTrade {
 export function generateDemoHistory(
   seed: number,
   nowMs: number,
+  scenario: DemoScenario = "mixed",
 ): readonly HistoricalSessionSummary[] {
   const sessions: HistoricalSessionSummary[] = [];
   let capital = DEFAULT_DEMO_CONFIG.initialPortfolioSol;
 
-  PLAN.forEach((plan, index) => {
+  PLANS[scenario].forEach((plan, index) => {
     if (plan.reset) capital = DEFAULT_DEMO_CONFIG.initialPortfolioSol;
     const durationMs = Math.round(plan.hours * 3_600_000);
     // Each session starts in the afternoon, `daysAgo` days back.
@@ -82,6 +95,7 @@ export function generateDemoHistory(
       const simulation = createSimulation({
         ...DEFAULT_DEMO_CONFIG,
         seed: deriveSeed(seed, index),
+        scenario,
         sessionId,
         startedAtMs,
         initialPortfolioSol: capital,

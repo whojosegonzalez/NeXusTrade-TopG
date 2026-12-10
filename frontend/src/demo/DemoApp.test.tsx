@@ -2,8 +2,8 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
 import { App } from "../App.js";
-import { DemoApp, demoSeedFrom, mountDemo } from "./DemoApp.js";
-import { createDemoController } from "./controller.js";
+import { DemoApp, demoStartFrom, mountDemo } from "./DemoApp.js";
+import { DEMO_SEEDS, createDemoController } from "./controller.js";
 
 /** Every request API the page could use, each recording its calls. */
 function watchNetwork() {
@@ -37,52 +37,97 @@ describe("demo mode makes no requests", () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+    window.history.replaceState(null, "", "/");
   });
 
-  it("sends nothing to /api/ (or anywhere) through every control and tab", () => {
+  it.each(["?demo=7", "?demo=profitable"])(
+    "sends nothing anywhere from %s, through every control and tab",
+    (search) => {
+      const network = watchNetwork();
+      const container = document.body.appendChild(document.createElement("div"));
+      let unmount = () => {};
+      act(() => {
+        unmount = mountDemo(container, search);
+      });
+      const page = within(container);
+      const picker = page.getByRole("group", { name: "Demo scenario" });
+      const pressed = within(picker).getByRole("button", { pressed: true });
+      expect(pressed).toHaveTextContent(search === "?demo=profitable" ? "Profitable" : "Mixed");
+
+      // Ten minutes in, a few positions are open.
+      advance(3_000 * 200);
+      expect(page.getByText("Demo data")).toBeInTheDocument();
+      expect(page.queryByText("Paper")).not.toBeInTheDocument();
+      expect(
+        page.getAllByRole("button", { name: /^Market close position:/ }).length,
+      ).toBeGreaterThan(0);
+      // Made-up tokens are not links.
+      expect(container.querySelectorAll("a").length).toBe(0);
+
+      fireEvent.click(page.getByRole("button", { name: "10×" }));
+      expect(page.getByRole("button", { name: "10×" })).toHaveAttribute("aria-pressed", "true");
+      advance(300 * 50);
+
+      fireEvent.click(page.getByRole("button", { name: "Pause session" }));
+      fireEvent.click(page.getByRole("button", { name: "Resume session" }));
+      advance(3_000);
+      fireEvent.click(page.getAllByRole("button", { name: /^Market close position:/ })[0]!);
+
+      const nav = page.getByRole("navigation", { name: "Main Navigation" });
+      for (const tab of ["History", "Settings", "Research", "Overview"]) {
+        fireEvent.click(within(nav).getByRole("button", { name: tab }));
+        advance(3_000);
+        expect(container.querySelectorAll("a").length).toBe(0);
+      }
+
+      fireEvent.click(page.getByRole("button", { name: "Start exiting" }));
+      vi.spyOn(window, "confirm").mockReturnValue(true);
+      fireEvent.click(page.getByRole("button", { name: "Emergency stop" }));
+      advance(30_000);
+      expect(page.queryByRole("button", { name: "Emergency stop" })).not.toBeInTheDocument();
+
+      expect(network.urls()).toEqual([]);
+      expect(network.fetchSpy).not.toHaveBeenCalled();
+      expect(network.xhrOpen).not.toHaveBeenCalled();
+      act(() => unmount());
+    },
+  );
+
+  it("switches scenarios in place: a fresh 10 SOL session, its own History, still no requests", () => {
     const network = watchNetwork();
+    window.history.replaceState(null, "", "/?demo");
     const container = document.body.appendChild(document.createElement("div"));
     let unmount = () => {};
     act(() => {
-      unmount = mountDemo(container, "?demo=7");
+      unmount = mountDemo(container, window.location.search);
     });
     const page = within(container);
-
-    // Run until a few positions are open.
-    advance(3_000 * 120);
-    expect(page.getByText("Demo data")).toBeInTheDocument();
-    expect(page.queryByText("Paper")).not.toBeInTheDocument();
-    expect(page.getAllByRole("button", { name: /^Market close position:/ }).length).toBeGreaterThan(
-      0,
-    );
-    // Made-up tokens are not links.
-    expect(container.querySelectorAll("a").length).toBe(0);
-
-    fireEvent.click(page.getByRole("button", { name: "10×" }));
-    expect(page.getByRole("button", { name: "10×" })).toHaveAttribute("aria-pressed", "true");
-    advance(300 * 50);
-
-    fireEvent.click(page.getByRole("button", { name: "Pause session" }));
-    fireEvent.click(page.getByRole("button", { name: "Resume session" }));
-    advance(3_000);
-    fireEvent.click(page.getAllByRole("button", { name: /^Market close position:/ })[0]!);
-
+    advance(3_000 * 200);
+    const picker = page.getByRole("group", { name: "Demo scenario" });
     const nav = page.getByRole("navigation", { name: "Main Navigation" });
-    for (const tab of ["History", "Settings", "Research", "Overview"]) {
-      fireEvent.click(within(nav).getByRole("button", { name: tab }));
-      advance(3_000);
-      expect(container.querySelectorAll("a").length).toBe(0);
-    }
 
-    fireEvent.click(page.getByRole("button", { name: "Start exiting" }));
-    vi.spyOn(window, "confirm").mockReturnValue(true);
-    fireEvent.click(page.getByRole("button", { name: "Emergency stop" }));
-    advance(30_000);
-    expect(page.queryByRole("button", { name: "Emergency stop" })).not.toBeInTheDocument();
+    fireEvent.click(within(nav).getByRole("button", { name: "History" }));
+    const mixedRows = page.getAllByTestId("session-row").map((row) => row.textContent);
+
+    fireEvent.click(within(picker).getByRole("button", { name: "Profitable" }));
+    expect(within(picker).getByRole("button", { name: "Profitable" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    // The address bar keeps the choice for a reload; the page doesn't navigate.
+    expect(window.location.search).toBe("?demo=profitable");
+    expect(demoStartFrom(window.location.search)).toEqual({ scenario: "profitable" });
+    const profitableRows = page.getAllByTestId("session-row").map((row) => row.textContent);
+    expect(profitableRows).not.toEqual(mixedRows);
+
+    fireEvent.click(within(nav).getByRole("button", { name: "Overview" }));
+    expect(container.querySelector(".hero-value")).toHaveTextContent("10.0000 SOL");
+    advance(3_000 * 200);
+    fireEvent.click(within(picker).getByRole("button", { name: "Mixed" }));
+    expect(window.location.search).toBe("?demo=mixed");
+    expect(container.querySelector(".hero-value")).toHaveTextContent("10.0000 SOL");
 
     expect(network.urls()).toEqual([]);
-    expect(network.fetchSpy).not.toHaveBeenCalled();
-    expect(network.xhrOpen).not.toHaveBeenCalled();
     act(() => unmount());
   });
 
@@ -114,12 +159,20 @@ describe("demo mode makes no requests", () => {
   });
 });
 
-describe("demo seed", () => {
-  it("reads the seed from ?demo=<n> and falls back to the default", () => {
-    expect(demoSeedFrom("?demo")).toBeUndefined();
-    expect(demoSeedFrom("?demo=")).toBeUndefined();
-    expect(demoSeedFrom("?demo=42")).toBe(42);
-    expect(demoSeedFrom("?demo=abc")).toBeUndefined();
-    expect(demoSeedFrom("?demo=-1")).toBeUndefined();
+describe("demo start", () => {
+  it("reads the scenario or a seed from ?demo and falls back to the mixed default", () => {
+    expect(demoStartFrom("?demo")).toEqual({ scenario: "mixed" });
+    expect(demoStartFrom("?demo=")).toEqual({ scenario: "mixed" });
+    expect(demoStartFrom("?demo=profitable")).toEqual({ scenario: "profitable" });
+    expect(demoStartFrom("?demo=mixed")).toEqual({ scenario: "mixed" });
+    expect(demoStartFrom("?demo=42")).toEqual({ scenario: "mixed", seed: 42 });
+    expect(demoStartFrom("?demo=abc")).toEqual({ scenario: "mixed" });
+    expect(demoStartFrom("?demo=-1")).toEqual({ scenario: "mixed" });
+  });
+
+  it("opens ?demo=profitable on that scenario's fixed seed", () => {
+    const controller = createDemoController(demoStartFrom("?demo=profitable"));
+    expect(controller.getScenario()).toBe("profitable");
+    expect(controller.getSeed()).toBe(DEMO_SEEDS.profitable);
   });
 });

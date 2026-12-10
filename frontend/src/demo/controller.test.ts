@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { createDemoController } from "./controller.js";
+import { DEMO_SEEDS, createDemoController } from "./controller.js";
 
 const start = Date.UTC(2026, 11, 10, 18, 0, 0);
 
@@ -104,5 +104,38 @@ describe("demo controller", () => {
       JSON.stringify(history),
     );
     expect(history.every((session) => session.sessionId.startsWith("demo-session-"))).toBe(true);
+  });
+
+  it("restarts from 10 SOL with the scenario's fixed seed when the scenario changes", () => {
+    const controller = createDemoController({ seed: 3 });
+    const listener = vi.fn();
+    controller.subscribe(listener);
+    controller.start();
+    vi.advanceTimersByTime(3_000 * 400);
+    expect(controller.getSession().closedTradesCount).toBeGreaterThan(0);
+    const mixedHistory = controller.getHistory();
+
+    controller.setScenario("profitable");
+    expect(controller.getScenario()).toBe("profitable");
+    expect(controller.getSeed()).toBe(DEMO_SEEDS.profitable);
+    expect(listener).toHaveBeenCalled();
+    const restarted = controller.getSession();
+    expect(restarted.initialPortfolioSol).toBe(10);
+    expect(restarted.currentPortfolioSol).toBe(10);
+    expect(restarted.closedTradesCount).toBe(0);
+    expect(restarted.elapsedSeconds).toBe(0);
+    expect(controller.getHistory()).not.toBe(mixedHistory);
+
+    // Still ticking, and the same session as a fresh start in that scenario at another time.
+    const later = createDemoController({ scenario: "profitable", nowMs: start + 3_600_000 });
+    later.start();
+    vi.advanceTimersByTime(3_000 * 800);
+    const trades = (session: ReturnType<typeof controller.getSession>) =>
+      (session.closedTrades ?? []).map((trade) => [trade.symbol, trade.realizedPnlSol]);
+    expect(trades(controller.getSession()).length).toBeGreaterThanOrEqual(3);
+    expect(trades(controller.getSession())).toEqual(trades(later.getSession()));
+    expect(controller.getSession().elapsedSeconds).toBe(2_400);
+    controller.stop();
+    later.stop();
   });
 });

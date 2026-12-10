@@ -29,6 +29,14 @@ export const EMERGENCY_STOP_CONFIRMATION =
 export interface TopBarDemo {
   readonly speed: 1 | 10;
   readonly onSpeedChange: (speed: 1 | 10) => void;
+  readonly scenario: string;
+  readonly scenarios: ReadonlyArray<{
+    readonly id: string;
+    readonly label: string;
+    readonly title: string;
+  }>;
+  /** Restarts the simulation with the chosen scenario. */
+  readonly onScenarioChange: (scenario: string) => void;
 }
 
 export interface TopBarProps {
@@ -43,7 +51,7 @@ export function TopBar({ activeTab, onSelectTab, session, onSendCommand, demo }:
   const running = isSessionRunning(session);
 
   return (
-    <header className="top-bar">
+    <header className={demo ? "top-bar top-bar-demo" : "top-bar"}>
       <div className="top-bar-inner">
         <span className="app-name">NeXusTrade</span>
 
@@ -70,12 +78,26 @@ export function TopBar({ activeTab, onSelectTab, session, onSendCommand, demo }:
               >
                 Demo data
               </span>
-              <div className="speed-toggle" role="group" aria-label="Demo speed">
+              <div className="demo-toggle" role="group" aria-label="Demo scenario">
+                {demo.scenarios.map((option) => (
+                  <button
+                    key={option.id}
+                    type="button"
+                    className="demo-option"
+                    title={`${option.title}. Choosing it restarts the demo from 10 SOL.`}
+                    aria-pressed={demo.scenario === option.id}
+                    onClick={() => demo.onScenarioChange(option.id)}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+              <div className="demo-toggle" role="group" aria-label="Demo speed">
                 {([1, 10] as const).map((option) => (
                   <button
                     key={option}
                     type="button"
-                    className="speed-option"
+                    className="demo-option"
                     aria-pressed={demo.speed === option}
                     onClick={() => demo.onSpeedChange(option)}
                   >

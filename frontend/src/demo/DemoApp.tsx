@@ -9,6 +9,25 @@ import { TopBar, type DashboardTab } from "../components/TopBar.js";
 import { ActiveSessionView } from "../views/ActiveSessionView.js";
 import { HistoryView } from "../views/HistoryView.js";
 import { createDemoController, type DemoController } from "./controller.js";
+import { DEMO_SCENARIOS, type DemoScenario } from "./simulation.js";
+
+/** The scenario picker's choices, in order. */
+export const SCENARIO_OPTIONS: ReadonlyArray<{
+  readonly id: DemoScenario;
+  readonly label: string;
+  readonly title: string;
+}> = [
+  { id: "mixed", label: "Mixed", title: "A choppy session: more losing trades than winning ones" },
+  {
+    id: "profitable",
+    label: "Profitable",
+    title: "A good session: the same rules in a calmer market, still with losing trades",
+  },
+];
+
+function isDemoScenario(value: string): value is DemoScenario {
+  return (DEMO_SCENARIOS as readonly string[]).includes(value);
+}
 
 export interface DemoAppProps {
   readonly controller: DemoController;
@@ -19,7 +38,7 @@ export function DemoApp({ controller, defaultTab = "ACTIVE_SESSION" }: DemoAppPr
   const [activeTab, setActiveTab] = useState<DashboardTab>(defaultTab);
   const session = useSyncExternalStore(controller.subscribe, controller.getSession);
   const speed = useSyncExternalStore(controller.subscribe, controller.getSpeed);
-  const [history] = useState(() => controller.getHistory());
+  const scenario = useSyncExternalStore(controller.subscribe, controller.getScenario);
 
   useEffect(() => {
     controller.start();
@@ -33,13 +52,25 @@ export function DemoApp({ controller, defaultTab = "ACTIVE_SESSION" }: DemoAppPr
         onSelectTab={setActiveTab}
         session={session}
         onSendCommand={controller.sendCommand}
-        demo={{ speed, onSpeedChange: controller.setSpeed }}
+        demo={{
+          speed,
+          onSpeedChange: controller.setSpeed,
+          scenario,
+          scenarios: SCENARIO_OPTIONS,
+          onScenarioChange: (id) => {
+            if (!isDemoScenario(id) || id === scenario) return;
+            controller.setScenario(id);
+            showScenarioInUrl(id);
+          },
+        }}
       />
       <main>
         {activeTab === "ACTIVE_SESSION" && (
           <ActiveSessionView session={session} onSendCommand={controller.sendCommand} />
         )}
-        {activeTab === "HISTORY" && <HistoryView sessions={history} />}
+        {activeTab === "HISTORY" && (
+          <HistoryView key={scenario} sessions={controller.getHistory()} />
+        )}
         {activeTab === "SETTINGS" && (
           <DemoNotice title="Settings">
             Settings configure the paper daemon, which demo mode never uses. Open the dashboard
@@ -66,18 +97,35 @@ function DemoNotice({ title, children }: { readonly title: string; readonly chil
   );
 }
 
-/** The demo seed from `?demo=<seed>`; a bare `?demo` uses the default. */
-export function demoSeedFrom(search: string): number | undefined {
-  const value = new URLSearchParams(search).get("demo");
-  if (value === null || value.trim() === "") return undefined;
+export interface DemoStart {
+  readonly scenario: DemoScenario;
+  readonly seed?: number;
+}
+
+/**
+ * What `?demo` asks for: `?demo=profitable` (or `mixed`) picks a scenario, `?demo=<seed>`
+ * replays the mixed scenario with another seed, and a bare `?demo` is the mixed default.
+ */
+export function demoStartFrom(search: string): DemoStart {
+  const value = (new URLSearchParams(search).get("demo") ?? "").trim();
+  if (isDemoScenario(value)) return { scenario: value };
+  if (value === "") return { scenario: "mixed" };
   const seed = Number(value);
-  return Number.isSafeInteger(seed) && seed >= 0 ? seed : undefined;
+  return Number.isSafeInteger(seed) && seed >= 0
+    ? { scenario: "mixed", seed }
+    : { scenario: "mixed" };
+}
+
+/** Keeps the scenario in the address bar, so a reload replays it. Not a navigation. */
+function showScenarioInUrl(scenario: DemoScenario) {
+  const url = new URL(window.location.href);
+  url.searchParams.set("demo", scenario);
+  window.history.replaceState(window.history.state, "", url);
 }
 
 /** Renders demo mode into `container`; returns a function that unmounts it. */
 export function mountDemo(container: HTMLElement, search: string): () => void {
-  const seed = demoSeedFrom(search);
-  const controller = createDemoController(seed === undefined ? {} : { seed });
+  const controller = createDemoController(demoStartFrom(search));
   const root = createRoot(container);
   root.render(
     <StrictMode>

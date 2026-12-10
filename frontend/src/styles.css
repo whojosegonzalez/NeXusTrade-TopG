@@ -212,13 +212,13 @@ code {
   padding: var(--space-1) var(--space-2);
   white-space: nowrap;
 }
-.speed-toggle {
+.demo-toggle {
   display: inline-flex;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius);
   overflow: hidden;
 }
-.speed-option {
+.demo-option {
   font: inherit;
   font-size: var(--fs-sm);
   font-weight: 600;
@@ -228,7 +228,7 @@ code {
   padding: var(--space-1) var(--space-2);
   cursor: pointer;
 }
-.speed-option[aria-pressed="true"] {
+.demo-option[aria-pressed="true"] {
   color: var(--accent);
   background: var(--accent-soft);
 }
@@ -1327,6 +1327,22 @@ meter {
 .state-panel h1 {
   margin-bottom: var(--space-2);
   color: var(--text);
+}
+
+/* Demo mode's extra controls need the room: below this width its tabs get their own row, as
+   on narrow screens, rather than being squeezed. */
+@media (max-width: 1360px) {
+  .top-bar-demo .top-bar-inner {
+    flex-wrap: wrap;
+    row-gap: var(--space-2);
+    padding-top: var(--space-2);
+  }
+  .top-bar-demo .top-nav {
+    order: 3;
+    width: calc(100% + 2 * var(--space-3));
+    min-height: 2.75rem;
+    margin-left: calc(-1 * var(--space-3));
+  }
 }
 
 /* ==========================================================================

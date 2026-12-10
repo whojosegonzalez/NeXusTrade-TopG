@@ -25,8 +25,6 @@ const KEEP_DROPPED = 5;
 const MIN_DROPPED_SHOWN = 2;
 const DISCOVERY_CHANCE = 0.07;
 const BUY_CHANCE = 0.08;
-const DRIFT_MEAN = -0.0002;
-const DRIFT_SD = 0.0018;
 /** Sellers dominate when the smoothed buy/sell ratio stays below this. */
 const SELLER_DOMINANCE_RATIO = 0.7;
 const RATIO_SMOOTHING = 0.08;
@@ -102,8 +100,57 @@ const SYLLABLES = [
   "GRU",
 ] as const;
 
+/** "Mixed" is a typical choppy session; "Profitable" a good one, with the same rules. */
+export type DemoScenario = "mixed" | "profitable";
+
+export const DEMO_SCENARIOS: readonly DemoScenario[] = ["mixed", "profitable"];
+
+/** How the made-up market moves. The trading rules are the same in every scenario. */
+interface MarketTuning {
+  /** Each token's per-tick log drift is drawn from N(mean, sd), and redrawn now and then. */
+  readonly driftMean: number;
+  readonly driftSd: number;
+  /** Chance per tick that a token's drift is redrawn: how long its trend, and the signal, last. */
+  readonly driftRedraw: number;
+  /** Per-tick volatility, drawn once per token. */
+  readonly volMin: number;
+  readonly volMax: number;
+  /** Chance per tick of a sudden jump, and the share of jumps that are dumps. */
+  readonly jumpChance: number;
+  readonly dumpShare: number;
+  /** How strongly the buy/sell ratio reflects a token's drift: the entry signal's quality. */
+  readonly signal: number;
+}
+
+const MARKETS: Readonly<Record<DemoScenario, MarketTuning>> = {
+  mixed: {
+    driftMean: -0.0002,
+    driftSd: 0.0018,
+    driftRedraw: 0.02,
+    volMin: 0.008,
+    volMax: 0.02,
+    jumpChance: 0.008,
+    dumpShare: 0.6,
+    signal: 150,
+  },
+  profitable: {
+    // A calmer market with fewer dumps, where trends last longer and the buy/sell ratio
+    // reflects them more reliably: the same rules then win a little more often.
+    driftMean: 0,
+    driftSd: 0.0009,
+    driftRedraw: 0.015,
+    volMin: 0.004,
+    volMax: 0.007,
+    jumpChance: 0.001,
+    dumpShare: 0.5,
+    signal: 2_000,
+  },
+};
+
 export interface SimulationConfig {
   readonly seed: number;
+  /** Defaults to "mixed". */
+  readonly scenario?: DemoScenario;
   readonly sessionId: string;
   readonly startedAtMs: number;
   readonly initialPortfolioSol: number;
@@ -176,6 +223,7 @@ export type SimStatus = "RUNNING" | "PAUSED" | "EXITING" | "COMPLETED" | "HALTED
 export interface SimulationState {
   readonly config: SimulationConfig;
   readonly random: Random;
+  readonly market: MarketTuning;
   tick: number;
   nowMs: number;
   status: SimStatus;
@@ -194,6 +242,7 @@ export function createSimulation(config: SimulationConfig): SimulationState {
   const state: SimulationState = {
     config,
     random: createRandom(config.seed),
+    market: MARKETS[config.scenario ?? "mixed"],
     tick: 0,
     nowMs: config.startedAtMs,
     status: "RUNNING",
@@ -329,7 +378,7 @@ export function demoMint(id: number): string {
 
 function addToken(state: SimulationState, ageSec: number) {
   if (!makeRoom(state)) return;
-  const { random } = state;
+  const { random, market } = state;
   const id = state.nextTokenId;
   const symbol = makeSymbol(state);
   state.nextTokenId += 1;
@@ -359,8 +408,8 @@ function addToken(state: SimulationState, ageSec: number) {
     poolId: `demo-pool-${id}`,
     // Market caps of about $25k to $1.5M, like the pump tokens the scanner watches.
     priceSol: 10 ** random.between(-6.8, -5),
-    drift: DRIFT_MEAN + random.normal() * DRIFT_SD,
-    vol: random.between(0.008, 0.02),
+    drift: market.driftMean + random.normal() * market.driftSd,
+    vol: random.between(market.volMin, market.volMax),
     lmcRatio: random.between(0.08, 0.9),
     lpBurnPct,
     ...(provenance ? { provenance } : {}),
@@ -407,16 +456,18 @@ function makeRoom(state: SimulationState): boolean {
 }
 
 function moveToken(state: SimulationState, token: SimToken) {
-  const { random } = state;
+  const { random, market } = state;
   const shock = token.drift + token.vol * random.normal();
-  // Occasional jumps, more often down (a dump) than up.
-  const jump = random.chance(0.008)
-    ? random.chance(0.6)
+  // Occasional jumps: dumps down, or pops up.
+  const jump = random.chance(market.jumpChance)
+    ? random.chance(market.dumpShare)
       ? Math.log(1 - random.between(0.1, 0.35))
       : Math.log(1 + random.between(0.06, 0.18))
     : 0;
   token.priceSol *= Math.exp(shock + jump);
-  if (random.chance(0.02)) token.drift = DRIFT_MEAN + random.normal() * DRIFT_SD;
+  if (random.chance(market.driftRedraw)) {
+    token.drift = market.driftMean + random.normal() * market.driftSd;
+  }
 
   token.ageSec += TICK_MS / 1000;
   token.ticksOnList += 1;
@@ -424,7 +475,7 @@ function moveToken(state: SimulationState, token: SimToken) {
   token.tx5m = Math.max(0, Math.round(token.tx5m * random.between(0.93, 1.08) + random.int(0, 3)));
   const ratio = Math.min(
     9,
-    Math.max(0.1, 1.2 * Math.exp(token.drift * 150 + 0.35 * random.normal())),
+    Math.max(0.1, 1.2 * Math.exp(token.drift * market.signal + 0.35 * random.normal())),
   );
   token.buys5m = Math.round((token.tx5m * ratio) / (1 + ratio));
   token.sells5m = token.tx5m - token.buys5m;

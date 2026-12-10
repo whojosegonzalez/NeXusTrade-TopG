@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { buildEquityPoints } from "../equity.js";
+import { DEMO_SEEDS } from "./controller.js";
 import {
   DEFAULT_DEMO_CONFIG,
   DEMO_EXIT_CODES,
@@ -191,6 +192,96 @@ describe("demo simulation", () => {
     expect(session.unrealizedPnlSol).toBe(0);
     expect(session.elapsedSeconds).toBe(1800);
     expect(state.cashSol).toBeCloseTo(10 + session.realizedPnlSol, 9);
+  });
+});
+
+const TIER_EXITS = [
+  "ARMED_BREAKEVEN_BREACH",
+  "RATCHET_TIER_1_BREACH",
+  "RATCHET_TIER_2_BREACH",
+  "HARD_TAKE_PROFIT_CAP_TRIGGERED",
+];
+const HARD_STOPS = ["UNCONFIRMED_PRE_BREAKEVEN_CUT", "CATASTROPHIC_HARD_STOP"];
+
+/** A whole profitable session, with every rejection code seen on the way. */
+function profitableSession(seed: number = DEMO_SEEDS.profitable) {
+  const state = simulation(seed, { scenario: "profitable" });
+  const codes = new Set<string>();
+  while (state.status === "RUNNING") {
+    stepSimulation(state);
+    for (const token of state.tokens) {
+      if (token.status === "DROPPED") codes.add(token.rejectionReason ?? "");
+    }
+  }
+  return { state, codes };
+}
+
+const returnPct = (state: SimulationState) => (state.cashSol / 10 - 1) * 100;
+
+describe("the profitable scenario", () => {
+  it("ends its default seed's 4 hours up 5–15%, winning 55–65% of trades", () => {
+    const { state } = profitableSession();
+    expect(state.status).toBe("COMPLETED");
+    expect(state.positions).toHaveLength(0);
+    expect(state.nowMs - startedAtMs).toBeGreaterThanOrEqual(4 * 3_600_000);
+    expect(returnPct(state)).toBeGreaterThanOrEqual(5);
+    expect(returnPct(state)).toBeLessThanOrEqual(15);
+
+    // As the ledger counts them: a win is P/L above zero.
+    const wins = state.trades.filter((trade) => trade.realizedPnlSol > 0).length;
+    const winRate = (wins / state.trades.length) * 100;
+    expect(winRate).toBeGreaterThanOrEqual(55);
+    expect(winRate).toBeLessThanOrEqual(65);
+  });
+
+  it("exits mostly at a tier, stops out less, and still loses trades and drops tokens", () => {
+    const { state, codes } = profitableSession();
+    const trades = state.trades;
+    const tierExits = trades.filter((trade) => TIER_EXITS.includes(trade.exitReason)).length;
+    const hardStops = trades.filter((trade) => HARD_STOPS.includes(trade.exitReason)).length;
+    expect(tierExits).toBeGreaterThan(trades.length / 2);
+    expect(hardStops).toBeGreaterThan(0);
+    expect(hardStops).toBeLessThan(tierExits);
+    expect(trades.filter((trade) => trade.realizedPnlSol <= 0).length).toBeGreaterThanOrEqual(5);
+    expect([...codes].sort()).toEqual([...DEMO_REJECTION_CODES].sort());
+  });
+
+  it("keeps every trade's P/L consistent with its prices, and the cash with the trades", () => {
+    const { state } = profitableSession();
+    expect(state.trades.length).toBeGreaterThan(20);
+    for (const trade of state.trades) {
+      const ratio = trade.exitPriceSol / trade.entryPriceSol;
+      expect(trade.realizedPnlSol).toBeCloseTo(trade.costBasisSol * (ratio - 1), 12);
+      expect(trade.proceedsSol).toBeCloseTo(trade.costBasisSol * ratio, 12);
+      expect(trade.realizedPnlBps).toBe(Math.round((ratio - 1) * 10_000));
+      expect(trade.peakGainBps).toBeGreaterThanOrEqual(Math.max(0, trade.realizedPnlBps));
+      expect(DEMO_EXIT_CODES).toContain(trade.exitReason);
+    }
+    const session = toSession(state, 0);
+    expect(session.currentPortfolioSol).toBeCloseTo(
+      10 + state.trades.reduce((total, trade) => total + trade.realizedPnlSol, 0),
+      9,
+    );
+    expect(session.unrealizedPnlSol).toBe(0);
+  });
+
+  it("is a good market, not one lucky seed: every one of 20 seeds ends higher than Mixed's median", () => {
+    const profitable: number[] = [];
+    const mixed: number[] = [];
+    for (let seed = 1; seed <= 20; seed += 1) {
+      profitable.push(returnPct(profitableSession(seed).state));
+      const plain = simulation(seed);
+      runToEnd(plain);
+      mixed.push(returnPct(plain));
+    }
+    const median = (values: number[]) => {
+      const sorted = [...values].sort((a, b) => a - b);
+      return (sorted[9]! + sorted[10]!) / 2;
+    };
+    expect(profitable.filter((value) => value > 0).length).toBeGreaterThanOrEqual(18);
+    expect(median(profitable)).toBeGreaterThan(5);
+    expect(median(profitable)).toBeLessThan(20);
+    expect(Math.min(...profitable)).toBeGreaterThan(median(mixed));
   });
 });
 
