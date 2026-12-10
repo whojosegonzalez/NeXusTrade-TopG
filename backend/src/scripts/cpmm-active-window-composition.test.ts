@@ -24,6 +24,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { createHook } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -170,8 +171,30 @@ const UNSUB_REQ = 2;
 const SUB = 4242;
 const OBSERVATION_MS = PROFILE.owner.observationMs;
 
+/**
+ * Libuv threadpool work the code under test awaits (the WebCrypto digests behind
+ * `PublicKey.findProgramAddress`, and async fs if any appears) completes in real time, not within
+ * a fixed number of event-loop turns. The virtual clock must not move while any is outstanding.
+ */
+const outstandingRealWork = new Set<number>();
+const REAL_WORK_TYPES = new Set(["HASHREQUEST", "FSREQCALLBACK", "FSREQPROMISE"]);
+createHook({
+  init(id, type) {
+    if (REAL_WORK_TYPES.has(type)) outstandingRealWork.add(id);
+  },
+  before(id) {
+    outstandingRealWork.delete(id);
+  },
+  destroy(id) {
+    outstandingRealWork.delete(id);
+  },
+}).enable();
 const flush = async (rounds = 8) => {
-  for (let i = 0; i < rounds; i++) await new Promise((r) => setImmediate(r));
+  for (;;) {
+    for (let i = 0; i < rounds; i++) await new Promise((r) => setImmediate(r));
+    if (outstandingRealWork.size === 0) return;
+    while (outstandingRealWork.size > 0) await new Promise((r) => setImmediate(r));
+  }
 };
 
 const TMP = mkdtempSync(path.join(tmpdir(), "cpmm-active-window-test-"));
@@ -885,6 +908,24 @@ const checkOf = (r: CpmmActiveWindowCompositionResult, role: string) =>
 // ---------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------
+
+describe("Harness: threadpool work holds the virtual clock", () => {
+  it("a WebCrypto digest is tracked as soon as it starts and has settled when flush() returns", async () => {
+    // If Node renames the async resource type, the digest goes untracked and this fails, instead
+    // of the clock silently running ahead of it again.
+    const before = new Set(outstandingRealWork);
+    let settled = false;
+    const digest = globalThis.crypto.subtle.digest("SHA-256", new Uint8Array(32)).then((bytes) => {
+      settled = true;
+      return bytes;
+    });
+    expect([...outstandingRealWork].filter((id) => !before.has(id))).toHaveLength(1);
+    await flush();
+    expect(settled).toBe(true);
+    expect(outstandingRealWork.size).toBe(0);
+    expect((await digest).byteLength).toBe(32);
+  });
+});
 
 describe("Step 7 CPMM active-window composition (contract C01–C30)", () => {
   let active: { h: Harness; r: CpmmActiveWindowCompositionResult };
