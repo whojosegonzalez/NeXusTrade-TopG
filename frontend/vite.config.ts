@@ -54,6 +54,9 @@ interface RawDaemonSnapshot {
   openPositions?: RawDaemonPosition[];
   closedTrades?: RawDaemonTrade[];
   netSessionPnlSol?: number;
+  currentCashSol?: number;
+  consecutiveErrorCount?: number;
+  unresolvedPositions?: unknown[];
   watchlist?: unknown[];
   maxOpenPositions?: number;
   durationHours?: number;
@@ -103,6 +106,10 @@ export function nexusDevApiPlugin(options?: NexusDevApiPluginOptions): Plugin {
   const canonicalSessionsDir = path.join(canonicalTmp, "sessions");
   const canonicalActiveSession = path.join(canonicalTmp, "paper-session-active.json");
   const canonicalCommands = path.join(canonicalTmp, "session-commands.json");
+  const canonicalObservationReport = path.join(
+    canonicalTmp,
+    "session-paper-observation-report.json",
+  );
 
   return {
     name: "nexus-dev-api",
@@ -305,6 +312,12 @@ export function nexusDevApiPlugin(options?: NexusDevApiPluginOptions): Plugin {
                 maxConcurrentPositions: raw.maxOpenPositions || 5,
                 closedTradesCount: closedTrades.length,
                 closedTrades,
+                // Health, passed through for the Overview's health line.
+                consecutiveErrorCount: raw.consecutiveErrorCount,
+                unresolvedPositionCount: Array.isArray(raw.unresolvedPositions)
+                  ? raw.unresolvedPositions.length
+                  : undefined,
+                currentCashSol: raw.currentCashSol,
                 winsCount: wins,
                 lossesCount: losses,
                 scratchesCount: scratches,
@@ -463,6 +476,35 @@ export function nexusDevApiPlugin(options?: NexusDevApiPluginOptions): Plugin {
             );
             return;
           }
+        }
+
+        // Read only: the daemon's latest observation report, exactly as the file holds it.
+        if (url.split("?")[0] === "/api/session/observation-report") {
+          res.setHeader("Content-Type", "application/json");
+          if (req.method !== "GET") {
+            res.statusCode = 405;
+            res.end(JSON.stringify({ ok: false, error: "METHOD_NOT_ALLOWED" }));
+            return;
+          }
+          if (!fs.existsSync(canonicalObservationReport)) {
+            res.statusCode = 404;
+            res.end(
+              JSON.stringify({
+                ok: false,
+                error: "NOT_AVAILABLE",
+                message:
+                  "No observation report: the daemon writes .tmp/session-paper-observation-report.json during a session.",
+              }),
+            );
+            return;
+          }
+          try {
+            res.end(fs.readFileSync(canonicalObservationReport, "utf8"));
+          } catch (err) {
+            res.statusCode = 500;
+            res.end(JSON.stringify({ ok: false, error: "READ_FAILED", message: String(err) }));
+          }
+          return;
         }
 
         if (url === "/api/session/history" || url.startsWith("/api/session/history")) {

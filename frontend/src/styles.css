@@ -97,6 +97,36 @@ code {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+/* The Overview's health line: quiet, amber when something needs a look. */
+.health-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
+  margin: var(--space-2) 0 0;
+  font-size: var(--fs-sm);
+  color: var(--text-faint);
+}
+.health-line .health-label {
+  color: var(--text-muted);
+}
+.health-line.warn,
+.health-line.warn .health-label {
+  color: var(--stale);
+}
+.health-line.warn .health-label::before {
+  content: "● ";
+}
+
+/* Filters: the observation report's tables, with row headers set like body text. */
+.filters-table tbody th {
+  font-size: var(--fs-md);
+  font-weight: 500;
+  color: var(--text);
+  white-space: normal;
+  padding-top: var(--space-3);
+  padding-bottom: var(--space-3);
+}
+
 /* Text with a tooltip that explains it. */
 .has-tip {
   text-decoration: underline dotted;
@@ -439,7 +469,8 @@ td {
   vertical-align: top;
   border-bottom: 1px solid var(--line);
 }
-tbody tr:last-child td {
+tbody tr:last-child td,
+tbody tr:last-child th {
   border-bottom: 0;
 }
 th:first-child,

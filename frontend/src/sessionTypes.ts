@@ -26,4 +26,12 @@ export type OverviewSession = Omit<ActiveSessionTelemetry, "openPositions"> & {
   readonly closedTrades?: readonly SessionClosedTrade[];
   /** When the daemon wrote the snapshot (epoch ms). */
   readonly lastTickAtMs?: number;
+  /** Tick errors in a row; the daemon halts the session at 3. */
+  readonly consecutiveErrorCount?: number;
+  /** Positions closed without a fresh price: valued at 0 and left out of equity. */
+  readonly unresolvedPositionCount?: number;
+  /** The raw snapshot's list, when a feed passes the file through untransformed. */
+  readonly unresolvedPositions?: readonly unknown[];
+  /** SOL not tied up in open positions. */
+  readonly currentCashSol?: number;
 };

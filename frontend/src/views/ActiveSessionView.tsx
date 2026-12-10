@@ -134,6 +134,7 @@ export function ActiveSessionView({ session, onSendCommand }: ActiveSessionViewP
             <code>{session.sessionId}</code>
             {session.haltReason ? ` · ${sentenceCase(session.haltReason)}` : ""}
           </p>
+          <HealthLine session={session} />
         </div>
         <SessionControls status={session.status} onAction={send} />
       </section>
@@ -187,6 +188,40 @@ export function ActiveSessionView({ session, onSendCommand }: ActiveSessionViewP
       <Watchlist items={session.watchlist} />
     </div>
   );
+}
+
+/**
+ * The daemon's own health figures, quietly: amber when a tick has failed or a position closed
+ * without a price.
+ */
+function HealthLine({ session }: { readonly session: OverviewSession }) {
+  const errors = finiteCount(session.consecutiveErrorCount);
+  const unresolved =
+    finiteCount(session.unresolvedPositionCount) ??
+    (Array.isArray(session.unresolvedPositions) ? session.unresolvedPositions.length : undefined);
+  const cash =
+    typeof session.currentCashSol === "number" && Number.isFinite(session.currentCashSol)
+      ? session.currentCashSol
+      : undefined;
+  const warn = (errors ?? 0) > 0 || (unresolved ?? 0) > 0;
+  return (
+    <p className={warn ? "health-line warn" : "health-line"} data-testid="health-line">
+      <span className="health-label">{warn ? "Daemon health: check" : "Daemon health"}</span>
+      <span title="Tick errors in a row. The daemon halts the session at 3.">
+        {errors ?? "—"} {errors === 1 ? "error" : "errors"} in a row
+      </span>
+      <span title="Positions closed without a fresh price. They're valued at 0 and left out of equity until reconciled.">
+        {unresolved ?? "—"} unresolved {unresolved === 1 ? "position" : "positions"}
+      </span>
+      <span title="SOL not tied up in open positions.">
+        {cash === undefined ? "—" : formatNumber(cash, 4)} SOL cash
+      </span>
+    </p>
+  );
+}
+
+function finiteCount(value: number | undefined): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
 function HeroUnrealized({ session }: { readonly session: OverviewSession }) {

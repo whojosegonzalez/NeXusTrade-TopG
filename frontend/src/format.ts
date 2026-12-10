@@ -171,6 +171,7 @@ export function exitReasonWords(code: string): string {
 }
 
 const REJECTION_REASON_WORDS: Readonly<Record<string, string>> = {
+  FAILED_BASELINE_SCANNER_PRESCREEN: "Failed the watchlist's entry checks",
   EXCEEDED_MAX_WATCHLIST_AGE_20M: "Older than 20 min",
   EXCEEDED_MAX_WATCHLIST_AGE_60M: "Older than 60 min",
   EXCEEDED_MAX_ESTABLISHED_AGE_2H: "Older than 2 h",

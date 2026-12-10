@@ -10,8 +10,10 @@ import type {
 import { TopBar, type DashboardTab } from "./components/TopBar.js";
 import { loadDashboardData, type DashboardData } from "./dashboardData.js";
 import { loadArchivedSessions } from "./historyArchive.js";
+import { loadObservationReport } from "./observationReport.js";
 import { useLiveSessionState } from "./hooks/useLiveSessionState.js";
 import { ActiveSessionView } from "./views/ActiveSessionView.js";
+import { FiltersView } from "./views/FiltersView.js";
 import { HistoryView } from "./views/HistoryView.js";
 import { SettingsView } from "./views/SettingsView.js";
 
@@ -76,6 +78,8 @@ export function App({ load = loadDashboardData, defaultTab = "ACTIVE_SESSION" }:
         {activeTab === "HISTORY" && (
           <HistoryView sessions={liveState.historySessions} loadArchive={loadArchivedSessions} />
         )}
+
+        {activeTab === "FILTERS" && <FiltersView load={loadObservationReport} />}
 
         {activeTab === "ARCHIVE" &&
           (error ? (

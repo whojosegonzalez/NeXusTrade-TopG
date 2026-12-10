@@ -105,3 +105,85 @@ describe("dev API: GET /api/session/active", () => {
     expect(response?.json).toMatchObject({ winsCount: 2, lossesCount: 1, scratchesCount: 1 });
   });
 });
+
+describe("dev API: GET /api/session/active passes the health figures through", () => {
+  it("passes consecutiveErrorCount and currentCashSol, and counts unresolved positions", async () => {
+    writeTmp("paper-session-active.json", {
+      sessionId: "s",
+      status: "STOPPED",
+      startedAtMs: 1_000,
+      initialPortfolioSol: 8.0815,
+      currentPortfolioSol: 7.9259,
+      currentCashSol: 7.9259,
+      consecutiveErrorCount: 1,
+      unresolvedPositions: [{ positionId: "u1" }, { positionId: "u2" }],
+      closedTrades: [],
+    });
+    const response = await request("/api/session/active");
+    expect(response?.json).toMatchObject({
+      consecutiveErrorCount: 1,
+      unresolvedPositionCount: 2,
+      currentCashSol: 7.9259,
+    });
+  });
+
+  it("leaves them out when the snapshot doesn't have them", async () => {
+    writeTmp("paper-session-active.json", { sessionId: "s", status: "RUNNING", startedAtMs: 1 });
+    const json = (await request("/api/session/active"))?.json ?? {};
+    expect(json.consecutiveErrorCount).toBeUndefined();
+    expect(json.unresolvedPositionCount).toBeUndefined();
+    expect(json.currentCashSol).toBeUndefined();
+  });
+});
+
+describe("dev API: GET /api/session/observation-report", () => {
+  const file = () => path.join(root, ".tmp", "session-paper-observation-report.json");
+
+  it("returns the report exactly as the file holds it", async () => {
+    // Odd spacing and an extra field: the endpoint must not reshape anything.
+    const text =
+      '{"generatedAt":"2026-10-13T22:39:07.964Z",  "totalCandidatesObserved": 41,"extra":[1,2]}';
+    fs.writeFileSync(file(), text);
+    let middleware: Middleware | undefined;
+    const configure = nexusDevApiPlugin({ workspaceRoot: root }).configureServer as (
+      server: unknown,
+    ) => void;
+    configure({ middlewares: { use: (fn: Middleware) => (middleware = fn) } });
+    let body: string | undefined;
+    const headers: Record<string, string> = {};
+    await middleware!(
+      { url: "/api/session/observation-report", method: "GET" },
+      {
+        statusCode: 200,
+        headers,
+        body: undefined,
+        setHeader: (name, value) => (headers[name.toLowerCase()] = value),
+        end: (value) => (body = value),
+      },
+      () => {},
+    );
+    expect(body).toBe(text);
+    expect(headers["content-type"]).toBe("application/json");
+  });
+
+  it("says plainly when there is no report", async () => {
+    const response = await request("/api/session/observation-report");
+    expect(response?.status).toBe(404);
+    expect(response?.json).toMatchObject({ ok: false, error: "NOT_AVAILABLE" });
+    expect(String(response?.json.message)).toContain("session-paper-observation-report.json");
+  });
+
+  it("refuses anything but GET, and leaves the file alone", async () => {
+    fs.writeFileSync(file(), '{"totalCandidatesObserved":41}');
+    const before = fs.statSync(file()).mtimeMs;
+    for (const method of ["POST", "PUT", "DELETE"]) {
+      const response = await request("/api/session/observation-report", method);
+      expect(response?.status).toBe(405);
+    }
+    expect(fs.readFileSync(file(), "utf8")).toBe('{"totalCandidatesObserved":41}');
+    expect(fs.statSync(file()).mtimeMs).toBe(before);
+    expect(fs.readdirSync(path.join(root, ".tmp"))).toEqual([
+      "session-paper-observation-report.json",
+    ]);
+  });
+});

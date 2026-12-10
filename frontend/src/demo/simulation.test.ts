@@ -11,6 +11,7 @@ import {
   demoMint,
   runToEnd,
   stepSimulation,
+  toObservationReport,
   toSession,
   type SimulationState,
 } from "./simulation.js";
@@ -282,6 +283,58 @@ describe("the profitable scenario", () => {
     expect(median(profitable)).toBeGreaterThan(5);
     expect(median(profitable)).toBeLessThan(20);
     expect(Math.min(...profitable)).toBeGreaterThan(median(mixed));
+  });
+});
+
+describe("demo health line and Filters report", () => {
+  it("reports every candidate once, by what happened to it, as the daemon's tracker does", () => {
+    const state = simulation(20_261_210);
+    runToEnd(state);
+    const report = toObservationReport(state);
+    expect(report.totalCandidatesObserved).toBe(state.tokensSeen);
+    expect(
+      (report.executedBuysCount ?? 0) +
+        (report.watchlistRadarCount ?? 0) +
+        (report.filteredRejectedCount ?? 0),
+    ).toBe(report.totalCandidatesObserved);
+    expect(report.executedBuysCount).toBe(state.trades.length);
+    expect(Object.values(report.rejectionReasonBreakdown).reduce((a, b) => a + b, 0)).toBe(
+      report.filteredRejectedCount,
+    );
+    for (const code of Object.keys(report.rejectionReasonBreakdown)) {
+      expect(DEMO_REJECTION_CODES).toContain(code);
+    }
+    expect(report.missedWinners.length).toBeGreaterThan(0);
+    for (const winner of report.missedWinners) {
+      expect(winner.cohort).not.toBe("EXECUTED_BUY");
+      expect(winner.peakGainPct).toBeGreaterThanOrEqual(15);
+      expect(winner.peakGainPct).toBeCloseTo(
+        (winner.peakPriceSol! / winner.initialPriceSol! - 1) * 100,
+        1,
+      );
+    }
+    expect(report.avoidedRugs.length).toBeGreaterThan(0);
+    for (const rug of report.avoidedRugs) {
+      expect(rug.maxLossPct).toBeLessThanOrEqual(-30);
+      expect(DEMO_REJECTION_CODES).toContain(rug.rejectionReason);
+    }
+    expect(Date.parse(report.generatedAt!)).toBe(state.nowMs);
+  });
+
+  it("has brief tick-error streaks that never reach the daemon's halt at 3", () => {
+    const state = simulation(20_261_210);
+    const streaks: number[] = [];
+    while (state.status === "RUNNING") {
+      stepSimulation(state);
+      const session = toSession(state, 0);
+      streaks.push(session.consecutiveErrorCount ?? -1);
+      expect(session.unresolvedPositionCount).toBe(0);
+      expect(session.currentCashSol).toBe(state.cashSol);
+    }
+    expect(Math.max(...streaks)).toBeGreaterThan(0);
+    expect(Math.max(...streaks)).toBeLessThan(3);
+    // Quiet: errors on well under 1% of ticks.
+    expect(streaks.filter((count) => count > 0).length / streaks.length).toBeLessThan(0.01);
   });
 });
 

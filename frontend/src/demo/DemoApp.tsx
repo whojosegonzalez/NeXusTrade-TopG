@@ -7,6 +7,7 @@ import { createRoot } from "react-dom/client";
 import { TokenLinksContext } from "../components/TokenLink.js";
 import { TopBar, type DashboardTab } from "../components/TopBar.js";
 import { ActiveSessionView } from "../views/ActiveSessionView.js";
+import { FiltersView } from "../views/FiltersView.js";
 import { HistoryView } from "../views/HistoryView.js";
 import { createDemoController, type DemoController } from "./controller.js";
 import { DEMO_SCENARIOS, type DemoScenario } from "./simulation.js";
@@ -71,6 +72,7 @@ export function DemoApp({ controller, defaultTab = "ACTIVE_SESSION" }: DemoAppPr
         {activeTab === "HISTORY" && (
           <HistoryView key={scenario} sessions={controller.getHistory()} />
         )}
+        {activeTab === "FILTERS" && <FiltersView report={controller.getObservationReport()} demo />}
         {activeTab === "SETTINGS" && (
           <DemoNotice title="Settings">
             Settings configure the paper daemon, which demo mode never uses. Open the dashboard

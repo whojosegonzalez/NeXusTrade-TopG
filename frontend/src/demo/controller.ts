@@ -3,6 +3,7 @@
 
 import type { HistoricalSessionSummary, SessionControlAction } from "@nexustrade/shared";
 
+import type { ObservationReport } from "../observationReport.js";
 import type { OverviewSession } from "../sessionTypes.js";
 import { generateDemoHistory } from "./history.js";
 import {
@@ -12,6 +13,7 @@ import {
   createSimulation,
   isFinished,
   stepSimulation,
+  toObservationReport,
   toSession,
   type DemoScenario,
   type SimulationState,
@@ -36,6 +38,8 @@ export interface DemoController {
   getSession(): OverviewSession;
   /** Generated past sessions for the current scenario, made on first use. */
   getHistory(): readonly HistoricalSessionSummary[];
+  /** The running session's observation report, for the Filters tab; the same object per tick. */
+  getObservationReport(): ObservationReport;
   getSpeed(): DemoSpeed;
   setSpeed(speed: DemoSpeed): void;
   sendCommand(action: SessionControlAction, targetPositionId?: string): void;
@@ -68,6 +72,7 @@ export function createDemoController(options: DemoControllerOptions = {}): DemoC
   let lastWriteMs = startedAtMs;
   let snapshot = snapshotOf();
   let history: readonly HistoricalSessionSummary[] | undefined;
+  let report: { readonly of: OverviewSession; readonly value: ObservationReport } | undefined;
 
   function simulate(): SimulationState {
     return createSimulation({
@@ -126,6 +131,11 @@ export function createDemoController(options: DemoControllerOptions = {}): DemoC
       publish();
     },
     getSession: () => snapshot,
+    getObservationReport: () => {
+      if (report?.of !== snapshot)
+        report = { of: snapshot, value: toObservationReport(simulation) };
+      return report.value;
+    },
     getHistory: () => {
       history ??= generateDemoHistory(seed, startedAtMs, scenario);
       return history;

@@ -121,6 +121,52 @@ describe("ActiveSessionView (Overview)", () => {
     ).toBeDefined();
   });
 
+  it("shows the daemon's health quietly when all is well", () => {
+    render(
+      <ActiveSessionView
+        session={{
+          ...mockSession,
+          consecutiveErrorCount: 0,
+          unresolvedPositionCount: 0,
+          currentCashSol: 7.925865,
+        }}
+      />,
+    );
+    const line = screen.getByTestId("health-line");
+    expect(line).toHaveTextContent(
+      "Daemon health0 errors in a row0 unresolved positions7.9259 SOL cash",
+    );
+    expect(line).not.toHaveClass("warn");
+  });
+
+  it("turns the health line amber on a tick error or an unresolved position", () => {
+    const { rerender } = render(
+      <ActiveSessionView
+        session={{ ...mockSession, consecutiveErrorCount: 1, unresolvedPositionCount: 0 }}
+      />,
+    );
+    expect(screen.getByTestId("health-line")).toHaveClass("warn");
+    expect(screen.getByTestId("health-line")).toHaveTextContent(
+      "Daemon health: check1 error in a row0 unresolved positions",
+    );
+
+    // A feed that passes the raw snapshot through has the list, not a count.
+    rerender(
+      <ActiveSessionView
+        session={{ ...mockSession, consecutiveErrorCount: 0, unresolvedPositions: [{}] }}
+      />,
+    );
+    expect(screen.getByTestId("health-line")).toHaveClass("warn");
+    expect(screen.getByTestId("health-line")).toHaveTextContent("1 unresolved position");
+  });
+
+  it("shows — for health figures the feed doesn't have, without turning amber", () => {
+    render(<ActiveSessionView session={mockSession} />);
+    const line = screen.getByTestId("health-line");
+    expect(line).toHaveTextContent("— errors in a row— unresolved positions— SOL cash");
+    expect(line).not.toHaveClass("warn");
+  });
+
   it("notes scratches under Wins only when there are some", () => {
     render(<ActiveSessionView session={{ ...mockSession, scratchesCount: 1 }} />);
     const figures = screen.getByRole("region", { name: "Performance Counters" });

@@ -74,7 +74,7 @@ describe("demo mode makes no requests", () => {
       fireEvent.click(page.getAllByRole("button", { name: /^Market close position:/ })[0]!);
 
       const nav = page.getByRole("navigation", { name: "Main Navigation" });
-      for (const tab of ["History", "Settings", "Research", "Overview"]) {
+      for (const tab of ["History", "Filters", "Settings", "Research", "Overview"]) {
         fireEvent.click(within(nav).getByRole("button", { name: tab }));
         advance(3_000);
         expect(container.querySelectorAll("a").length).toBe(0);

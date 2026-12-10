@@ -47,6 +47,7 @@ describe("TopBar", () => {
     expect(tabs.map((tab) => tab.textContent)).toEqual([
       "Overview",
       "History",
+      "Filters",
       "Settings",
       "Research",
     ]);
@@ -59,6 +60,7 @@ describe("TopBar", () => {
     expect(onSelectTab.mock.calls.map(([id]) => id)).toEqual([
       "ACTIVE_SESSION",
       "HISTORY",
+      "FILTERS",
       "SETTINGS",
       "ARCHIVE",
     ]);

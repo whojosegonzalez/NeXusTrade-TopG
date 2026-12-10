@@ -4,12 +4,13 @@ import { formatDurationShort, sentenceCase } from "../format.js";
 import type { OverviewSession } from "../sessionTypes.js";
 import { Freshness } from "./Freshness.js";
 
-export type DashboardTab = "ACTIVE_SESSION" | "SETTINGS" | "HISTORY" | "ARCHIVE";
+export type DashboardTab = "ACTIVE_SESSION" | "HISTORY" | "FILTERS" | "SETTINGS" | "ARCHIVE";
 
 export const DASHBOARD_TABS: ReadonlyArray<{ readonly id: DashboardTab; readonly label: string }> =
   [
     { id: "ACTIVE_SESSION", label: "Overview" },
     { id: "HISTORY", label: "History" },
+    { id: "FILTERS", label: "Filters" },
     { id: "SETTINGS", label: "Settings" },
     { id: "ARCHIVE", label: "Research" },
   ];

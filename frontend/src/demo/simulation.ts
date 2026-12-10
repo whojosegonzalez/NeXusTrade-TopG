@@ -11,7 +11,8 @@ import type {
 } from "@nexustrade/shared";
 
 import type { OverviewSession, SessionClosedTrade } from "../sessionTypes.js";
-import { createRandom, type Random } from "./random.js";
+import type { ObservationReport } from "../observationReport.js";
+import { createRandom, deriveSeed, type Random } from "./random.js";
 
 /** The daemon writes a snapshot every 3 s; the simulation moves in the same steps. */
 export const TICK_MS = 3_000;
@@ -220,10 +221,29 @@ export interface SimTrade extends SessionClosedTrade {
 
 export type SimStatus = "RUNNING" | "PAUSED" | "EXITING" | "COMPLETED" | "HALTED";
 
+/** What the daemon's observation tracker keeps per candidate, from first sight. */
+interface Observation {
+  readonly symbol: string;
+  readonly mintAddress: string;
+  readonly firstPriceSol: number;
+  readonly firstSeenMs: number;
+  cohort: "WATCHLIST_RADAR" | "FILTERED_REJECTED" | "EXECUTED_BUY";
+  rejectionReason?: string;
+  peakPriceSol: number;
+  lowestPriceSol: number;
+  lastSeenMs: number;
+}
+
 export interface SimulationState {
   readonly config: SimulationConfig;
   readonly random: Random;
+  /** Draws the health line's tick errors, apart from the market's draws. */
+  readonly healthRandom: Random;
   readonly market: MarketTuning;
+  /** Tick errors in a row, as the daemon counts them; demo streaks never reach its halt at 3. */
+  errorStreak: number;
+  /** Every candidate seen, kept after it leaves the watchlist, for the Filters report. */
+  readonly observations: Map<number, Observation>;
   tick: number;
   nowMs: number;
   status: SimStatus;
@@ -242,7 +262,10 @@ export function createSimulation(config: SimulationConfig): SimulationState {
   const state: SimulationState = {
     config,
     random: createRandom(config.seed),
+    healthRandom: createRandom(deriveSeed(config.seed, 7_777)),
     market: MARKETS[config.scenario ?? "mixed"],
+    errorStreak: 0,
+    observations: new Map(),
     tick: 0,
     nowMs: config.startedAtMs,
     status: "RUNNING",
@@ -270,6 +293,15 @@ export function stepSimulation(state: SimulationState): void {
   if (isFinished(state)) return;
   state.tick += 1;
   state.nowMs += TICK_MS;
+  // A feed hiccup now and then: an error, sometimes a second, then a clean tick resets it.
+  state.errorStreak =
+    state.errorStreak > 0
+      ? state.healthRandom.chance(0.4)
+        ? Math.min(2, state.errorStreak + 1)
+        : 0
+      : state.healthRandom.chance(0.003)
+        ? 1
+        : 0;
 
   for (const token of state.tokens) moveToken(state, token);
   for (const position of [...state.positions]) updatePosition(state, position);
@@ -425,6 +457,16 @@ function addToken(state: SimulationState, ageSec: number) {
   };
   state.tokens.push(token);
   state.tokensSeen += 1;
+  state.observations.set(id, {
+    symbol,
+    mintAddress: token.mintAddress,
+    firstPriceSol: token.priceSol,
+    firstSeenMs: state.nowMs,
+    cohort: "WATCHLIST_RADAR",
+    peakPriceSol: token.priceSol,
+    lowestPriceSol: token.priceSol,
+    lastSeenMs: state.nowMs,
+  });
   log(state, "INFO", "added to the watchlist", token);
 }
 
@@ -479,6 +521,13 @@ function moveToken(state: SimulationState, token: SimToken) {
   );
   token.buys5m = Math.round((token.tx5m * ratio) / (1 + ratio));
   token.sells5m = token.tx5m - token.buys5m;
+
+  const observation = state.observations.get(token.id);
+  if (observation) {
+    observation.peakPriceSol = Math.max(observation.peakPriceSol, token.priceSol);
+    observation.lowestPriceSol = Math.min(observation.lowestPriceSol, token.priceSol);
+    observation.lastSeenMs = state.nowMs;
+  }
 }
 
 function buyToSellRatio(token: SimToken): number {
@@ -531,6 +580,11 @@ function evaluateWatchlist(state: SimulationState) {
 function drop(state: SimulationState, token: SimToken, reason: string) {
   token.status = "DROPPED";
   token.rejectionReason = reason;
+  const observation = state.observations.get(token.id);
+  if (observation) {
+    observation.cohort = "FILTERED_REJECTED";
+    observation.rejectionReason = reason;
+  }
   log(state, "ALERT", `dropped: ${reason}`, token);
 }
 
@@ -558,6 +612,8 @@ function openPosition(state: SimulationState, token: SimToken) {
   state.cashSol -= costBasisSol;
   state.positions.push(position);
   token.status = "BUY_TRIGGERED";
+  const observation = state.observations.get(token.id);
+  if (observation) observation.cohort = "EXECUTED_BUY";
   log(state, "BUY", `bought ${costBasisSol} SOL at ${entryPriceSol.toPrecision(4)} SOL`, token);
 }
 
@@ -730,6 +786,10 @@ export function toSession(state: SimulationState, lastTickAtMs: number): Overvie
     winsCount: wins,
     lossesCount: losses,
     scratchesCount: state.trades.length - wins - losses,
+    // The health line: generated tick errors, and no unresolved positions in a simulation.
+    consecutiveErrorCount: state.errorStreak,
+    unresolvedPositionCount: 0,
+    currentCashSol: state.cashSol,
     openPositions: state.positions.map((position) => ({
       positionId: position.positionId,
       mintAddress: position.mintAddress,
@@ -769,5 +829,64 @@ export function toSession(state: SimulationState, lastTickAtMs: number): Overvie
       };
     }),
     recentActivityLogs: state.logs.map((entry) => ({ ...entry })),
+  };
+}
+
+const gainBps = (from: number, to: number) => Math.round((to / from - 1) * 10_000);
+
+/**
+ * The session's observation report, built as the daemon's tracker builds its own: missed winners
+ * are candidates not bought that rose 15% or more from the first price seen, avoided rugs are
+ * rejected ones that fell 30% or more.
+ */
+export function toObservationReport(state: SimulationState): ObservationReport {
+  const records = [...state.observations.values()];
+  const rejected = records.filter((record) => record.cohort === "FILTERED_REJECTED");
+  const breakdown: Record<string, number> = {};
+  for (const record of rejected) {
+    const reason = record.rejectionReason ?? "UNKNOWN";
+    breakdown[reason] = (breakdown[reason] ?? 0) + 1;
+  }
+  return {
+    generatedAt: new Date(state.nowMs).toISOString(),
+    totalCandidatesObserved: records.length,
+    executedBuysCount: records.filter((record) => record.cohort === "EXECUTED_BUY").length,
+    watchlistRadarCount: records.filter((record) => record.cohort === "WATCHLIST_RADAR").length,
+    filteredRejectedCount: rejected.length,
+    rejectionReasonBreakdown: breakdown,
+    missedWinners: records
+      .filter(
+        (record) =>
+          record.cohort !== "EXECUTED_BUY" &&
+          gainBps(record.firstPriceSol, record.peakPriceSol) >= 1_500,
+      )
+      .sort(
+        (left, right) =>
+          right.peakPriceSol / right.firstPriceSol - left.peakPriceSol / left.firstPriceSol,
+      )
+      .map((record) => ({
+        symbol: record.symbol,
+        mintAddress: record.mintAddress,
+        cohort: record.cohort,
+        ...(record.rejectionReason ? { rejectionReason: record.rejectionReason } : {}),
+        initialPriceSol: record.firstPriceSol,
+        peakPriceSol: record.peakPriceSol,
+        peakGainPct: gainBps(record.firstPriceSol, record.peakPriceSol) / 100,
+        durationMinutes: Math.max(1, Math.round((record.lastSeenMs - record.firstSeenMs) / 60_000)),
+      })),
+    avoidedRugs: rejected
+      .filter((record) => gainBps(record.firstPriceSol, record.lowestPriceSol) <= -3_000)
+      .sort(
+        (left, right) =>
+          left.lowestPriceSol / left.firstPriceSol - right.lowestPriceSol / right.firstPriceSol,
+      )
+      .map((record) => ({
+        symbol: record.symbol,
+        mintAddress: record.mintAddress,
+        ...(record.rejectionReason ? { rejectionReason: record.rejectionReason } : {}),
+        initialPriceSol: record.firstPriceSol,
+        lowestPriceSol: record.lowestPriceSol,
+        maxLossPct: gainBps(record.firstPriceSol, record.lowestPriceSol) / 100,
+      })),
   };
 }
