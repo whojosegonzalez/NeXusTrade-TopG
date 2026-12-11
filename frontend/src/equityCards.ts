@@ -14,7 +14,14 @@ import {
   sentenceCase,
   shortenMint,
 } from "./format.js";
-import { finite, tierWords, tradeOutcome, type TradeOutcome } from "./historyStats.js";
+import {
+  ENTRY_NOT_RECORDED,
+  entryNotRecorded,
+  finite,
+  tierWords,
+  tradeOutcome,
+  type TradeOutcome,
+} from "./historyStats.js";
 import type { SessionClosedTrade } from "./sessionTypes.js";
 
 export type Tone = "gain" | "loss" | "flat";
@@ -32,6 +39,8 @@ export interface CardContent {
   readonly subtitle?: string;
   readonly badge?: { readonly text: TradeOutcome; readonly tone: Tone };
   readonly rows: readonly CardRow[];
+  /** A line under the rows, such as why some of them are missing. */
+  readonly note?: string;
 }
 
 const OUTCOME_TONE: Readonly<Record<TradeOutcome, Tone>> = {
@@ -42,7 +51,9 @@ const OUTCOME_TONE: Readonly<Record<TradeOutcome, Tone>> = {
 
 /**
  * One closed trade: token, outcome by the ledger's rule, P/L, exit reason, prices, size, times,
- * the equity after it, and the peak gain and final tier only when the trade carries them.
+ * the equity after it, and the peak gain and final tier only when the trade carries them. A
+ * written-off or reconciled trade's entry, buy time and peak are stand-ins (see
+ * entryNotRecorded), so its card leaves them out, shows when it closed and says why.
  */
 export function tradeCard(
   trade: SessionClosedTrade,
@@ -51,6 +62,7 @@ export function tradeCard(
 ): CardContent {
   const outcome = tradeOutcome(trade.realizedPnlSol);
   const tone = outcome ? OUTCOME_TONE[outcome] : undefined;
+  const standIn = entryNotRecorded(trade.exitReason);
   const rows: CardRow[] = [];
   const add = (row: CardRow | undefined) => {
     if (row) rows.push(row);
@@ -72,7 +84,7 @@ export function tradeCard(
       ? { label: "Exit", value: exitReasonWords(trade.exitReason) }
       : undefined,
   );
-  if (finite(trade.entryPriceSol) && finite(trade.exitPriceSol)) {
+  if (!standIn && finite(trade.entryPriceSol) && finite(trade.exitPriceSol)) {
     const entry = formatPriceSol(trade.entryPriceSol);
     const exit = formatPriceSol(trade.exitPriceSol);
     add({
@@ -91,10 +103,11 @@ export function tradeCard(
       : undefined,
   );
   // Bought and sold share a row, local time, so the card fits inside the chart.
-  const bought = finite(trade.openedAtMs) ? formatClockTime(trade.openedAtMs, nowMs) : undefined;
+  const bought =
+    !standIn && finite(trade.openedAtMs) ? formatClockTime(trade.openedAtMs, nowMs) : undefined;
   const sold = finite(trade.closedAtMs)
     ? // On another day than now but the same day as the buy, the date isn't repeated.
-      finite(trade.openedAtMs) &&
+      bought !== undefined &&
       !sameLocalDay(trade.closedAtMs, nowMs) &&
       sameLocalDay(trade.closedAtMs, trade.openedAtMs)
       ? hoursMinutes(trade.closedAtMs)
@@ -109,10 +122,13 @@ export function tradeCard(
   } else if (bought) {
     add({ label: "Bought", value: bought });
   } else if (sold) {
-    add({ label: "Sold", value: sold });
+    add({ label: standIn ? "Closed" : "Sold", value: sold });
   }
   add(
-    finite(trade.openedAtMs) && finite(trade.closedAtMs) && trade.closedAtMs >= trade.openedAtMs
+    !standIn &&
+      finite(trade.openedAtMs) &&
+      finite(trade.closedAtMs) &&
+      trade.closedAtMs >= trade.openedAtMs
       ? { label: "Held", value: formatDurationShort((trade.closedAtMs - trade.openedAtMs) / 1000) }
       : undefined,
   );
@@ -122,7 +138,7 @@ export function tradeCard(
       : undefined,
   );
   add(
-    finite(trade.peakGainBps)
+    !standIn && finite(trade.peakGainBps)
       ? { label: "Peak gain", value: formatSignedPct(trade.peakGainBps / 100) }
       : undefined,
   );
@@ -136,6 +152,7 @@ export function tradeCard(
     title: trade.symbol ?? shortenMint(trade.mintAddress),
     ...(outcome && tone ? { badge: { text: outcome, tone } } : {}),
     rows,
+    ...(standIn ? { note: ENTRY_NOT_RECORDED } : {}),
   };
 }
 
@@ -171,7 +188,9 @@ export function cardLabel(card: CardContent, hint?: string): string {
     .filter(Boolean)
     .join(", ");
   const facts = card.rows.map((row) => row.spoken ?? `${row.label} ${row.value}`).join(". ");
-  return [`${head}.`, facts ? `${facts}.` : "", hint ?? ""].filter(Boolean).join(" ");
+  return [`${head}.`, facts ? `${facts}.` : "", card.note ?? "", hint ?? ""]
+    .filter(Boolean)
+    .join(" ");
 }
 
 function sameLocalDay(leftMs: number, rightMs: number): boolean {

@@ -16,7 +16,7 @@ import {
   sentenceCase,
   shortenMint,
 } from "../format.js";
-import { WIN_RULE_WORDS } from "../historyStats.js";
+import { ENTRY_NOT_RECORDED, entryNotRecorded, WIN_RULE_WORDS } from "../historyStats.js";
 import type { OverviewPosition, OverviewSession, SessionClosedTrade } from "../sessionTypes.js";
 
 export interface ActiveSessionViewProps {
@@ -566,12 +566,21 @@ function Trades({
                         {exitReasonWords(trade.exitReason)}
                       </span>
                     </td>
-                    <td className="num">
-                      <PriceMove from={trade.entryPriceSol} to={trade.exitPriceSol} />
-                      <span className="sub">
-                        held {formatDurationShort((trade.closedAtMs - trade.openedAtMs) / 1000)}
-                      </span>
-                    </td>
+                    {entryNotRecorded(trade.exitReason) ? (
+                      // A written-off or reconciled trade: its entry and buy time are stand-ins.
+                      <td className="num" data-testid="trade-exit-only">
+                        <span className="sr-only">Exit price </span>
+                        <Price value={trade.exitPriceSol} />
+                        <span className="sr-only">. {ENTRY_NOT_RECORDED}</span>
+                      </td>
+                    ) : (
+                      <td className="num">
+                        <PriceMove from={trade.entryPriceSol} to={trade.exitPriceSol} />
+                        <span className="sub">
+                          held {formatDurationShort((trade.closedAtMs - trade.openedAtMs) / 1000)}
+                        </span>
+                      </td>
+                    )}
                     <td className="num">
                       <span className={tradeDirection}>
                         {formatSignedSol(trade.realizedPnlSol)} SOL

@@ -48,6 +48,30 @@ const WIN = trade("win", 10, 0.1, {
 });
 const LOSS = trade("loss", 20, -0.05, { symbol: "LOSR" });
 const SCRATCH = trade("scratch", 30, 0, { exitReason: "STAGNANCY_TIMEOUT_EXIT" });
+// As the daemon writes them: the entry price and open time are the last observed price and time,
+// and the peak is a stand-in (0 for a write-off, max(P/L, 0) for a reconciliation).
+const WRITE_OFF = trade("writeoff", 40, -0.5, {
+  symbol: "RUGD",
+  exitReason: "FINAL_DISPOSAL_RUG_PULL",
+  entryPriceSol: 0.0000031,
+  exitPriceSol: 0,
+  proceedsSol: 0,
+  realizedPnlBps: -10_000,
+  peakGainBps: 0,
+  finalTier: "BASELINE",
+  openedAtMs: START_MS + 38 * 60_000,
+});
+const RECONCILED = trade("reconciled", 50, 0.02, {
+  symbol: "RECO",
+  exitReason: "MANUAL_RECONCILIATION",
+  entryPriceSol: 0.0000025,
+  exitPriceSol: 0.0000026,
+  realizedPnlBps: 400,
+  peakGainBps: 400,
+  finalTier: "TIER_1",
+  openedAtMs: START_MS + 49 * 60_000,
+});
+const NOT_RECORDED = "Entry price and timing weren't recorded for this trade.";
 
 function renderChart(
   props: Partial<Parameters<typeof EquityChart>[0]> = {},
@@ -186,16 +210,168 @@ describe("equity chart cards", () => {
     expect(screen.queryByTestId("equity-card")).toBeNull();
   });
 
-  it("reaches the dots with Tab, shows the card on focus, acts on Enter and Space, hides on Esc", () => {
+  it("shows a written-off trade's card without its stand-in entry, buy time, hold or peak", () => {
+    renderChart({ onSelectTrade: () => {} }, [WIN, WRITE_OFF, RECONCILED]);
+    fireEvent.pointerEnter(dot("writeoff"), { pointerType: "mouse" });
+
+    const { title, badge, rows, card } = readCard();
+    expect(title).toBe("RUGD");
+    expect(badge).toHaveTextContent("Loss");
+    expect(rows).toEqual({
+      "P/L": "−0.5000 SOL (−100.00%)",
+      Exit: "Written off",
+      Size: "0.5000 SOL",
+      Closed: formatClockTime(WRITE_OFF.closedAtMs, NOW_MS),
+      "Equity after": "9.6000 SOL",
+      "Final tier": "Baseline",
+    });
+    expect(card.querySelector(".equity-card-note")).toHaveTextContent(NOT_RECORDED);
+    // No holding period: its start is the last time the daemon saw the token, not the buy.
+    expect(screen.queryByTestId("equity-hold")).toBeNull();
+    expect(
+      screen
+        .getAllByTestId("equity-marker")
+        .find((marker) => marker.dataset.positionId === "writeoff"),
+    ).toHaveClass("highlighted");
+    expect(dot("writeoff")).toHaveAccessibleName(
+      `RUGD, loss. P/L −0.5000 SOL (−100.00%). Exit Written off. Size 0.5000 SOL at cost. Closed ${formatClockTime(WRITE_OFF.closedAtMs, NOW_MS)}. Equity after 9.6000 SOL. Final tier Baseline. ${NOT_RECORDED} Select to show it in the Trades table.`,
+    );
+  });
+
+  it("shows a reconciled trade's card the same way, with no hold shading on focus", () => {
+    renderChart({}, [WIN, WRITE_OFF, RECONCILED]);
+    act(() => dot("reconciled").focus());
+
+    const { title, rows, card } = readCard();
+    expect(title).toBe("RECO");
+    expect(rows).toEqual({
+      "P/L": "+0.0200 SOL (+4.00%)",
+      Exit: "Reconciled manually",
+      Size: "0.5000 SOL",
+      Closed: formatClockTime(RECONCILED.closedAtMs, NOW_MS),
+      "Equity after": "9.6200 SOL",
+      "Final tier": "Tier 1",
+    });
+    expect(card).toHaveTextContent(NOT_RECORDED);
+    expect(card).not.toHaveTextContent(/Entry →|Bought|Held|Peak/);
+    expect(dot("reconciled").getAttribute("aria-label")).not.toMatch(
+      /Entry 0|Bought|Held|Peak gain/,
+    );
+    expect(screen.queryByTestId("equity-hold")).toBeNull();
+
+    // A trade with a real entry still gets its shading.
+    act(() => dot("win").focus());
+    expect(screen.getByTestId("equity-hold")).toBeInTheDocument();
+    expect(readCard().card.querySelector(".equity-card-note")).toBeNull();
+  });
+
+  it("labels the axis in the app's 24-hour clock", () => {
+    const { container } = renderChart();
+    const axis = [...container.querySelectorAll("text.equity-axis")].map(
+      (text) => text.textContent,
+    );
+    expect(axis).toEqual([
+      "Start 10.0000",
+      formatClockTime(START_MS, NOW_MS),
+      formatClockTime(NOW_MS, NOW_MS),
+    ]);
+    expect(axis.join(" ")).not.toMatch(/AM|PM/);
+  });
+
+  it("makes the dots one tab stop in a labelled group, on the latest trade at first", () => {
+    renderChart({ onSelectTrade: () => {} });
+    const group = screen.getByRole("group", { name: /arrow keys/ });
+    expect(group).toHaveAccessibleName(
+      "3 closed trades on the chart, oldest to newest, then now. Left and right arrow keys move between them; Home and End jump to the first and the last.",
+    );
+    const nowDot = screen.getByTestId("equity-now-dot");
+    expect(within(group).getAllByTestId("equity-dot")).toEqual([
+      dot("win"),
+      dot("loss"),
+      dot("scratch"),
+    ]);
+    expect([...group.querySelectorAll('[tabindex="0"]')]).toEqual([dot("scratch")]);
+    expect([...group.querySelectorAll('[tabindex="-1"]')]).toEqual([
+      dot("win"),
+      dot("loss"),
+      nowDot,
+    ]);
+    // The figure's tab stops: that one dot, then the range button. Tab leaves the chart.
+    const figure = screen.getByRole("figure", { name: "Equity chart" });
+    const stops = [...figure.querySelectorAll<HTMLElement>("button, [tabindex]")].filter(
+      (element) => element.tabIndex >= 0,
+    );
+    expect(stops).toEqual([dot("scratch"), screen.getByRole("button", { name: "Session" })]);
+  });
+
+  it("moves with the arrow keys in time order, Now last, and with Home and End to the ends", () => {
+    renderChart();
+    const nowDot = screen.getByTestId("equity-now-dot");
+    act(() => dot("scratch").focus());
+
+    // The page doesn't scroll: the keys' defaults are cancelled.
+    expect(fireEvent.keyDown(dot("scratch"), { key: "ArrowLeft" })).toBe(false);
+    expect(dot("loss")).toHaveFocus();
+    expect(readCard().title).toBe("LOSR");
+    expect(dot("loss")).toHaveAttribute("tabindex", "0");
+    expect(dot("scratch")).toHaveAttribute("tabindex", "-1");
+
+    fireEvent.keyDown(dot("loss"), { key: "Home" });
+    expect(dot("win")).toHaveFocus();
+    fireEvent.keyDown(dot("win"), { key: "ArrowLeft" });
+    expect(dot("win")).toHaveFocus();
+    fireEvent.keyDown(dot("win"), { key: "ArrowRight" });
+    expect(dot("loss")).toHaveFocus();
+
+    fireEvent.keyDown(dot("loss"), { key: "End" });
+    expect(nowDot).toHaveFocus();
+    expect(nowDot).toHaveAttribute("tabindex", "0");
+    expect(readCard().title).toBe("Now");
+    fireEvent.keyDown(nowDot, { key: "ArrowRight" });
+    expect(nowDot).toHaveFocus();
+    fireEvent.keyDown(nowDot, { key: "ArrowLeft" });
+    expect(dot("scratch")).toHaveFocus();
+    expect(readCard().title).toBe("scra…pump");
+  });
+
+  it("enters on the dot focused last, else on the latest trade as trades arrive", () => {
+    const props = {
+      startingSol: 10,
+      startedAtMs: START_MS,
+      nowMs: NOW_MS,
+      currentEquitySol: 10.2,
+      openPositionCount: 1,
+    };
+    const later = trade("later", 45, 0.01);
+    const { rerender } = render(
+      <EquityChart {...props} trades={[WIN, LOSS]} closedTradesCount={2} />,
+    );
+    expect(dot("loss")).toHaveAttribute("tabindex", "0");
+    // Nothing focused yet: a new trade becomes the stop.
+    rerender(<EquityChart {...props} trades={[WIN, LOSS, later]} closedTradesCount={3} />);
+    expect(dot("later")).toHaveAttribute("tabindex", "0");
+
+    act(() => dot("win").focus());
+    act(() => dot("win").blur());
+    rerender(<EquityChart {...props} trades={[WIN, LOSS, later, SCRATCH]} closedTradesCount={4} />);
+    expect(dot("win")).toHaveAttribute("tabindex", "0");
+    expect(document.querySelectorAll('.equity-dots [tabindex="0"]')).toHaveLength(1);
+  });
+
+  it("makes the Now dot the stop when no trade has closed", () => {
+    renderChart({}, []);
+    const nowDot = screen.getByTestId("equity-now-dot");
+    expect(nowDot).toHaveAttribute("tabindex", "0");
+    expect(screen.getByRole("group", { name: "Equity now on the chart." })).toContainElement(
+      nowDot,
+    );
+  });
+
+  it("shows the card on focus, acts on Enter and Space, hides on Esc", () => {
     const onSelectTrade = vi.fn();
     renderChart({ onSelectTrade });
     const target = dot("win");
-    // Buttons in the tab order, oldest trade first.
     expect(target.tagName).toBe("BUTTON");
-    expect(target).not.toHaveAttribute("tabindex", "-1");
-    expect(
-      screen.getAllByTestId("equity-dot").map((element) => element.dataset.positionId),
-    ).toEqual(["win", "loss", "scratch"]);
 
     act(() => target.focus());
     expect(target).toHaveFocus();
@@ -254,8 +430,7 @@ describe("equity chart cards", () => {
   it("shows the Now card with current equity, unrealized P/L and open positions", () => {
     renderChart();
     const nowDot = screen.getByTestId("equity-now-dot");
-    expect(nowDot).toHaveAttribute("tabindex", "0");
-    // Last in the tab order and on top of the trades' targets, as it is last in time.
+    // Last in the arrow keys' order and on top of the trades' targets, as it is last in time.
     const targets = document.querySelectorAll(
       '[data-testid="equity-dot"], [data-testid="equity-now-dot"]',
     );

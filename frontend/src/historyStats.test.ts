@@ -5,6 +5,7 @@ import {
   breakdown,
   buildHistoryEquity,
   dailyPnl,
+  entryNotRecorded,
   givenBack,
   localDayKey,
   sessionFigures,
@@ -299,6 +300,34 @@ describe("given back from the peak", () => {
   it("is undefined for a trade that was never above its entry, or without a peak", () => {
     expect(givenBack(tradeC)).toBeUndefined();
     expect(givenBack(makeTrade({ peakGainBps: undefined as unknown as number }))).toBeUndefined();
+  });
+
+  it("is undefined for a reconciled trade, whose peak is a stand-in", () => {
+    // The daemon writes max(P/L, 0) as a reconciled trade's peak: 0 points, but not a fact.
+    const reconciled = makeTrade({
+      exitReason: "MANUAL_RECONCILIATION",
+      peakGainBps: 400,
+      finalPnlBps: 400,
+    });
+    expect(givenBack({ ...reconciled, exitReason: "RATCHET_TIER_1_BREACH" })).toEqual({
+      points: 0,
+      sol: 0,
+    });
+    expect(givenBack(reconciled)).toBeUndefined();
+  });
+});
+
+describe("trades with a stand-in entry", () => {
+  it("are the ones the daemon writes off or reconciles, by its own rule on the exit reason", () => {
+    expect(entryNotRecorded("FINAL_DISPOSAL")).toBe(true);
+    expect(entryNotRecorded("FINAL_DISPOSAL_RUG_PULL")).toBe(true);
+    expect(entryNotRecorded("MANUAL_RECONCILIATION")).toBe(true);
+    expect(entryNotRecorded("OPERATOR_RECONCILIATION_SALE")).toBe(true);
+    expect(entryNotRecorded("CATASTROPHIC_HARD_STOP")).toBe(false);
+    expect(entryNotRecorded("MANUAL_OPERATOR_EXIT")).toBe(false);
+    expect(entryNotRecorded("PRE_FINAL_DISPOSAL")).toBe(false);
+    expect(entryNotRecorded("")).toBe(false);
+    expect(entryNotRecorded(undefined)).toBe(false);
   });
 });
 

@@ -34,6 +34,8 @@ import {
   tierWords,
   tradesOf,
   dayBounds,
+  ENTRY_NOT_RECORDED,
+  entryNotRecorded,
   WIN_RULE_WORDS,
   type BreakdownRow,
   type HistoryRange,
@@ -658,6 +660,8 @@ function TradeRow({ trade, nowMs }: { readonly trade: HistoricalTrade; readonly 
       : undefined;
   const back = givenBack(trade);
   const pnl = finite(trade.finalPnlSol) ? trade.finalPnlSol : undefined;
+  // A written-off or reconciled trade: its entry, hold time and peak are stand-ins.
+  const standIn = entryNotRecorded(trade.exitReason);
 
   return (
     <tr data-testid="trade-row">
@@ -671,17 +675,27 @@ function TradeRow({ trade, nowMs }: { readonly trade: HistoricalTrade; readonly 
           {Number.isFinite(exitedAt) ? `Closed ${formatStarted(exitedAt, nowMs)}` : DASH}
         </span>
       </td>
-      <td className="num" title={`Entry ${entry.full} SOL, exit ${exit.full} SOL`}>
-        {entry.display} → {exit.display}
-      </td>
+      {standIn ? (
+        <td className="num" title={`Exit ${exit.full} SOL. ${ENTRY_NOT_RECORDED}`}>
+          <span className="sr-only">Exit price </span>
+          {exit.display}
+          <span className="sr-only">. {ENTRY_NOT_RECORDED}</span>
+        </td>
+      ) : (
+        <td className="num" title={`Entry ${entry.full} SOL, exit ${exit.full} SOL`}>
+          {entry.display} → {exit.display}
+        </td>
+      )}
       <td>
         {typeof trade.exitReason === "string" && trade.exitReason
           ? exitReasonWords(trade.exitReason)
           : DASH}
         <span className="sub">{tier ? `Final tier: ${tier}` : DASH}</span>
       </td>
-      <td className="num">
-        {finite(trade.holdDurationSeconds) ? formatDurationShort(trade.holdDurationSeconds) : DASH}
+      <td className="num" title={standIn ? ENTRY_NOT_RECORDED : undefined}>
+        {!standIn && finite(trade.holdDurationSeconds)
+          ? formatDurationShort(trade.holdDurationSeconds)
+          : DASH}
       </td>
       <td className="num">
         {pnl === undefined ? (
@@ -700,11 +714,13 @@ function TradeRow({ trade, nowMs }: { readonly trade: HistoricalTrade; readonly 
       <td
         className="num"
         title={
-          back
-            ? `Peak ${formatSignedPct(trade.peakGainBps / 100)}, exit ${formatSignedPct(trade.finalPnlBps / 100)}`
-            : finite(trade.peakGainBps)
-              ? "Never above its entry price"
-              : "Peak not recorded"
+          standIn
+            ? "Peak not recorded for this trade"
+            : back
+              ? `Peak ${formatSignedPct(trade.peakGainBps / 100)}, exit ${formatSignedPct(trade.finalPnlBps / 100)}`
+              : finite(trade.peakGainBps)
+                ? "Never above its entry price"
+                : "Peak not recorded"
         }
       >
         {back ? (

@@ -92,6 +92,23 @@ export function tradeOutcome(pnlSol: number): TradeOutcome | undefined {
   return "Scratch";
 }
 
+/**
+ * Whether a closed trade's entry price, buy time and peak are stand-ins. The daemon closes a
+ * written-off or reconciled position (reconcileUnresolvedPosition) with the last price and time
+ * it observed as the entry, and a peak it doesn't know. It picks these trades out by their exit
+ * reason, and so does this: it starts with FINAL_DISPOSAL or contains RECONCILIATION. The exit,
+ * P/L, size, close time and final tier of such a trade are real.
+ */
+export function entryNotRecorded(exitReason: unknown): boolean {
+  return (
+    typeof exitReason === "string" &&
+    (exitReason.startsWith("FINAL_DISPOSAL") || exitReason.includes("RECONCILIATION"))
+  );
+}
+
+/** What the dashboard says in place of a stand-in entry, buy time, hold time and peak. */
+export const ENTRY_NOT_RECORDED = "Entry price and timing weren't recorded for this trade.";
+
 /** Words for the rule, for tooltips. */
 export const WIN_RULE_WORDS =
   "Counted as the daemon's ledger counts them: a win is a trade closed with P/L above 0 SOL, a loss below 0, and a scratch at exactly 0. Win rate is wins over all trades.";
@@ -533,9 +550,10 @@ export interface GiveBack {
 
 /**
  * How much of its best gain a trade gave back before it closed. Undefined when the trade was
- * never above its entry, or the peak or exit isn't recorded.
+ * never above its entry, or the peak or exit isn't recorded, or its peak is a stand-in.
  */
 export function givenBack(trade: HistoricalTrade): GiveBack | undefined {
+  if (entryNotRecorded(trade.exitReason)) return undefined;
   if (!finite(trade.peakGainBps) || !finite(trade.finalPnlBps) || trade.peakGainBps <= 0) {
     return undefined;
   }

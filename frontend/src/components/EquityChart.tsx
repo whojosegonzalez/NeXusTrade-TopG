@@ -10,7 +10,8 @@ import {
 
 import { buildEquityPoints, layoutEquity, timeToX, type ChartFrame } from "../equity.js";
 import { cardLabel, nowCard, placeCard, tradeCard, type CardContent } from "../equityCards.js";
-import { direction, formatNumber } from "../format.js";
+import { direction, formatClockTime, formatNumber } from "../format.js";
+import { entryNotRecorded } from "../historyStats.js";
 import { useElementWidth } from "../hooks/useElementWidth.js";
 import type { SessionClosedTrade } from "../sessionTypes.js";
 
@@ -110,6 +111,13 @@ function sameTarget(left: Target | undefined, right: Target | undefined): boolea
   return left.kind === "now" || (right.kind === "trade" && left.id === right.id);
 }
 
+function targetKey(target: Target): string {
+  return target.kind === "now" ? "now" : `trade:${target.id}`;
+}
+
+/** Keys that move focus among the dots: one step in time, or to either end. */
+const MOVE_KEYS = new Set(["ArrowLeft", "ArrowRight", "Home", "End"]);
+
 const SELECT_HINT = "Select to show it in the Trades table.";
 
 function EquityPlot({
@@ -142,6 +150,9 @@ function EquityPlot({
   const [dismissed, setDismissed] = useState(false);
   const lastPointerType = useRef<string | undefined>(undefined);
   const active = dismissed ? undefined : (hovered ?? focused ?? tapped);
+  // The dots are one tab stop (a roving tabindex): the dot focused last, else the latest trade.
+  const [lastFocused, setLastFocused] = useState<Target>();
+  const dotElements = useRef(new Map<string, HTMLElement>());
 
   useEffect(() => {
     if (!active) return;
@@ -204,9 +215,48 @@ function EquityPlot({
     : active?.kind === "now" && now && nowContent
       ? { card: nowContent, anchor: now }
       : undefined;
-  const holdStartX = activeMarker
-    ? timeToX(layout, frame, activeMarker.trade.openedAtMs)
-    : undefined;
+  // No shade for a written-off or reconciled trade: its buy time is a stand-in.
+  // The dots in time order, the Now dot last: the order the arrow keys move in.
+  const order: Target[] = [
+    ...markers.map((marker): Target => ({ kind: "trade", id: marker.trade.positionId })),
+    ...(now && nowContent ? [{ kind: "now" } as const] : []),
+  ];
+  const latestTrade = markers.length > 0 ? order[markers.length - 1] : order[0];
+  const tabStop =
+    lastFocused && order.some((target) => sameTarget(target, lastFocused))
+      ? lastFocused
+      : latestTrade;
+  const groupLabel =
+    markers.length === 0
+      ? "Equity now on the chart."
+      : `${markers.length} closed ${markers.length === 1 ? "trade" : "trades"} on the chart, oldest to newest${
+          now && nowContent ? ", then now" : ""
+        }. Left and right arrow keys move between them; Home and End jump to the first and the last.`;
+  const registerDot = (target: Target) => (element: HTMLElement | null) => {
+    if (element) dotElements.current.set(targetKey(target), element);
+    else dotElements.current.delete(targetKey(target));
+  };
+  const moveFocus = (from: Target, key: string) => {
+    const index = order.findIndex((target) => sameTarget(target, from));
+    if (index < 0) return;
+    const last = order.length - 1;
+    const next =
+      key === "Home"
+        ? 0
+        : key === "End"
+          ? last
+          : key === "ArrowRight"
+            ? Math.min(index + 1, last)
+            : Math.max(index - 1, 0);
+    const target = order[next]!;
+    setLastFocused(target);
+    dotElements.current.get(targetKey(target))?.focus();
+  };
+
+  const holdStartX =
+    activeMarker && !entryNotRecorded(activeMarker.trade.exitReason)
+      ? timeToX(layout, frame, activeMarker.trade.openedAtMs)
+      : undefined;
 
   /** Pointer, focus, tap, keyboard and click handling shared by every dot. */
   const dotEvents = (target: Target, onActivate: (() => void) | undefined) => ({
@@ -226,12 +276,20 @@ function EquityPlot({
     onMouseDown: (event: ReactMouseEvent) => event.preventDefault(),
     onFocus: () => {
       setFocused(target);
+      setLastFocused(target);
       setDismissed(false);
     },
     onBlur: () => setFocused((current) => (sameTarget(current, target) ? undefined : current)),
-    // Enter and Space act as a click does. Cancelling the key's default stops the browser from
-    // also clicking, so the action runs once.
+    tabIndex: sameTarget(target, tabStop) ? 0 : -1,
+    ref: registerDot(target),
+    // The arrow keys, Home and End move between the dots. Enter and Space act as a click does;
+    // cancelling the key's default stops the browser from also clicking, so the action runs once.
     onKeyDown: (event: ReactKeyboardEvent) => {
+      if (MOVE_KEYS.has(event.key)) {
+        event.preventDefault();
+        moveFocus(target, event.key);
+        return;
+      }
       if (event.key !== "Enter" && event.key !== " ") return;
       event.preventDefault();
       onActivate?.();
@@ -322,40 +380,41 @@ function EquityPlot({
           );
         })}
         <text className="equity-axis" x={frame.padLeft} y={HEIGHT - 8}>
-          {formatClock(layout.startT)}
+          {formatClockTime(layout.startT, nowMs)}
         </text>
         <text className="equity-axis" x={width - frame.padRight} y={HEIGHT - 8} textAnchor="end">
-          {formatClock(layout.endT)}
+          {formatClockTime(layout.endT, nowMs)}
         </text>
       </svg>
-      {markers.map(({ x, y, trade, card }) => (
-        <button
-          key={trade.positionId}
-          type="button"
-          className="equity-dot"
-          style={{ left: x, top: y }}
-          aria-label={cardLabel(card, onSelectTrade ? SELECT_HINT : undefined)}
-          data-testid="equity-dot"
-          data-position-id={trade.positionId}
-          {...dotEvents(
-            { kind: "trade", id: trade.positionId },
-            onSelectTrade ? () => onSelectTrade(trade.positionId) : undefined,
-          )}
-        />
-      ))}
-      {/* After the trades: on top where the last trade closed just before now, and last in the
-          tab order, as it is in time. */}
-      {now && nowContent && (
-        <span
-          className="equity-dot equity-dot-now"
-          style={{ left: now.x, top: now.y }}
-          role="img"
-          tabIndex={0}
-          aria-label={cardLabel(nowContent)}
-          data-testid="equity-now-dot"
-          {...dotEvents({ kind: "now" }, undefined)}
-        />
-      )}
+      <div className="equity-dots" role="group" aria-label={groupLabel}>
+        {markers.map(({ x, y, trade, card }) => (
+          <button
+            key={trade.positionId}
+            type="button"
+            className="equity-dot"
+            style={{ left: x, top: y }}
+            aria-label={cardLabel(card, onSelectTrade ? SELECT_HINT : undefined)}
+            data-testid="equity-dot"
+            data-position-id={trade.positionId}
+            {...dotEvents(
+              { kind: "trade", id: trade.positionId },
+              onSelectTrade ? () => onSelectTrade(trade.positionId) : undefined,
+            )}
+          />
+        ))}
+        {/* After the trades: on top where the last trade closed just before now, and last, as
+            it is in time. */}
+        {now && nowContent && (
+          <span
+            className="equity-dot equity-dot-now"
+            style={{ left: now.x, top: now.y }}
+            role="img"
+            aria-label={cardLabel(nowContent)}
+            data-testid="equity-now-dot"
+            {...dotEvents({ kind: "now" }, undefined)}
+          />
+        )}
+      </div>
       {shown && <ChartCard card={shown.card} anchor={shown.anchor} width={width} />}
     </div>
   );
@@ -406,10 +465,7 @@ function ChartCard({
           </div>
         ))}
       </dl>
+      {card.note && <p className="equity-card-note">{card.note}</p>}
     </div>
   );
-}
-
-function formatClock(ms: number): string {
-  return new Date(ms).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
 }

@@ -279,6 +279,70 @@ describe("ActiveSessionView (Overview)", () => {
     expect(within(oldest).getByText("−10.27%")).toHaveClass("loss");
   });
 
+  it("shows only the exit price of a written-off or reconciled trade, with no hold time", () => {
+    const notRecorded = "Entry price and timing weren't recorded for this trade.";
+    // As the daemon writes them: the entry price and open time are the last observed ones.
+    const writeOff = {
+      positionId: "pos-writeoff",
+      mintAddress: "RugdMintAddress11111111111111111111111pump",
+      symbol: "RUGD",
+      entryPriceSol: 0.0000031,
+      exitPriceSol: 0,
+      costBasisSol: 0.5,
+      proceedsSol: 0,
+      realizedPnlSol: -0.5,
+      realizedPnlBps: -10_000,
+      exitReason: "FINAL_DISPOSAL_RUG_PULL",
+      openedAtMs: startedAtMs + 2_000_000,
+      closedAtMs: startedAtMs + 2_100_000,
+      peakGainBps: 0,
+      finalTier: "BASELINE",
+    };
+    const reconciled = {
+      positionId: "pos-reconciled",
+      mintAddress: "RecoMintAddress11111111111111111111111pump",
+      symbol: "RECO",
+      entryPriceSol: 0.0000025,
+      exitPriceSol: 0.0000026,
+      costBasisSol: 0.5,
+      proceedsSol: 0.52,
+      realizedPnlSol: 0.02,
+      realizedPnlBps: 400,
+      exitReason: "MANUAL_RECONCILIATION",
+      openedAtMs: startedAtMs + 2_200_000,
+      closedAtMs: startedAtMs + 2_300_000,
+      peakGainBps: 400,
+      finalTier: "TIER_1",
+    };
+    render(
+      <ActiveSessionView
+        session={{
+          ...mockSession,
+          closedTrades: [...mockSession.closedTrades!, writeOff, reconciled],
+          closedTradesCount: 4,
+        }}
+      />,
+    );
+
+    for (const [id, words, exitText] of [
+      ["pos-writeoff", "Written off", "0"],
+      ["pos-reconciled", "Reconciled manually", "0.0₅2600"],
+    ] as const) {
+      const row = screen.getByTestId(`trade-${id}`);
+      expect(within(row).getByText(words)).toBeDefined();
+      const cell = within(row).getByTestId("trade-exit-only");
+      expect(within(cell).getByText(exitText)).toBeDefined();
+      expect(cell).toHaveTextContent(`Exit price ${exitText}`);
+      expect(cell).toHaveTextContent(notRecorded);
+      expect(row).not.toHaveTextContent("→");
+      expect(row).not.toHaveTextContent(/held/);
+    }
+    // A trade with a real entry keeps both prices and its hold time.
+    const sealcat = screen.getByTestId("trade-pos-new");
+    expect(within(sealcat).getByText("held 7m 25s")).toBeDefined();
+    expect(within(sealcat).queryByTestId("trade-exit-only")).toBeNull();
+  });
+
   it("shows trade empty states", () => {
     const { rerender } = render(
       <ActiveSessionView

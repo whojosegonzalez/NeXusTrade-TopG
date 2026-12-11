@@ -812,6 +812,10 @@ caption {
   color: var(--text-muted);
   margin-bottom: var(--space-1);
 }
+.equity-card-note {
+  color: var(--text-muted);
+  margin-top: var(--space-1);
+}
 .equity-card dl {
   display: grid;
   grid-template-columns: auto 1fr;

@@ -260,6 +260,70 @@ describe("HistoryView", () => {
     expect(screen.queryAllByTestId("trade-row")).toHaveLength(0);
   });
 
+  it("leaves out the entry price, hold time and give-back of written-off and reconciled trades", () => {
+    const notRecorded = "Entry price and timing weren't recorded for this trade.";
+    // As the daemon writes them: the entry price and time are the last observed ones, and the
+    // peak a stand-in.
+    const writeOff = makeTrade({
+      symbol: "RUGD",
+      exitReason: "FINAL_DISPOSAL_RUG_PULL",
+      entryPriceSol: 0.0000031,
+      exitPriceSol: 0,
+      enteredAt: at(10, 3, 10, 50),
+      exitedAt: at(10, 3, 11),
+      holdDurationSeconds: 600,
+      peakGainBps: 0,
+      finalPnlBps: -10_000,
+      finalPnlSol: -0.5,
+      finalTier: "BASELINE",
+    });
+    const reconciled = makeTrade({
+      symbol: "RECO",
+      exitReason: "MANUAL_RECONCILIATION",
+      entryPriceSol: 0.0000025,
+      exitPriceSol: 0.0000026,
+      enteredAt: at(10, 3, 11, 50),
+      exitedAt: at(10, 3, 12),
+      holdDurationSeconds: 600,
+      peakGainBps: 400,
+      finalPnlBps: 400,
+      finalPnlSol: 0.02,
+      finalTier: "TIER_1",
+    });
+    const session = makeSession({
+      sessionId: "session-stand-ins",
+      startedAt: at(10, 3, 10),
+      endedAt: at(10, 3, 14),
+      trades: [writeOff, reconciled],
+    });
+    render(<HistoryView sessions={[session]} nowMs={FIXTURE_NOW} />);
+    fireEvent.click(within(rowFor("session-stand-ins")).getByRole("button"));
+
+    const [first, second] = screen.getAllByTestId("trade-row") as [HTMLElement, HTMLElement];
+    expect(cells(first).map((cell) => cell.textContent)).toEqual([
+      "RUGDClosed Oct 3, 11:00",
+      `Exit price 0. ${notRecorded}`,
+      "Written offFinal tier: Baseline",
+      "—",
+      "−0.5000 SOL−100.00%",
+      "—",
+    ]);
+    expect(cells(second).map((cell) => cell.textContent)).toEqual([
+      "RECOClosed Oct 3, 12:00",
+      `Exit price 0.0₅2600. ${notRecorded}`,
+      "Reconciled manuallyFinal tier: Tier 1",
+      "—",
+      "+0.0200 SOL+4.00%",
+      "—",
+    ]);
+    for (const row of [first, second]) {
+      expect(cells(row)[1]).toHaveAttribute("title", expect.stringContaining(notRecorded));
+      expect(cells(row)[3]).toHaveAttribute("title", notRecorded);
+      expect(cells(row)[5]).toHaveAttribute("title", "Peak not recorded for this trade");
+    }
+    expect(cells(second)[1]).toHaveAttribute("title", `Exit 0.000002600 SOL. ${notRecorded}`);
+  });
+
   it("shows — for the gain given back by a trade that never rose above its entry", () => {
     render(<HistoryView sessions={LEDGER} nowMs={FIXTURE_NOW} />);
     fireEvent.click(within(rowFor("session-two")).getByRole("button"));
