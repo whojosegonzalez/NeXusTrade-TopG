@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import type { LivePaperPosition } from "@nexustrade/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { formatClockTime } from "../format.js";
 import type { OverviewSession } from "../sessionTypes.js";
 import { ActiveSessionView, TRADE_FLASH_MS, positionOpenedAtMs } from "./ActiveSessionView.js";
 
@@ -382,6 +383,19 @@ describe("ActiveSessionView (Overview)", () => {
     expect(feed).not.toHaveAttribute("open");
     expect(within(feed).getByText("Raw activity (2)")).toBeDefined();
     expect(within(feed).getByText("POPCAT stop floor advanced to TIER 1 (+20.0%)")).toBeDefined();
+  });
+
+  it("times the raw activity in the app's 24-hour clock", () => {
+    render(<ActiveSessionView session={mockSession} />);
+    const feed = screen.getByRole("group", { name: "Activity Feed" });
+    const times = [...feed.querySelectorAll("td.activity-time")].map((cell) => cell.textContent);
+    // The feed's clock is the session's: started an hour ago, so both entries are today.
+    const nowMs = startedAtMs + 3_600_000;
+    expect(times).toEqual([
+      formatClockTime(startedAtMs + 3_500_000, nowMs),
+      formatClockTime(startedAtMs + 3_000_000, nowMs),
+    ]);
+    for (const time of times) expect(time).toMatch(/^\d{2}:\d{2}:\d{2}$/);
   });
 
   it("shows the watchlist", () => {

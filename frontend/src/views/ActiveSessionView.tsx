@@ -8,6 +8,7 @@ import { Watchlist } from "../components/Watchlist.js";
 import {
   direction,
   exitReasonWords,
+  formatClockTime,
   formatDurationShort,
   formatNumber,
   formatPriceSol,
@@ -603,6 +604,8 @@ function Trades({
 
 function ActivityFeed({ session }: { readonly session: OverviewSession }) {
   const logs = session.recentActivityLogs;
+  // The session's clock, as the rest of the Overview uses: today's entries show seconds.
+  const nowMs = sessionNowMs(session);
   return (
     <details className="raw-feed" aria-label="Activity Feed">
       <summary>Raw activity ({logs.length})</summary>
@@ -626,7 +629,7 @@ function ActivityFeed({ session }: { readonly session: OverviewSession }) {
             <tbody>
               {logs.map((log, index) => (
                 <tr key={`${log.timestamp}-${index}`}>
-                  <td className="activity-time">{new Date(log.timestamp).toLocaleTimeString()}</td>
+                  <td className="activity-time">{formatClockTime(log.timestamp, nowMs)}</td>
                   <td className="activity-type">{sentenceCase(log.type)}</td>
                   <td>
                     {log.mintAddress ? (
