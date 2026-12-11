@@ -655,6 +655,7 @@ caption {
   margin: var(--space-5) 0 0;
 }
 .equity-plot {
+  position: relative;
   width: 100%;
 }
 .equity-plot svg {
@@ -734,6 +735,99 @@ caption {
 }
 .equity-marker.flat {
   fill: var(--text-muted);
+}
+.equity-marker.highlighted {
+  stroke: var(--text);
+}
+/* The holding period of the trade under the pointer or focus: from its buy to its sell. */
+.equity-hold {
+  fill: var(--accent-soft);
+}
+/* Each dot's target: larger than the dot, for the pointer and taps, and focusable. */
+.equity-dot {
+  position: absolute;
+  width: 22px;
+  height: 22px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  transform: translate(-50%, -50%);
+  cursor: pointer;
+}
+.equity-dot-now {
+  cursor: default;
+}
+.equity-dot:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.equity-card {
+  position: absolute;
+  z-index: 2;
+  width: 17.5rem;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  font-size: 0.75rem;
+  line-height: 1.3;
+  pointer-events: none;
+}
+.equity-card p {
+  margin: 0;
+}
+.equity-card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-1);
+}
+.equity-card-title {
+  font-weight: 600;
+  font-size: var(--fs-sm);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.equity-card-badge {
+  flex: none;
+  font-weight: 600;
+}
+.equity-card-badge.gain,
+.equity-card dd.gain {
+  color: var(--gain);
+}
+.equity-card-badge.loss,
+.equity-card dd.loss {
+  color: var(--loss);
+}
+.equity-card-badge.flat {
+  color: var(--text-muted);
+}
+.equity-card-sub {
+  color: var(--text-muted);
+  margin-bottom: var(--space-1);
+}
+.equity-card dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 1px var(--space-3);
+  margin: 0;
+}
+.equity-card dl > div {
+  display: contents;
+}
+.equity-card dt {
+  color: var(--text-muted);
+}
+.equity-card dd {
+  margin: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 .equity-axis {
   fill: var(--text-muted);
@@ -1113,6 +1207,13 @@ button.calendar-day {
 .trades-table th:last-child,
 .trades-table td:last-child {
   padding-right: var(--space-3);
+}
+/* A trade picked on the equity chart: highlighted for a few seconds. */
+.trades-table tr.trade-flash td {
+  background: var(--accent-soft);
+}
+.trades-table tbody td {
+  transition: background-color 0.4s;
 }
 .breakdowns {
   display: grid;

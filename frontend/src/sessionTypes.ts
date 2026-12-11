@@ -3,8 +3,18 @@ import type { ActiveSessionTelemetry, ClosedTrade, LivePaperPosition } from "@ne
 // Declared here rather than in `shared`: `shared` is a pinned dependency of the paper runner
 // (see RUNNER_DEPENDENCY_PATHS in backend/src/scripts/paper-pilot-handoff.ts).
 
-/** A closed trade as the paper daemon's session file records it; `symbol` is optional there. */
-export type SessionClosedTrade = ClosedTrade & { readonly symbol?: string };
+/**
+ * A closed trade as the paper daemon's session file records it. The daemon also writes the peak
+ * gain and the final ratchet tier, which the dev API passes through untouched; other sources may
+ * leave them out, as they may `symbol`.
+ */
+export type SessionClosedTrade = ClosedTrade & {
+  readonly symbol?: string;
+  /** The highest gain the position reached, in basis points. */
+  readonly peakGainBps?: number;
+  /** The ratchet tier the position closed in: BASELINE, TIER_1 or TIER_2. */
+  readonly finalTier?: string;
+};
 
 /**
  * An open position with the size fields of the daemon's `PaperPosition`, which the dev API's

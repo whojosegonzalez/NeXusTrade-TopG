@@ -86,6 +86,23 @@ describe("demo mode makes no requests", () => {
       expect(elapsed()).not.toBe(before);
       expect(elapsed()).toMatch(/^4\dm/);
 
+      // The equity chart's cards and its link to the Trades table work here too.
+      const dots = page.getAllByTestId("equity-dot");
+      expect(dots.length).toBeGreaterThan(0);
+      const first = dots[0]!;
+      fireEvent.pointerEnter(first);
+      expect(page.getByTestId("equity-card")).toHaveTextContent(/Win|Loss|Scratch/);
+      expect(page.getByTestId("equity-hold")).toBeInTheDocument();
+      fireEvent.pointerLeave(first);
+      fireEvent.click(first);
+      expect(page.getByTestId(`trade-${first.dataset.positionId}`)).toHaveClass("trade-flash");
+      const nowDot = page.getByTestId("equity-now-dot");
+      act(() => nowDot.focus());
+      expect(page.getByTestId("equity-card")).toHaveTextContent(/^Now/);
+      fireEvent.keyDown(nowDot, { key: "Escape" });
+      expect(page.queryByTestId("equity-card")).not.toBeInTheDocument();
+      act(() => nowDot.blur());
+
       fireEvent.click(page.getByRole("button", { name: "Start exiting" }));
       vi.spyOn(window, "confirm").mockReturnValue(true);
       fireEvent.click(page.getByRole("button", { name: "Emergency stop" }));

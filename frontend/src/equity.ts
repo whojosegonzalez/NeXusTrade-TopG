@@ -125,3 +125,11 @@ export function layoutEquity(
     endT: finalT,
   };
 }
+
+/** The x of a time in the frame of a layout, clamped to the chart's time span. */
+export function timeToX(layout: EquityLayout, frame: ChartFrame, t: number): number {
+  const spanT = layout.endT > layout.startT ? layout.endT - layout.startT : 1;
+  const clamped = Math.min(Math.max(t, layout.startT), layout.endT);
+  const plotWidth = frame.width - frame.padLeft - frame.padRight;
+  return Math.round((frame.padLeft + ((clamped - layout.startT) / spanT) * plotWidth) * 100) / 100;
+}

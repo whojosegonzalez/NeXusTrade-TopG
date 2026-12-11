@@ -1,12 +1,16 @@
-import { buildEquityPoints, layoutEquity, type ChartFrame } from "../equity.js";
 import {
-  direction,
-  exitReasonWords,
-  formatNumber,
-  formatSignedPct,
-  formatSignedSol,
-  shortenMint,
-} from "../format.js";
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
+
+import { buildEquityPoints, layoutEquity, timeToX, type ChartFrame } from "../equity.js";
+import { cardLabel, nowCard, placeCard, tradeCard, type CardContent } from "../equityCards.js";
+import { direction, formatNumber } from "../format.js";
 import { useElementWidth } from "../hooks/useElementWidth.js";
 import type { SessionClosedTrade } from "../sessionTypes.js";
 
@@ -24,6 +28,12 @@ export interface EquityChartProps {
   /** Equity now, open positions at current prices: the headline figure. */
   readonly currentEquitySol?: number | undefined;
   readonly openPositionCount?: number;
+  /** Unrealized P/L of the open positions, for the "now" card. */
+  readonly unrealizedPnlSol?: number | undefined;
+  /** A trade highlighted from elsewhere, such as a hovered row of the Trades table. */
+  readonly linkedTradeId?: string | undefined;
+  /** Called when a trade's dot is clicked, or pressed with Enter or Space. */
+  readonly onSelectTrade?: ((positionId: string) => void) | undefined;
 }
 
 export function EquityChart({
@@ -34,6 +44,9 @@ export function EquityChart({
   closedTradesCount,
   currentEquitySol,
   openPositionCount = 0,
+  unrealizedPnlSol,
+  linkedTradeId,
+  onSelectTrade,
 }: EquityChartProps) {
   const current =
     currentEquitySol !== undefined && Number.isFinite(currentEquitySol)
@@ -49,6 +62,10 @@ export function EquityChart({
           nowMs={nowMs}
           trades={trades}
           currentSol={current}
+          unrealizedPnlSol={unrealizedPnlSol}
+          openPositionCount={openPositionCount}
+          linkedTradeId={linkedTradeId}
+          onSelectTrade={onSelectTrade}
         />
       ) : (
         <div className="equity-empty">
@@ -86,20 +103,70 @@ function LegendSwatch({ dashed }: { readonly dashed: boolean }) {
   );
 }
 
+type Target = { readonly kind: "trade"; readonly id: string } | { readonly kind: "now" };
+
+function sameTarget(left: Target | undefined, right: Target | undefined): boolean {
+  if (!left || !right || left.kind !== right.kind) return false;
+  return left.kind === "now" || (right.kind === "trade" && left.id === right.id);
+}
+
+const SELECT_HINT = "Select to show it in the Trades table.";
+
 function EquityPlot({
   startingSol,
   startedAtMs,
   nowMs,
   trades,
   currentSol,
+  unrealizedPnlSol,
+  openPositionCount,
+  linkedTradeId,
+  onSelectTrade,
 }: {
   readonly startingSol: number;
   readonly startedAtMs: number;
   readonly nowMs: number;
   readonly trades: readonly SessionClosedTrade[];
   readonly currentSol: number | undefined;
+  readonly unrealizedPnlSol: number | undefined;
+  readonly openPositionCount: number | undefined;
+  readonly linkedTradeId: string | undefined;
+  readonly onSelectTrade: ((positionId: string) => void) | undefined;
 }) {
   const { width, ref } = useElementWidth(FALLBACK_WIDTH);
+  // A card shows for the dot under the pointer, else the focused one, else the one tapped last.
+  const [hovered, setHovered] = useState<Target>();
+  const [focused, setFocused] = useState<Target>();
+  const [tapped, setTapped] = useState<Target>();
+  // Esc hides the card until the pointer, focus or a tap picks a dot again.
+  const [dismissed, setDismissed] = useState(false);
+  const lastPointerType = useRef<string | undefined>(undefined);
+  const active = dismissed ? undefined : (hovered ?? focused ?? tapped);
+
+  useEffect(() => {
+    if (!active) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setDismissed(true);
+        setTapped(undefined);
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [active]);
+
+  useEffect(() => {
+    if (!tapped) return;
+    // A tap anywhere but on a dot puts the tapped card away.
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (target instanceof Element && target.closest(".equity-dot")) return;
+      setTapped(undefined);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [tapped]);
+
   const frame: ChartFrame = {
     width,
     height: HEIGHT,
@@ -119,6 +186,75 @@ function EquityPlot({
       ? `${realized}.`
       : `${realized}; ${formatNumber(currentSol, 4)} SOL now, with open positions at current prices.`;
 
+  const markers = layout.markers.map(({ x, y, point }) => {
+    const trade = point.trade!;
+    return { x, y, trade, card: tradeCard(trade, point.equitySol, nowMs) };
+  });
+  const now = layout.now && currentSol !== undefined ? layout.now : undefined;
+  const nowContent =
+    now && currentSol !== undefined
+      ? nowCard({ currentSol, unrealizedPnlSol, openPositionCount })
+      : undefined;
+  const activeMarker =
+    active?.kind === "trade"
+      ? markers.find((marker) => marker.trade.positionId === active.id)
+      : undefined;
+  const shown = activeMarker
+    ? { card: activeMarker.card, anchor: { x: activeMarker.x, y: activeMarker.y } }
+    : active?.kind === "now" && now && nowContent
+      ? { card: nowContent, anchor: now }
+      : undefined;
+  const holdStartX = activeMarker
+    ? timeToX(layout, frame, activeMarker.trade.openedAtMs)
+    : undefined;
+
+  /** Pointer, focus, tap, keyboard and click handling shared by every dot. */
+  const dotEvents = (target: Target, onActivate: (() => void) | undefined) => ({
+    onPointerEnter: (event: ReactPointerEvent) => {
+      if (event.pointerType === "touch") return;
+      setHovered(target);
+      setDismissed(false);
+    },
+    onPointerLeave: (event: ReactPointerEvent) => {
+      if (event.pointerType === "touch") return;
+      setHovered((current) => (sameTarget(current, target) ? undefined : current));
+    },
+    onPointerDown: (event: ReactPointerEvent) => {
+      lastPointerType.current = event.pointerType;
+    },
+    // A mouse click shouldn't move focus to the dot, or its card would stay after the pointer left.
+    onMouseDown: (event: ReactMouseEvent) => event.preventDefault(),
+    onFocus: () => {
+      setFocused(target);
+      setDismissed(false);
+    },
+    onBlur: () => setFocused((current) => (sameTarget(current, target) ? undefined : current)),
+    // Enter and Space act as a click does. Cancelling the key's default stops the browser from
+    // also clicking, so the action runs once.
+    onKeyDown: (event: ReactKeyboardEvent) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      onActivate?.();
+    },
+    onClick: () => {
+      const touch = lastPointerType.current === "touch";
+      lastPointerType.current = undefined;
+      if (touch) {
+        // On a touch screen the first tap shows the card; tapping the same dot again acts.
+        if (!sameTarget(tapped, target) || dismissed) {
+          setTapped(target);
+          setDismissed(false);
+          return;
+        }
+        if (!onActivate) {
+          setTapped(undefined);
+          return;
+        }
+      }
+      onActivate?.();
+    },
+  });
+
   return (
     <div className="equity-plot" ref={ref}>
       <svg
@@ -128,6 +264,16 @@ function EquityPlot({
         role="img"
         aria-label={summary}
       >
+        {activeMarker && holdStartX !== undefined && (
+          <rect
+            className="equity-hold"
+            x={holdStartX}
+            y={frame.padTop}
+            width={Math.max(activeMarker.x - holdStartX, 1)}
+            height={HEIGHT - frame.padTop - frame.padBottom}
+            data-testid="equity-hold"
+          />
+        )}
         <line
           className="equity-start"
           x1={frame.padLeft}
@@ -150,33 +296,29 @@ function EquityPlot({
             data-testid="equity-open"
           />
         )}
-        {layout.now && currentSol !== undefined && (
+        {now && (
           <circle
             className={`equity-now ${lineDirection}`}
-            cx={layout.now.x}
-            cy={layout.now.y}
-            r={4}
+            cx={now.x}
+            cy={now.y}
+            r={active?.kind === "now" ? 5 : 4}
             data-testid="equity-now"
-          >
-            <title>{`Now: ${formatNumber(currentSol, 4)} SOL with open positions at current prices`}</title>
-          </circle>
+          />
         )}
-        {layout.markers.map(({ x, y, point }) => {
-          const trade = point.trade!;
-          const name = trade.symbol ?? shortenMint(trade.mintAddress);
+        {markers.map(({ x, y, trade }) => {
+          const highlighted =
+            activeMarker?.trade.positionId === trade.positionId ||
+            linkedTradeId === trade.positionId;
           return (
             <circle
               key={trade.positionId}
-              className={`equity-marker ${direction(trade.realizedPnlSol)}`}
+              className={`equity-marker ${direction(trade.realizedPnlSol)}${highlighted ? " highlighted" : ""}`}
               cx={x}
               cy={y}
-              r={4}
+              r={highlighted ? 6 : 4}
               data-testid="equity-marker"
-            >
-              <title>
-                {`${name} · ${exitReasonWords(trade.exitReason)} · ${formatSignedSol(trade.realizedPnlSol)} SOL (${formatSignedPct(trade.realizedPnlBps / 100)})`}
-              </title>
-            </circle>
+              data-position-id={trade.positionId}
+            />
           );
         })}
         <text className="equity-axis" x={frame.padLeft} y={HEIGHT - 8}>
@@ -186,6 +328,84 @@ function EquityPlot({
           {formatClock(layout.endT)}
         </text>
       </svg>
+      {markers.map(({ x, y, trade, card }) => (
+        <button
+          key={trade.positionId}
+          type="button"
+          className="equity-dot"
+          style={{ left: x, top: y }}
+          aria-label={cardLabel(card, onSelectTrade ? SELECT_HINT : undefined)}
+          data-testid="equity-dot"
+          data-position-id={trade.positionId}
+          {...dotEvents(
+            { kind: "trade", id: trade.positionId },
+            onSelectTrade ? () => onSelectTrade(trade.positionId) : undefined,
+          )}
+        />
+      ))}
+      {/* After the trades: on top where the last trade closed just before now, and last in the
+          tab order, as it is in time. */}
+      {now && nowContent && (
+        <span
+          className="equity-dot equity-dot-now"
+          style={{ left: now.x, top: now.y }}
+          role="img"
+          tabIndex={0}
+          aria-label={cardLabel(nowContent)}
+          data-testid="equity-now-dot"
+          {...dotEvents({ kind: "now" }, undefined)}
+        />
+      )}
+      {shown && <ChartCard card={shown.card} anchor={shown.anchor} width={width} />}
+    </div>
+  );
+}
+
+/** The hover card. Hidden from screen readers: each dot's label says the same. */
+function ChartCard({
+  card,
+  anchor,
+  width,
+}: {
+  readonly card: CardContent;
+  readonly anchor: { readonly x: number; readonly y: number };
+  readonly width: number;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [size, setSize] = useState({ width: 0, height: 0 });
+  // Measured before paint, so the card is placed (and flipped) inside the chart at once.
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (!element) return;
+    const next = { width: element.offsetWidth, height: element.offsetHeight };
+    setSize((current) =>
+      current.width === next.width && current.height === next.height ? current : next,
+    );
+  });
+  const place = placeCard(anchor, size, { width, height: HEIGHT });
+  return (
+    <div
+      ref={ref}
+      className={`equity-card side-${place.side}`}
+      style={{ left: place.left, top: place.top }}
+      aria-hidden="true"
+      data-testid="equity-card"
+    >
+      <p className="equity-card-head">
+        <span className="equity-card-title">{card.title}</span>
+        {card.badge && (
+          <span className={`equity-card-badge ${card.badge.tone}`}>{card.badge.text}</span>
+        )}
+      </p>
+      {card.subtitle && <p className="equity-card-sub">{card.subtitle}</p>}
+      <dl>
+        {card.rows.map((row) => (
+          <div key={row.label}>
+            <dt>{row.label}</dt>
+            <dd className={row.tone}>{row.value}</dd>
+          </div>
+        ))}
+      </dl>
     </div>
   );
 }

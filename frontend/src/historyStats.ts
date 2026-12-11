@@ -82,6 +82,16 @@ export function isLoss(trade: HistoricalTrade): boolean {
   return finite(trade.finalPnlSol) && trade.finalPnlSol < 0;
 }
 
+export type TradeOutcome = "Win" | "Loss" | "Scratch";
+
+/** The same rule for one trade's P/L in SOL; undefined when the P/L isn't a number. */
+export function tradeOutcome(pnlSol: number): TradeOutcome | undefined {
+  if (!finite(pnlSol)) return undefined;
+  if (pnlSol > 0) return "Win";
+  if (pnlSol < 0) return "Loss";
+  return "Scratch";
+}
+
 /** Words for the rule, for tooltips. */
 export const WIN_RULE_WORDS =
   "Counted as the daemon's ledger counts them: a win is a trade closed with P/L above 0 SOL, a loss below 0, and a scratch at exactly 0. Win rate is wins over all trades.";

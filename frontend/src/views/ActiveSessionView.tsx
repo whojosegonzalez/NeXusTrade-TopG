@@ -1,4 +1,5 @@
 import type { LivePaperPosition, RatchetTier, SessionControlAction } from "@nexustrade/shared";
+import { useEffect, useRef, useState } from "react";
 
 import { EquityChart } from "../components/EquityChart.js";
 import { StopLadder } from "../components/StopLadder.js";
@@ -29,6 +30,16 @@ export interface ActiveSessionViewProps {
 }
 
 const CONTROLS_NOTE_ID = "session-controls-note";
+
+/** How long a Trades row stays highlighted after its chart dot is clicked. */
+export const TRADE_FLASH_MS = 3000;
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
 
 const TIER_WORDS: Readonly<Record<RatchetTier, string>> = {
   TIER_2: "Tier 2 locked (+35%)",
@@ -103,6 +114,30 @@ export function ActiveSessionView({
   onSendCommand,
   controlsDisabledNote,
 }: ActiveSessionViewProps) {
+  // The equity chart and the Trades table point at each other: a row under the pointer or focus
+  // highlights its dot, and a clicked dot scrolls to its row and highlights it for a moment.
+  const tradeRows = useRef(new Map<string, HTMLTableRowElement>());
+  const [linkedTradeId, setLinkedTradeId] = useState<string>();
+  const [flash, setFlash] = useState<{ readonly id: string; readonly count: number }>();
+  useEffect(() => {
+    if (!flash) return;
+    const timer = setTimeout(() => setFlash(undefined), TRADE_FLASH_MS);
+    return () => clearTimeout(timer);
+  }, [flash]);
+  const selectTrade = (positionId: string) => {
+    const row = tradeRows.current.get(positionId);
+    if (!row) return;
+    if (typeof row.scrollIntoView === "function") {
+      row.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
+    }
+    // A new object each time, so clicking the same dot again restarts the highlight.
+    setFlash((current) => ({ id: positionId, count: (current?.count ?? 0) + 1 }));
+  };
+  const registerTradeRow = (positionId: string, row: HTMLTableRowElement | null) => {
+    if (row) tradeRows.current.set(positionId, row);
+    else tradeRows.current.delete(positionId);
+  };
+
   if (!session) {
     return (
       <div className="view overview" data-testid="active-session-view">
@@ -170,6 +205,9 @@ export function ActiveSessionView({
         closedTradesCount={session.closedTradesCount}
         currentEquitySol={session.currentPortfolioSol}
         openPositionCount={session.openPositions.length}
+        unrealizedPnlSol={session.unrealizedPnlSol}
+        linkedTradeId={linkedTradeId}
+        onSelectTrade={selectTrade}
       />
 
       <section aria-label="Performance Counters">
@@ -209,7 +247,12 @@ export function ActiveSessionView({
       </section>
 
       <OpenPositions session={session} nowMs={nowMs} onAction={send} controls={controls} />
-      <Trades session={session} />
+      <Trades
+        session={session}
+        flashTradeId={flash?.id}
+        onLinkTrade={setLinkedTradeId}
+        registerRow={registerTradeRow}
+      />
       <Watchlist items={session.watchlist} />
     </div>
   );
@@ -460,7 +503,17 @@ function PositionRow({
   );
 }
 
-function Trades({ session }: { readonly session: OverviewSession }) {
+function Trades({
+  session,
+  flashTradeId,
+  onLinkTrade,
+  registerRow,
+}: {
+  readonly session: OverviewSession;
+  readonly flashTradeId: string | undefined;
+  readonly onLinkTrade: (positionId: string | undefined) => void;
+  readonly registerRow: (positionId: string, row: HTMLTableRowElement | null) => void;
+}) {
   const trades = session.closedTrades;
   return (
     <section className="block" aria-label="Closed Trades">
@@ -497,7 +550,16 @@ function Trades({ session }: { readonly session: OverviewSession }) {
               {tradesNewestFirst(trades).map((trade) => {
                 const tradeDirection = direction(trade.realizedPnlSol);
                 return (
-                  <tr key={trade.positionId} data-testid={`trade-${trade.positionId}`}>
+                  <tr
+                    key={trade.positionId}
+                    ref={(row) => registerRow(trade.positionId, row)}
+                    className={flashTradeId === trade.positionId ? "trade-flash" : undefined}
+                    data-testid={`trade-${trade.positionId}`}
+                    onMouseEnter={() => onLinkTrade(trade.positionId)}
+                    onMouseLeave={() => onLinkTrade(undefined)}
+                    onFocus={() => onLinkTrade(trade.positionId)}
+                    onBlur={() => onLinkTrade(undefined)}
+                  >
                     <td>
                       <TokenLink mintAddress={trade.mintAddress} symbol={trade.symbol} />
                       <span className="sub" title={trade.exitReason}>

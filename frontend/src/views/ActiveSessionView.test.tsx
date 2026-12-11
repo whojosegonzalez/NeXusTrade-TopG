@@ -1,9 +1,9 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { LivePaperPosition } from "@nexustrade/shared";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { OverviewSession } from "../sessionTypes.js";
-import { ActiveSessionView, positionOpenedAtMs } from "./ActiveSessionView.js";
+import { ActiveSessionView, TRADE_FLASH_MS, positionOpenedAtMs } from "./ActiveSessionView.js";
 
 describe("ActiveSessionView (Overview)", () => {
   afterEach(() => {
@@ -402,5 +402,103 @@ describe("ActiveSessionView (Overview)", () => {
     } as unknown as LivePaperPosition;
     expect(positionOpenedAtMs(fromDevApi)).toBe(Date.parse("2026-10-13T21:23:29.785Z"));
     expect(positionOpenedAtMs(mockSession.openPositions[0]!)).toBe(startedAtMs + 3_000_000);
+  });
+
+  describe("the equity chart and the Trades table", () => {
+    const scrollIntoView = vi.fn();
+    const chartDot = (positionId: string) =>
+      screen
+        .getAllByTestId("equity-dot")
+        .find((element) => element.dataset.positionId === positionId)!;
+    const chartMarker = (positionId: string) =>
+      screen
+        .getAllByTestId("equity-marker")
+        .find((element) => element.dataset.positionId === positionId)!;
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      scrollIntoView.mockClear();
+      // jsdom has no scrollIntoView.
+      Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+        value: scrollIntoView,
+        configurable: true,
+        writable: true,
+      });
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+      delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    });
+
+    it("scrolls to a clicked dot's trade row and highlights it for a few seconds", () => {
+      render(<ActiveSessionView session={mockSession} />);
+      const row = screen.getByTestId("trade-pos-old");
+      expect(row).not.toHaveClass("trade-flash");
+
+      fireEvent.click(chartDot("pos-old"));
+
+      expect(scrollIntoView).toHaveBeenCalledTimes(1);
+      expect(scrollIntoView.mock.contexts[0]).toBe(row);
+      expect(scrollIntoView).toHaveBeenCalledWith({ behavior: "smooth", block: "center" });
+      expect(row).toHaveClass("trade-flash");
+      expect(screen.getByTestId("trade-pos-new")).not.toHaveClass("trade-flash");
+
+      act(() => {
+        vi.advanceTimersByTime(TRADE_FLASH_MS - 1);
+      });
+      expect(row).toHaveClass("trade-flash");
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(row).not.toHaveClass("trade-flash");
+    });
+
+    it("moves the highlight with Enter on another dot, and restarts it on the same one", () => {
+      render(<ActiveSessionView session={mockSession} />);
+      fireEvent.click(chartDot("pos-old"));
+      act(() => {
+        vi.advanceTimersByTime(TRADE_FLASH_MS - 500);
+      });
+      fireEvent.keyDown(chartDot("pos-new"), { key: "Enter" });
+      expect(scrollIntoView.mock.contexts[1]).toBe(screen.getByTestId("trade-pos-new"));
+      expect(screen.getByTestId("trade-pos-new")).toHaveClass("trade-flash");
+      expect(screen.getByTestId("trade-pos-old")).not.toHaveClass("trade-flash");
+
+      act(() => {
+        vi.advanceTimersByTime(TRADE_FLASH_MS - 500);
+      });
+      fireEvent.click(chartDot("pos-new"));
+      act(() => {
+        vi.advanceTimersByTime(TRADE_FLASH_MS - 1);
+      });
+      expect(screen.getByTestId("trade-pos-new")).toHaveClass("trade-flash");
+    });
+
+    it("highlights a trade's dot while its row is hovered or focused", () => {
+      render(<ActiveSessionView session={mockSession} />);
+      const row = screen.getByTestId("trade-pos-new");
+      expect(chartMarker("pos-new")).not.toHaveClass("highlighted");
+
+      fireEvent.mouseEnter(row);
+      expect(chartMarker("pos-new")).toHaveClass("highlighted");
+      expect(chartMarker("pos-old")).not.toHaveClass("highlighted");
+      fireEvent.mouseLeave(row);
+      expect(chartMarker("pos-new")).not.toHaveClass("highlighted");
+
+      // Focus inside the row, on its Birdeye link, counts too.
+      act(() => within(row).getByRole("link", { name: "SEALCAT" }).focus());
+      expect(chartMarker("pos-new")).toHaveClass("highlighted");
+      act(() => within(row).getByRole("link", { name: "SEALCAT" }).blur());
+      expect(chartMarker("pos-new")).not.toHaveClass("highlighted");
+    });
+
+    it("shows the Now card from the session's own figures", () => {
+      render(<ActiveSessionView session={mockSession} />);
+      fireEvent.pointerEnter(screen.getByTestId("equity-now-dot"));
+      const card = screen.getByTestId("equity-card");
+      expect(card).toHaveTextContent("Equity10.8750 SOL");
+      expect(card).toHaveTextContent("Unrealized P/L+0.1250 SOL");
+      expect(card).toHaveTextContent("Open positions1");
+    });
   });
 });

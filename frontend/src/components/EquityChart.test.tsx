@@ -105,7 +105,13 @@ describe("EquityChart", () => {
         name: "Realized equity from 8.0000 to 8.0500 SOL across 2 closed trades.",
       }),
     ).toBeDefined();
-    expect(screen.getByText("NEIL · Hard stop hit · −0.0500 SOL (−10.00%)")).toBeDefined();
+    // The native tooltip is gone; each dot's button carries the facts instead.
+    expect(container.querySelector("title")).toBeNull();
+    expect(
+      screen.getByRole("button", {
+        name: /^NEIL, loss\. P\/L −0\.0500 SOL \(−10\.00%\)\. Exit Hard stop hit\./,
+      }),
+    ).toBeDefined();
     expect(screen.getByRole("button", { name: "Session" })).toHaveAttribute("aria-pressed", "true");
   });
 
