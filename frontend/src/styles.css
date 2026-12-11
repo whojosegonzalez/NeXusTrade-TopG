@@ -1136,25 +1136,9 @@ button.calendar-day {
 }
 
 /* ==========================================================================
-   Settings (styling only in this slice)
+   Settings
    ========================================================================== */
 
-.view-header {
-  padding-top: var(--space-3);
-}
-.view-header h1 {
-  font-size: var(--fs-lg);
-}
-.header-title-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-4);
-}
-.subtitle {
-  margin-top: var(--space-1);
-  color: var(--text-muted);
-}
 .dashboard-section {
   margin-top: var(--space-6);
   padding-top: var(--space-5);
@@ -1162,48 +1146,6 @@ button.calendar-day {
 }
 .dashboard-section h2 {
   margin-bottom: var(--space-4);
-}
-.empty-card {
-  margin-top: var(--space-5);
-  padding: var(--space-6) 0;
-  border-top: 1px solid var(--line);
-  color: var(--text-muted);
-}
-.empty-card p + p {
-  margin-top: var(--space-2);
-}
-.telemetry-grid,
-.counters-grid,
-.wallet-stats-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
-  gap: var(--space-5);
-}
-.wallet-stats-grid {
-  margin-top: var(--space-5);
-}
-.stat-card {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-}
-.stat-label {
-  font-size: var(--fs-sm);
-  color: var(--text-muted);
-}
-.stat-value {
-  font-size: var(--fs-lg);
-  font-weight: 600;
-}
-.stat-sub {
-  font-size: var(--fs-sm);
-  color: var(--text-muted);
-}
-.pnl-card-pos .stat-value {
-  color: var(--gain);
-}
-.pnl-card-neg .stat-value {
-  color: var(--loss);
 }
 .badge {
   display: inline-block;
@@ -1224,12 +1166,6 @@ button.calendar-day {
   grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
   gap: var(--space-5);
 }
-.grid-2col {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
-  gap: var(--space-5);
-  margin-bottom: var(--space-5);
-}
 .form-group {
   display: flex;
   flex-direction: column;
@@ -1242,14 +1178,6 @@ button.calendar-day {
 }
 .form-group label strong {
   color: var(--text);
-}
-.input-with-button {
-  display: flex;
-  gap: var(--space-2);
-}
-.input-with-button .text-input {
-  flex: 1;
-  min-width: 0;
 }
 .goal-mode-toggle {
   display: flex;
@@ -1302,8 +1230,33 @@ button.calendar-day {
   font-size: var(--fs-sm);
   color: var(--text-muted);
 }
+.wallet-sizing {
+  margin-top: var(--space-5);
+}
+/* What the daemon doesn't read: closed until asked for. */
+.not-used summary {
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.not-used summary:hover {
+  color: var(--text);
+}
+.not-used[open] summary {
+  color: var(--text);
+  margin-bottom: var(--space-2);
+}
+.not-used-part {
+  margin-top: var(--space-5);
+}
+.not-used-part h3 {
+  margin-bottom: var(--space-3);
+  font-size: var(--fs-md);
+}
 .form-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-4);
   margin-top: var(--space-6);
@@ -1316,20 +1269,9 @@ button.calendar-day {
 }
 
 /* ==========================================================================
-   Research (styling only in this slice)
+   Research
    ========================================================================== */
 
-.safety-banner {
-  display: flex;
-  justify-content: space-between;
-  gap: var(--space-6);
-  padding-top: var(--space-3);
-}
-.eyebrow {
-  margin-bottom: var(--space-1);
-  font-size: var(--fs-sm);
-  color: var(--text-muted);
-}
 dl {
   display: grid;
   grid-template-columns: repeat(2, minmax(10rem, 1fr));
@@ -1344,27 +1286,51 @@ dd {
   margin: 2px 0 0;
   font-weight: 600;
 }
-.safety-banner ~ section {
-  margin-top: var(--space-6);
-  padding-top: var(--space-5);
-  border-top: 1px solid var(--line);
-}
-.safety-banner ~ section.provenance,
-.safety-banner ~ section.controls {
+/* The export's provenance under its figures, and the local display filters. */
+.provenance {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-5);
   margin-top: var(--space-4);
-  padding-top: var(--space-4);
 }
-.provenance,
-.controls {
+.provenance code {
+  overflow-wrap: anywhere;
+}
+.research-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+  gap: var(--space-4) var(--space-5);
+  align-items: end;
+}
+.research-filters .hint {
+  grid-column: 1 / -1;
+}
+/* One line per value, as in the provider table: the paths scroll rather than break. */
+.research-runs {
+  width: max-content;
+  min-width: 100%;
+}
+.research-runs th,
+.research-runs td {
+  white-space: nowrap;
+}
+.research-runs td code {
+  display: block;
+  overflow-wrap: normal;
+}
+.cohort-table {
+  margin-top: var(--space-4);
+}
+.candidate-pick {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-3) var(--space-4);
+  gap: var(--space-2) var(--space-3);
   font-size: var(--fs-sm);
   color: var(--text-muted);
 }
-.controls p {
-  font-size: var(--fs-sm);
+.candidate-pick select {
+  max-width: 100%;
 }
 .cohort-card {
   margin-top: var(--space-5);
@@ -1451,9 +1417,6 @@ meter {
 .candidate-context .candidate-reason {
   grid-column: 1 / -1;
 }
-#candidate-select {
-  margin-left: var(--space-3);
-}
 .outcome-label {
   margin-top: var(--space-5);
   padding-left: var(--space-3);
@@ -1523,9 +1486,6 @@ meter {
   td {
     padding-left: var(--space-2);
     padding-right: var(--space-2);
-  }
-  .safety-banner {
-    flex-direction: column;
   }
   dl {
     grid-template-columns: 1fr;

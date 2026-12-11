@@ -264,6 +264,55 @@ describe("Settings: starting a session", () => {
   });
 });
 
+describe("Settings: the page", () => {
+  it("renders in order: the paper wallet, starting a session, then what isn't used, closed", () => {
+    render(<SettingsView initialSettings={DEFAULT_SETTINGS} nowMs={NOW} />);
+    expect(screen.getByRole("heading", { level: 1, name: "Settings" })).toBeInTheDocument();
+    expect(screen.getByTestId("settings-view")).toHaveTextContent(
+      "Only the duration, session ID and max positions under Start a paper session reach the daemon",
+    );
+    const wallet = screen.getByRole("region", { name: "Paper wallet" });
+    const launch = screen.getByRole("region", { name: "Start a paper session" });
+    const notUsed = screen.getByRole("group", { name: "Not used by the daemon yet" });
+    expect(wallet.compareDocumentPosition(launch) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(launch.compareDocumentPosition(notUsed) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // The sizing inputs sit with the figures they feed.
+    expect(within(wallet).getByLabelText("Position Size (SOL per Trade)")).toHaveValue(1);
+    expect(within(wallet).getByLabelText("Gas Fee Reserve (SOL Buffer)")).toHaveValue(0.05);
+    // Only one max-positions setting: the one that is sent.
+    expect(screen.queryByLabelText(/Max Concurrent Positions/)).toBeNull();
+    expect(within(launch).getByLabelText(/Session Max Positions/)).toHaveValue("5");
+
+    // The goal, the thresholds and the live address are folded away, closed.
+    expect(notUsed.tagName).toBe("DETAILS");
+    expect(notUsed).not.toHaveAttribute("open");
+    for (const label of [
+      /Min L\/MC Ratio/,
+      /Max L\/MC Ratio/,
+      /Min Buy \/ Sell Volume Ratio/,
+      "Min 5-Minute Volume ($ USD)",
+      "Target Portfolio Return (%)",
+      "Live wallet address",
+    ]) {
+      expect(within(notUsed).getByLabelText(label)).toBeInTheDocument();
+    }
+  });
+
+  it("still saves every setting, the folded and the removed ones included", () => {
+    const onSaveSettings = vi.fn();
+    const initial = { ...DEFAULT_SETTINGS, maxConcurrentPositions: 4 };
+    render(<SettingsView initialSettings={initial} onSaveSettings={onSaveSettings} nowMs={NOW} />);
+    fireEvent.change(screen.getByLabelText(/Min L\/MC Ratio/), { target: { value: "0.2" } });
+    fireEvent.submit(screen.getByRole("button", { name: "Save settings" }).closest("form")!);
+    expect(onSaveSettings).toHaveBeenCalledWith({
+      ...initial,
+      strategyThresholds: { ...initial.strategyThresholds, minLmcRatio: 0.2 },
+    });
+    expect(screen.getByText("Saved on this page.")).toBeInTheDocument();
+  });
+});
+
 describe("Settings: the rest of the form", () => {
   it("toggles goal mode between % gain and final SOL target", () => {
     render(<SettingsView initialSettings={DEFAULT_SETTINGS} nowMs={NOW} />);
@@ -283,7 +332,7 @@ describe("Settings: the rest of the form", () => {
       />,
     );
     fireEvent.change(screen.getByLabelText(/Position Size/), { target: { value: "2.5" } });
-    fireEvent.submit(screen.getByText("Save & Apply Settings").closest("form")!);
+    fireEvent.submit(screen.getByRole("button", { name: "Save settings" }).closest("form")!);
     expect(onSaveSettings).toHaveBeenCalledWith(
       expect.objectContaining<Partial<DashboardSettings>>({ positionSizeSol: 2.5 }),
     );

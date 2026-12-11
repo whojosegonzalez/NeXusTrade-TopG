@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import type { DashboardSettings } from "@nexustrade/shared";
 
 import { formatClockTime, formatNumber } from "../format.js";
@@ -74,15 +74,21 @@ export function SettingsView({
     setTimeout(() => setSavedNotification(false), 3000);
   };
 
+  const setThreshold = (key: keyof DashboardSettings["strategyThresholds"], value: number) =>
+    setSettings({
+      ...settings,
+      strategyThresholds: { ...settings.strategyThresholds, [key]: value },
+    });
+
   return (
-    <div className="view-container" data-testid="settings-view">
-      <div className="view-header">
-        <h1>Trading Dashboard Settings & Control Plane</h1>
-        <p className="subtitle">
-          Configure capital sizing, wallet connection, target profit goals, and quantitative
-          screening thresholds.
-        </p>
+    <div className="view settings" data-testid="settings-view">
+      <div className="view-head">
+        <h1>Settings</h1>
       </div>
+      <p className="meta view-scope">
+        Only the duration, session ID and max positions under Start a paper session reach the
+        daemon, when a session starts. Everything else stays on this page.
+      </p>
 
       <form onSubmit={handleSave} className="settings-form">
         <PaperWalletBlock
@@ -90,51 +96,8 @@ export function SettingsView({
           positionSizeSol={settings.positionSizeSol}
           gasReserveSol={settings.gasReserveSol}
           onRead={onRefreshWallet}
-        />
-
-        <section className="dashboard-section">
-          <h2>Live wallet address (not used in paper mode)</h2>
-          <div className="form-group">
-            <label htmlFor="walletAddress">Live wallet address</label>
-            <input
-              id="walletAddress"
-              type="text"
-              value={settings.walletAddress}
-              onChange={(e) => setSettings({ ...settings, walletAddress: e.target.value })}
-              placeholder="Solana public key, for a future live mode"
-              className="text-input"
-            />
-            <small className="help-text">
-              Paper sessions don&apos;t use a real wallet: nothing is signed and no RPC is queried.
-            </small>
-          </div>
-        </section>
-
-        {/* 2. Position Sizing & Concurrency */}
-        <section className="dashboard-section">
-          <h2>2. Capital Allocation & Concurrency Guardrails</h2>
-          <div className="form-grid">
-            <div className="form-group">
-              <label htmlFor="maxConcurrentPositions">
-                Max Concurrent Positions: <strong>{settings.maxConcurrentPositions}</strong>
-              </label>
-              <input
-                id="maxConcurrentPositions"
-                type="range"
-                min={1}
-                max={10}
-                value={settings.maxConcurrentPositions}
-                onChange={(e) =>
-                  setSettings({
-                    ...settings,
-                    maxConcurrentPositions: parseInt(e.target.value, 10),
-                  })
-                }
-                className="slider"
-              />
-              <span className="hint">Bounded between 1 and 10 active positions.</span>
-            </div>
-
+        >
+          <div className="form-grid wallet-sizing">
             <div className="form-group">
               <label htmlFor="positionSizeSol">Position Size (SOL per Trade)</label>
               <input
@@ -152,6 +115,7 @@ export function SettingsView({
                 }
                 className="text-input"
               />
+              <span className="hint">For the capacity figure only; not sent to the daemon.</span>
             </div>
 
             <div className="form-group">
@@ -171,159 +135,10 @@ export function SettingsView({
                 }
                 className="text-input"
               />
-              <span className="hint">Reserved for Solana base & priority transaction fees.</span>
+              <span className="hint">For the deployable figure only; not sent to the daemon.</span>
             </div>
           </div>
-        </section>
-
-        {/* 3. Target Goal Setting with Mode Toggle */}
-        <section className="dashboard-section">
-          <h2>3. Session Profit Target Goal</h2>
-          <div className="goal-mode-toggle">
-            <button
-              type="button"
-              className={`toggle-btn ${settings.goalMode === "PERCENT_GAIN" ? "active" : ""}`}
-              onClick={() => setSettings({ ...settings, goalMode: "PERCENT_GAIN" })}
-            >
-              % Portfolio Gain Goal
-            </button>
-            <button
-              type="button"
-              className={`toggle-btn ${settings.goalMode === "FINAL_SOL_BALANCE" ? "active" : ""}`}
-              onClick={() => setSettings({ ...settings, goalMode: "FINAL_SOL_BALANCE" })}
-            >
-              Final Wallet SOL Target
-            </button>
-          </div>
-
-          <div className="form-group">
-            <label htmlFor="targetGoalValue">
-              {settings.goalMode === "PERCENT_GAIN"
-                ? "Target Portfolio Return (%)"
-                : "Target Final Wallet Balance (SOL)"}
-            </label>
-            <input
-              id="targetGoalValue"
-              type="number"
-              step={settings.goalMode === "PERCENT_GAIN" ? "1.0" : "0.5"}
-              min="0.1"
-              value={settings.targetGoalValue}
-              onChange={(e) =>
-                setSettings({
-                  ...settings,
-                  targetGoalValue: parseFloat(e.target.value) || 1.0,
-                })
-              }
-              className="text-input"
-            />
-            <div className="info-banner">
-              Not connected yet: the dashboard doesn&apos;t send Start exiting, so reaching this
-              goal doesn&apos;t end the session.
-            </div>
-          </div>
-        </section>
-
-        {/* 4. Strategy & Screening Thresholds */}
-        <section className="dashboard-section">
-          <h2>4. Quantitative Screening Thresholds (Stage 1 & Stage 2)</h2>
-          <div className="form-grid">
-            <div className="form-group">
-              <label htmlFor="minLmcRatio">
-                Min L/MC Ratio:{" "}
-                <strong>{(settings.strategyThresholds.minLmcRatio * 100).toFixed(0)}%</strong>
-              </label>
-              <input
-                id="minLmcRatio"
-                type="range"
-                min="0.05"
-                max="0.40"
-                step="0.01"
-                value={settings.strategyThresholds.minLmcRatio}
-                onChange={(e) =>
-                  setSettings({
-                    ...settings,
-                    strategyThresholds: {
-                      ...settings.strategyThresholds,
-                      minLmcRatio: parseFloat(e.target.value),
-                    },
-                  })
-                }
-                className="slider"
-              />
-            </div>
-
-            <div className="form-group">
-              <label htmlFor="maxLmcRatio">
-                Max L/MC Ratio:{" "}
-                <strong>{(settings.strategyThresholds.maxLmcRatio * 100).toFixed(0)}%</strong>
-              </label>
-              <input
-                id="maxLmcRatio"
-                type="range"
-                min="0.15"
-                max="0.60"
-                step="0.01"
-                value={settings.strategyThresholds.maxLmcRatio}
-                onChange={(e) =>
-                  setSettings({
-                    ...settings,
-                    strategyThresholds: {
-                      ...settings.strategyThresholds,
-                      maxLmcRatio: parseFloat(e.target.value),
-                    },
-                  })
-                }
-                className="slider"
-              />
-            </div>
-
-            <div className="form-group">
-              <label htmlFor="minBuyToSellRatio">
-                Min Buy / Sell Volume Ratio:{" "}
-                <strong>{settings.strategyThresholds.minBuyToSellRatio}x</strong>
-              </label>
-              <input
-                id="minBuyToSellRatio"
-                type="range"
-                min="1.0"
-                max="3.0"
-                step="0.1"
-                value={settings.strategyThresholds.minBuyToSellRatio}
-                onChange={(e) =>
-                  setSettings({
-                    ...settings,
-                    strategyThresholds: {
-                      ...settings.strategyThresholds,
-                      minBuyToSellRatio: parseFloat(e.target.value),
-                    },
-                  })
-                }
-                className="slider"
-              />
-            </div>
-
-            <div className="form-group">
-              <label htmlFor="minVolume5mUsd">Min 5-Minute Volume ($ USD)</label>
-              <input
-                id="minVolume5mUsd"
-                type="number"
-                step="250"
-                min="500"
-                value={settings.strategyThresholds.minVolume5mUsd}
-                onChange={(e) =>
-                  setSettings({
-                    ...settings,
-                    strategyThresholds: {
-                      ...settings.strategyThresholds,
-                      minVolume5mUsd: parseFloat(e.target.value) || 500,
-                    },
-                  })
-                }
-                className="text-input"
-              />
-            </div>
-          </div>
-        </section>
+        </PaperWalletBlock>
 
         <LaunchSessionBlock
           existingSessionIds={existingSessionIds}
@@ -332,14 +147,165 @@ export function SettingsView({
           onStarted={onNavigateToActive}
         />
 
-        {/* Action Controls */}
+        <details
+          className="block not-used"
+          aria-label="Not used by the daemon yet"
+          data-testid="not-used-yet"
+        >
+          <summary>Not used by the daemon yet</summary>
+          <p className="meta">
+            The daemon doesn&apos;t read these. They stay on this page and change nothing it does.
+          </p>
+
+          <section className="not-used-part" aria-labelledby="goal-heading">
+            <h3 id="goal-heading">Profit goal</h3>
+            <div className="goal-mode-toggle">
+              <button
+                type="button"
+                className={`toggle-btn ${settings.goalMode === "PERCENT_GAIN" ? "active" : ""}`}
+                aria-pressed={settings.goalMode === "PERCENT_GAIN"}
+                onClick={() => setSettings({ ...settings, goalMode: "PERCENT_GAIN" })}
+              >
+                % Portfolio Gain Goal
+              </button>
+              <button
+                type="button"
+                className={`toggle-btn ${settings.goalMode === "FINAL_SOL_BALANCE" ? "active" : ""}`}
+                aria-pressed={settings.goalMode === "FINAL_SOL_BALANCE"}
+                onClick={() => setSettings({ ...settings, goalMode: "FINAL_SOL_BALANCE" })}
+              >
+                Final Wallet SOL Target
+              </button>
+            </div>
+            <div className="form-group">
+              <label htmlFor="targetGoalValue">
+                {settings.goalMode === "PERCENT_GAIN"
+                  ? "Target Portfolio Return (%)"
+                  : "Target Final Wallet Balance (SOL)"}
+              </label>
+              <input
+                id="targetGoalValue"
+                type="number"
+                step={settings.goalMode === "PERCENT_GAIN" ? "1.0" : "0.5"}
+                min="0.1"
+                value={settings.targetGoalValue}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    targetGoalValue: parseFloat(e.target.value) || 1.0,
+                  })
+                }
+                className="text-input"
+              />
+              <div className="info-banner">
+                Not connected yet: the dashboard doesn&apos;t send Start exiting, so reaching this
+                goal doesn&apos;t end the session.
+              </div>
+            </div>
+          </section>
+
+          <section className="not-used-part" aria-labelledby="thresholds-heading">
+            <h3 id="thresholds-heading">Screening thresholds (Stage 1 &amp; Stage 2)</h3>
+            <div className="form-grid">
+              <div className="form-group">
+                <label htmlFor="minLmcRatio">
+                  Min L/MC Ratio:{" "}
+                  <strong>{(settings.strategyThresholds.minLmcRatio * 100).toFixed(0)}%</strong>
+                </label>
+                <input
+                  id="minLmcRatio"
+                  type="range"
+                  min="0.05"
+                  max="0.40"
+                  step="0.01"
+                  value={settings.strategyThresholds.minLmcRatio}
+                  onChange={(e) => setThreshold("minLmcRatio", parseFloat(e.target.value))}
+                  className="slider"
+                />
+              </div>
+
+              <div className="form-group">
+                <label htmlFor="maxLmcRatio">
+                  Max L/MC Ratio:{" "}
+                  <strong>{(settings.strategyThresholds.maxLmcRatio * 100).toFixed(0)}%</strong>
+                </label>
+                <input
+                  id="maxLmcRatio"
+                  type="range"
+                  min="0.15"
+                  max="0.60"
+                  step="0.01"
+                  value={settings.strategyThresholds.maxLmcRatio}
+                  onChange={(e) => setThreshold("maxLmcRatio", parseFloat(e.target.value))}
+                  className="slider"
+                />
+              </div>
+
+              <div className="form-group">
+                <label htmlFor="minBuyToSellRatio">
+                  Min Buy / Sell Volume Ratio:{" "}
+                  <strong>{settings.strategyThresholds.minBuyToSellRatio}x</strong>
+                </label>
+                <input
+                  id="minBuyToSellRatio"
+                  type="range"
+                  min="1.0"
+                  max="3.0"
+                  step="0.1"
+                  value={settings.strategyThresholds.minBuyToSellRatio}
+                  onChange={(e) => setThreshold("minBuyToSellRatio", parseFloat(e.target.value))}
+                  className="slider"
+                />
+              </div>
+
+              <div className="form-group">
+                <label htmlFor="minVolume5mUsd">Min 5-Minute Volume ($ USD)</label>
+                <input
+                  id="minVolume5mUsd"
+                  type="number"
+                  step="250"
+                  min="500"
+                  value={settings.strategyThresholds.minVolume5mUsd}
+                  onChange={(e) =>
+                    setThreshold("minVolume5mUsd", parseFloat(e.target.value) || 500)
+                  }
+                  className="text-input"
+                />
+              </div>
+            </div>
+          </section>
+
+          <section className="not-used-part" aria-labelledby="live-address-heading">
+            <h3 id="live-address-heading">Live wallet address (not used in paper mode)</h3>
+            <div className="form-group">
+              <label htmlFor="walletAddress">Live wallet address</label>
+              <input
+                id="walletAddress"
+                type="text"
+                value={settings.walletAddress}
+                onChange={(e) => setSettings({ ...settings, walletAddress: e.target.value })}
+                placeholder="Solana public key, for a future live mode"
+                className="text-input"
+              />
+              <small className="help-text">
+                Paper sessions don&apos;t use a real wallet: nothing is signed and no RPC is
+                queried.
+              </small>
+            </div>
+          </section>
+        </details>
+
         <div className="form-actions">
-          <button type="submit" className="btn btn-primary">
-            Save & Apply Settings
+          <button type="submit" className="btn">
+            Save settings
           </button>
-          {savedNotification && (
+          {savedNotification ? (
             <span className="save-success" aria-live="polite">
-              ✓ Settings saved successfully!
+              Saved on this page.
+            </span>
+          ) : (
+            <span className="hint">
+              Kept on this page until it reloads. None of these settings is sent to the daemon.
             </span>
           )}
         </div>
@@ -354,11 +320,13 @@ function PaperWalletBlock({
   positionSizeSol,
   gasReserveSol,
   onRead,
+  children,
 }: {
   readonly wallet: PaperWalletState;
   readonly positionSizeSol: number;
   readonly gasReserveSol: number;
   readonly onRead?: (() => Promise<void>) | undefined;
+  readonly children?: ReactNode;
 }) {
   return (
     <section className="block paper-wallet" aria-labelledby="paper-wallet-heading">
@@ -378,15 +346,18 @@ function PaperWalletBlock({
         gasReserveSol={gasReserveSol}
       />
       {onRead && (
-        <button
-          type="button"
-          className="btn"
-          disabled={wallet.kind === "loading"}
-          onClick={() => void onRead()}
-        >
-          {wallet.kind === "idle" ? "Read paper wallet" : "Read again"}
-        </button>
+        <div className="launch-actions">
+          <button
+            type="button"
+            className="btn"
+            disabled={wallet.kind === "loading"}
+            onClick={() => void onRead()}
+          >
+            {wallet.kind === "idle" ? "Read paper wallet" : "Read again"}
+          </button>
+        </div>
       )}
+      {children}
     </section>
   );
 }
@@ -535,11 +506,7 @@ function LaunchSessionBlock({
   };
 
   return (
-    <section
-      className="block launch-session"
-      aria-label="Launch Paper Trading Session"
-      aria-labelledby="launch-heading"
-    >
+    <section className="block launch-session" aria-labelledby="launch-heading">
       <div className="block-head">
         <h2 id="launch-heading">Start a paper session</h2>
         <span className="meta">Sent to the daemon when it starts</span>
