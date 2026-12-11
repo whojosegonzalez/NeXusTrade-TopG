@@ -537,6 +537,8 @@ export function nexusDevApiPlugin(options?: NexusDevApiPluginOptions): Plugin {
 }
 
 export default defineConfig({
+  // Under Vitest only, load no env files; the dev server still reads VITE_* from them.
+  ...(process.env.VITEST ? { envDir: false } : {}),
   plugins: [react(), nexusDevApiPlugin()],
   test: {
     // Isolated like the backend suites, wherever Vitest is started: the frontend is always the

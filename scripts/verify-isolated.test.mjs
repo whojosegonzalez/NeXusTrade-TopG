@@ -105,6 +105,21 @@ test("the frontend suites run under the offline guard with the frontend pinned a
     ],
   );
 });
+test("the frontend config loads no env files under Vitest, and still does for the dev server", async () => {
+  const saved = process.env.VITEST;
+  try {
+    // Separate module instances: the config reads process.env.VITEST when it is evaluated.
+    process.env.VITEST = "true";
+    const { default: underVitest } = await import("../frontend/vite.config.ts?under-vitest");
+    assert.equal(underVitest.envDir, false);
+    delete process.env.VITEST;
+    const { default: devServer } = await import("../frontend/vite.config.ts?dev-server");
+    assert.ok(!("envDir" in devServer));
+  } finally {
+    if (saved === undefined) delete process.env.VITEST;
+    else process.env.VITEST = saved;
+  }
+});
 test("first child failure stops subsequent commands with nonzero status", () => {
   let count = 0;
   assert.equal(
