@@ -14,9 +14,11 @@ test("isolated plan contains exactly the audited suites and no operational comma
       "backend/vitest.h4.config.ts",
       "scripts/vitest.handoff-watch.config.ts",
       "scripts/vitest.cpmm-scripts.config.ts",
+      "frontend/vite.config.ts",
     ],
   );
   assert.ok(vitest.every((step) => step.args.slice(1, 3).join(" ") === "run --config"));
+  assert.ok(vitest.every((step) => step.args.length === 4));
   const nodeTests = plan.find((step) => step.args[0] === "--test");
   assert.ok(nodeTests?.args.includes("scripts/offline-test-guard.test.mjs"));
   assert.ok(
@@ -80,6 +82,28 @@ test("the CPMM script suites are an explicit, guarded offline selection with env
     step.args.includes("backend/vitest.h4.config.ts"),
   );
   assert.ok(typecheck?.args.includes("scripts/vitest.cpmm-scripts.config.ts"));
+});
+test("the frontend suites run under the offline guard with the frontend pinned as root", async () => {
+  const { default: config } = await import("../frontend/vite.config.ts");
+  // The config's own root, not the working directory: the repo root's .env stays out of reach.
+  assert.match(config.test.root.replaceAll("\\", "/"), /\/frontend$/);
+  assert.equal(config.test.environment, "jsdom");
+  assert.equal(config.test.setupFiles.length, 2);
+  assert.match(
+    config.test.setupFiles[0].replaceAll("\\", "/"),
+    /\/scripts\/vitest-offline-guard\.setup\.mjs$/,
+  );
+  assert.equal(config.test.setupFiles[1], "./src/setupTests.ts");
+  const typecheck = verificationPlan("static").filter((step) => step.args.includes("-p"));
+  assert.deepEqual(
+    typecheck.map((step) => step.args[step.args.indexOf("-p") + 1]),
+    [
+      "backend/tsconfig.json",
+      "shared/tsconfig.json",
+      "frontend/tsconfig.app.json",
+      "frontend/tsconfig.node.json",
+    ],
+  );
 });
 test("first child failure stops subsequent commands with nonzero status", () => {
   let count = 0;

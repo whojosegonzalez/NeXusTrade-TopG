@@ -1,12 +1,21 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "./App.js";
 import { candidates, cohorts, manifest, runs } from "./testing/researchFixtures.js";
 
 describe("App", () => {
+  beforeEach(() => {
+    // The live pages poll the dev API, which isn't running here: every request fails as it
+    // would then, and none leaves the test.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.reject(new TypeError("Failed to fetch"))),
+    );
+  });
   afterEach(() => {
     cleanup();
+    vi.unstubAllGlobals();
   });
   it("renders traceable cohort, provider, and decision evidence using local-only filters on ARCHIVE tab", async () => {
     render(

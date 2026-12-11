@@ -13,6 +13,8 @@ export function verificationPlan(mode = "all") {
       "backend/tsconfig.json",
       "shared/tsconfig.json",
       "frontend/tsconfig.app.json",
+      // The frontend's vite.config.ts, which also holds its test configuration.
+      "frontend/tsconfig.node.json",
     ])
       plan.push(node(["node_modules/typescript/bin/tsc", "-p", config, "--noEmit"]));
     plan.push(
@@ -76,6 +78,8 @@ export function verificationPlan(mode = "all") {
       "scripts/vitest.handoff-watch.config.ts",
       // Explicit offline selection under the offline guard: the CPMM script suites.
       "scripts/vitest.cpmm-scripts.config.ts",
+      // The frontend suites (jsdom) under the offline guard; the config pins the frontend as root.
+      "frontend/vite.config.ts",
     ])
       plan.push(node(["node_modules/vitest/vitest.mjs", "run", "--config", config]));
   }

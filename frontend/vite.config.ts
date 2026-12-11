@@ -539,7 +539,14 @@ export function nexusDevApiPlugin(options?: NexusDevApiPluginOptions): Plugin {
 export default defineConfig({
   plugins: [react(), nexusDevApiPlugin()],
   test: {
+    // Isolated like the backend suites, wherever Vitest is started: the frontend is always the
+    // root, so Vite looks for env files only in frontend/ (there are none) and never reaches the
+    // repo root's .env, and the offline guard runs before any test file loads.
+    root: import.meta.dirname,
     environment: "jsdom",
-    setupFiles: "./src/setupTests.ts",
+    setupFiles: [
+      path.resolve(import.meta.dirname, "../scripts/vitest-offline-guard.setup.mjs"),
+      "./src/setupTests.ts",
+    ],
   },
 });
