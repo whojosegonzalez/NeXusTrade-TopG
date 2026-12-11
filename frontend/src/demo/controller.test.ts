@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { DEMO_SEEDS, createDemoController } from "./controller.js";
+import { DEMO_SEEDS, DEMO_SKIP_MS, createDemoController } from "./controller.js";
 
 const start = Date.UTC(2026, 11, 10, 18, 0, 0);
 
@@ -80,6 +80,62 @@ describe("demo controller", () => {
     const halted = controller.getSession();
     vi.advanceTimersByTime(60_000);
     expect(controller.getSession()).toBe(halted);
+  });
+
+  it("skips 30 simulated minutes at once, exactly as the timer would have run them", () => {
+    const skipped = createDemoController({
+      scenario: "profitable",
+      nowMs: start,
+      clock: () => start,
+    });
+    const timed = createDemoController({
+      scenario: "profitable",
+      nowMs: start,
+      clock: () => start,
+    });
+    timed.start();
+    for (let press = 1; press <= 6; press += 1) {
+      skipped.skip();
+      vi.advanceTimersByTime(DEMO_SKIP_MS);
+      const { lastTickAtMs: _skippedTick, ...afterSkip } = skipped.getSession();
+      const { lastTickAtMs: _timedTick, ...afterTimer } = timed.getSession();
+      void _skippedTick;
+      void _timedTick;
+      expect(afterSkip.elapsedSeconds).toBe(press * 1_800);
+      expect(afterSkip).toEqual(afterTimer);
+    }
+    timed.stop();
+    // Three hours in, the profitable session's later, better stretch is on screen.
+    expect(skipped.getSession().currentPortfolioSol).toBeGreaterThan(10);
+  });
+
+  it("repeats a skip for the same seed, and stops at the session's end", () => {
+    const first = createDemoController({
+      scenario: "profitable",
+      nowMs: start,
+      clock: () => start,
+    });
+    const second = createDemoController({
+      scenario: "profitable",
+      nowMs: start,
+      clock: () => start,
+    });
+    first.skip();
+    first.skip();
+    second.skip(2 * DEMO_SKIP_MS);
+    expect(second.getSession()).toEqual(first.getSession());
+    expect(first.getObservationReport()).toEqual(second.getObservationReport());
+
+    const listener = vi.fn();
+    first.subscribe(listener);
+    first.start();
+    for (let press = 0; press < 10; press += 1) first.skip();
+    expect(first.getSession().status).toBe("COMPLETED");
+    expect(first.getSession().elapsedSeconds).toBe(4 * 3_600);
+    // The timer stopped with the session: nothing more is published.
+    listener.mockClear();
+    vi.advanceTimersByTime(60_000);
+    expect(listener).not.toHaveBeenCalled();
   });
 
   it("repeats for the same seed", () => {

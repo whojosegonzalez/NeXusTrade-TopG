@@ -5,7 +5,7 @@ import { StrictMode, useEffect, useState, useSyncExternalStore, type ReactNode }
 import { createRoot } from "react-dom/client";
 
 import { TokenLinksContext } from "../components/TokenLink.js";
-import { TopBar, type DashboardTab } from "../components/TopBar.js";
+import { TopBar, isSessionRunning, type DashboardTab } from "../components/TopBar.js";
 import { ActiveSessionView } from "../views/ActiveSessionView.js";
 import { FiltersView } from "../views/FiltersView.js";
 import { HistoryView } from "../views/HistoryView.js";
@@ -63,6 +63,8 @@ export function DemoApp({ controller, defaultTab = "ACTIVE_SESSION" }: DemoAppPr
             controller.setScenario(id);
             showScenarioInUrl(id);
           },
+          onSkip: () => controller.skip(),
+          canSkip: isSessionRunning(session),
         }}
       />
       <main>

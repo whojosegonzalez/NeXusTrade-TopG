@@ -21,6 +21,9 @@ export interface EquityChartProps {
   /** Undefined when the session source does not carry the closed trades. */
   readonly trades: readonly SessionClosedTrade[] | undefined;
   readonly closedTradesCount: number;
+  /** Equity now, open positions at current prices: the headline figure. */
+  readonly currentEquitySol?: number | undefined;
+  readonly openPositionCount?: number;
 }
 
 export function EquityChart({
@@ -29,24 +32,42 @@ export function EquityChart({
   nowMs,
   trades,
   closedTradesCount,
+  currentEquitySol,
+  openPositionCount = 0,
 }: EquityChartProps) {
+  const current =
+    currentEquitySol !== undefined && Number.isFinite(currentEquitySol)
+      ? currentEquitySol
+      : undefined;
+  const drawable = trades !== undefined && (trades.length > 0 || openPositionCount > 0);
   return (
     <figure className="equity" aria-label="Equity chart">
-      {trades && trades.length > 0 ? (
+      {drawable ? (
         <EquityPlot
           startingSol={startingSol}
           startedAtMs={startedAtMs}
           nowMs={nowMs}
           trades={trades}
+          currentSol={current}
         />
       ) : (
         <div className="equity-empty">
           <p>
             {trades === undefined && closedTradesCount > 0
               ? `${closedTradesCount} closed ${closedTradesCount === 1 ? "trade" : "trades"}, but this session feed doesn't include them, so there is no line to draw.`
-              : "No closed trades yet. The equity line starts with the first one."}
+              : "No trades yet. The equity line starts with the first position."}
           </p>
         </div>
+      )}
+      {drawable && current !== undefined && (
+        <p className="equity-legend" data-testid="equity-legend">
+          <span>
+            <LegendSwatch dashed={false} /> Realized
+          </span>
+          <span>
+            <LegendSwatch dashed /> Open positions at current prices
+          </span>
+        </p>
       )}
       <div className="range" role="group" aria-label="Chart range">
         <button type="button" className="range-option" aria-pressed="true">
@@ -57,16 +78,26 @@ export function EquityChart({
   );
 }
 
+function LegendSwatch({ dashed }: { readonly dashed: boolean }) {
+  return (
+    <svg className="equity-swatch" width="22" height="8" viewBox="0 0 22 8" aria-hidden="true">
+      <line className={dashed ? "equity-open" : "equity-line"} x1="1" x2="21" y1="4" y2="4" />
+    </svg>
+  );
+}
+
 function EquityPlot({
   startingSol,
   startedAtMs,
   nowMs,
   trades,
+  currentSol,
 }: {
   readonly startingSol: number;
   readonly startedAtMs: number;
   readonly nowMs: number;
   readonly trades: readonly SessionClosedTrade[];
+  readonly currentSol: number | undefined;
 }) {
   const { width, ref } = useElementWidth(FALLBACK_WIDTH);
   const frame: ChartFrame = {
@@ -78,10 +109,15 @@ function EquityPlot({
     padLeft: 8,
   };
   const points = buildEquityPoints(startingSol, startedAtMs, trades);
-  const layout = layoutEquity(points, frame, nowMs);
+  const layout = layoutEquity(points, frame, nowMs, currentSol);
   const finalSol = points[points.length - 1]!.equitySol;
-  const lineDirection = direction(finalSol - startingSol);
-  const summary = `Equity from ${formatNumber(startingSol, 4)} to ${formatNumber(finalSol, 4)} SOL across ${trades.length} closed ${trades.length === 1 ? "trade" : "trades"}.`;
+  // Coloured by where equity stands now, open positions included, against the start.
+  const lineDirection = direction((currentSol ?? finalSol) - startingSol);
+  const realized = `Realized equity from ${formatNumber(startingSol, 4)} to ${formatNumber(finalSol, 4)} SOL across ${trades.length} closed ${trades.length === 1 ? "trade" : "trades"}`;
+  const summary =
+    currentSol === undefined
+      ? `${realized}.`
+      : `${realized}; ${formatNumber(currentSol, 4)} SOL now, with open positions at current prices.`;
 
   return (
     <div className="equity-plot" ref={ref}>
@@ -102,7 +138,29 @@ function EquityPlot({
         <text className="equity-axis" x={frame.padLeft} y={layout.startY - 8}>
           Start {formatNumber(startingSol, 4)}
         </text>
-        <path className={`equity-line ${lineDirection}`} d={layout.stepPath} />
+        <path
+          className={`equity-line ${lineDirection}`}
+          d={layout.stepPath}
+          data-testid="equity-realized"
+        />
+        {layout.openPath && (
+          <path
+            className={`equity-open ${lineDirection}`}
+            d={layout.openPath}
+            data-testid="equity-open"
+          />
+        )}
+        {layout.now && currentSol !== undefined && (
+          <circle
+            className={`equity-now ${lineDirection}`}
+            cx={layout.now.x}
+            cy={layout.now.y}
+            r={4}
+            data-testid="equity-now"
+          >
+            <title>{`Now: ${formatNumber(currentSol, 4)} SOL with open positions at current prices`}</title>
+          </circle>
+        )}
         {layout.markers.map(({ x, y, point }) => {
           const trade = point.trade!;
           const name = trade.symbol ?? shortenMint(trade.mintAddress);

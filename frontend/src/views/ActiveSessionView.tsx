@@ -168,6 +168,8 @@ export function ActiveSessionView({
         nowMs={nowMs}
         trades={session.closedTrades}
         closedTradesCount={session.closedTradesCount}
+        currentEquitySol={session.currentPortfolioSol}
+        openPositionCount={session.openPositions.length}
       />
 
       <section aria-label="Performance Counters">

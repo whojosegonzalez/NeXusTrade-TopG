@@ -44,8 +44,18 @@ export interface EquityMarker {
 }
 
 export interface EquityLayout {
-  /** SVG path of the step line: flat until each trade closes, then a vertical step. */
+  /**
+   * SVG path of the realized step line: flat until each trade closes, then a vertical step. With
+   * a current equity it ends at the last closed trade; without one it runs on to `endT`.
+   */
   readonly stepPath: string;
+  /**
+   * With a current equity: the dashed path from the last closed trade (or the start) to `endT`,
+   * at the current equity including open positions.
+   */
+  readonly openPath?: string;
+  /** Where the open segment ends: now, at the current equity. */
+  readonly now?: { readonly x: number; readonly y: number };
   /** Y of the dashed line at the starting equity. */
   readonly startY: number;
   readonly markers: readonly EquityMarker[];
@@ -55,11 +65,16 @@ export interface EquityLayout {
   readonly endT: number;
 }
 
-/** Places the points in an SVG frame. `endT` extends the last step to "now". */
+/**
+ * Places the points in an SVG frame. `endT` is "now". Without `currentSol` the last step runs on
+ * to it; with `currentSol` (equity including open positions) the realized line stops at the last
+ * closed trade and a separate open segment runs from there to now at the current equity.
+ */
 export function layoutEquity(
   points: readonly EquityPoint[],
   frame: ChartFrame,
   endT?: number,
+  currentSol?: number,
 ): EquityLayout {
   const first = points[0];
   if (!first) throw new Error("layoutEquity needs at least the starting point.");
@@ -68,7 +83,9 @@ export function layoutEquity(
   const finalT = Math.max(last.t, endT ?? last.t);
   const spanT = finalT > startT ? finalT - startT : 1;
 
+  const current = currentSol !== undefined && Number.isFinite(currentSol) ? currentSol : undefined;
   const values = points.map((point) => point.equitySol);
+  if (current !== undefined) values.push(current);
   let minSol = Math.min(...values);
   let maxSol = Math.max(...values);
   const spread = maxSol - minSol;
@@ -86,10 +103,18 @@ export function layoutEquity(
   for (const point of points.slice(1)) {
     commands.push(`H ${round(x(point.t))}`, `V ${round(y(point.equitySol))}`);
   }
-  if (finalT > last.t) commands.push(`H ${round(x(finalT))}`);
+  if (current === undefined && finalT > last.t) commands.push(`H ${round(x(finalT))}`);
+  const open =
+    current === undefined
+      ? undefined
+      : {
+          path: `M ${round(x(last.t))} ${round(y(last.equitySol))} V ${round(y(current))} H ${round(x(finalT))}`,
+          now: { x: round(x(finalT)), y: round(y(current)) },
+        };
 
   return {
     stepPath: commands.join(" "),
+    ...(open ? { openPath: open.path, now: open.now } : {}),
     startY: round(y(first.equitySol)),
     markers: points
       .filter((point) => point.trade !== undefined)

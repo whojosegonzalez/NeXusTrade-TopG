@@ -38,6 +38,9 @@ export interface TopBarDemo {
   }>;
   /** Restarts the simulation with the chosen scenario. */
   readonly onScenarioChange: (scenario: string) => void;
+  /** Runs the next 30 simulated minutes at once; absent or disabled once the session ends. */
+  readonly onSkip?: () => void;
+  readonly canSkip?: boolean;
 }
 
 export interface TopBarProps {
@@ -115,6 +118,17 @@ export function TopBar({
                   </button>
                 ))}
               </div>
+              {demo.onSkip && (
+                <button
+                  type="button"
+                  className="demo-skip"
+                  title="Runs the next 30 simulated minutes at once. Same seed, same results."
+                  disabled={demo.canSkip === false}
+                  onClick={demo.onSkip}
+                >
+                  Skip 30 min
+                </button>
+              )}
             </>
           ) : (
             <span className="paper-badge" title="Paper trading: no real funds are used">

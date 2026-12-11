@@ -281,12 +281,27 @@ describe("ActiveSessionView (Overview)", () => {
 
   it("shows trade empty states", () => {
     const { rerender } = render(
-      <ActiveSessionView session={{ ...mockSession, closedTrades: [], closedTradesCount: 0 }} />,
+      <ActiveSessionView
+        session={{
+          ...mockSession,
+          closedTrades: [],
+          closedTradesCount: 0,
+          openPositions: [],
+          openPositionCount: 0,
+        }}
+      />,
     );
     expect(screen.getByText("No closed trades yet.")).toBeDefined();
     expect(
-      screen.getByText("No closed trades yet. The equity line starts with the first one."),
+      screen.getByText("No trades yet. The equity line starts with the first position."),
     ).toBeDefined();
+
+    // With a position open and nothing closed, the chart draws the open segment only.
+    rerender(
+      <ActiveSessionView session={{ ...mockSession, closedTrades: [], closedTradesCount: 0 }} />,
+    );
+    expect(screen.getByTestId("equity-open")).toBeDefined();
+    expect(screen.queryByText(/The equity line starts with the first position/)).toBeNull();
 
     const { closedTrades: _omitted, ...withoutTrades } = mockSession;
     void _omitted;

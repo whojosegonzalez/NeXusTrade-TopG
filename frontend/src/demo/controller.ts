@@ -21,6 +21,9 @@ import {
 
 export type DemoSpeed = 1 | 10;
 
+/** How far one press of "Skip 30 min" moves the simulated session. */
+export const DEMO_SKIP_MS = 30 * 60 * 1000;
+
 /** Each scenario's fixed seed: switching to a scenario always replays the same session. */
 export const DEMO_SEEDS: Readonly<Record<DemoScenario, number>> = {
   mixed: 20_261_210,
@@ -43,6 +46,11 @@ export interface DemoController {
   getSpeed(): DemoSpeed;
   setSpeed(speed: DemoSpeed): void;
   sendCommand(action: SessionControlAction, targetPositionId?: string): void;
+  /**
+   * Runs the next `ms` of simulated time at once (30 min by default), tick by tick, exactly as
+   * the timer would: the same seed gives the same session. Stops at the session's end.
+   */
+  skip(ms?: number): void;
   subscribe(listener: () => void): () => void;
   /** Starts ticking: every 3 s at 1×, every 0.3 s at 10×. */
   start(): void;
@@ -149,6 +157,15 @@ export function createDemoController(options: DemoControllerOptions = {}): DemoC
     },
     sendCommand: (action, targetPositionId) => {
       applyCommand(simulation, action, targetPositionId);
+      lastWriteMs = clock();
+      if (isFinished(simulation)) stopTimer();
+      publish();
+    },
+    skip: (ms = DEMO_SKIP_MS) => {
+      const ticks = Math.round(ms / TICK_MS);
+      for (let step = 0; step < ticks && !isFinished(simulation); step += 1) {
+        stepSimulation(simulation);
+      }
       lastWriteMs = clock();
       if (isFinished(simulation)) stopTimer();
       publish();

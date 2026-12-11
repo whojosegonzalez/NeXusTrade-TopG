@@ -101,10 +101,100 @@ describe("EquityChart", () => {
     expect(container.querySelector(".equity-start")).not.toBeNull();
     expect(container.querySelector(".equity-line.gain")).not.toBeNull();
     expect(
-      screen.getByRole("img", { name: "Equity from 8.0000 to 8.0500 SOL across 2 closed trades." }),
+      screen.getByRole("img", {
+        name: "Realized equity from 8.0000 to 8.0500 SOL across 2 closed trades.",
+      }),
     ).toBeDefined();
     expect(screen.getByText("NEIL · Hard stop hit · −0.0500 SOL (−10.00%)")).toBeDefined();
     expect(screen.getByRole("button", { name: "Session" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("ends the solid realized line at the last close and runs a dashed segment to now at current equity", () => {
+    const { container } = render(
+      <EquityChart
+        startingSol={8}
+        startedAtMs={START_MS}
+        nowMs={START_MS + 400_000}
+        trades={[
+          trade("a", START_MS + 100_000, -0.05, "NEIL"),
+          trade("b", START_MS + 200_000, 0.1),
+        ]}
+        closedTradesCount={2}
+        currentEquitySol={7.9}
+        openPositionCount={1}
+      />,
+    );
+    const realized = screen.getByTestId("equity-realized");
+    const open = screen.getByTestId("equity-open");
+    // Realized equity ends above the start (8.05), but equity now (7.9) is below it: red.
+    expect(realized).toHaveClass("equity-line", "loss");
+    expect(open).toHaveClass("equity-open", "loss");
+    expect(screen.getByTestId("equity-now")).toHaveClass("loss");
+
+    const layout = layoutEquity(
+      buildEquityPoints(8, START_MS, [
+        trade("a", START_MS + 100_000, -0.05),
+        trade("b", START_MS + 200_000, 0.1),
+      ]),
+      { width: 720, height: 220, padTop: 16, padRight: 8, padBottom: 28, padLeft: 8 },
+      START_MS + 400_000,
+      7.9,
+    );
+    expect(realized).toHaveAttribute("d", layout.stepPath);
+    expect(open).toHaveAttribute("d", layout.openPath);
+    // The realized line stops at the last close (x of 200 s of 400 s); the dashed one starts
+    // there at the realized equity, steps to the current equity and runs to now.
+    const [, lastX, lastY] = /H ([\d.]+) V ([\d.]+)$/.exec(layout.stepPath)!;
+    expect(layout.openPath).toMatch(
+      new RegExp(`^M ${lastX} ${lastY} V ${layout.now!.y} H ${layout.now!.x}$`),
+    );
+    expect(Number(lastX)).toBeCloseTo(8 + (704 * 200) / 400, 1);
+    expect(layout.now!.x).toBe(712);
+    expect(layout.minSol).toBeLessThan(7.9);
+
+    expect(screen.getByTestId("equity-legend")).toHaveTextContent(
+      "Realized Open positions at current prices",
+    );
+    expect(
+      screen.getByRole("img", {
+        name: "Realized equity from 8.0000 to 8.0500 SOL across 2 closed trades; 7.9000 SOL now, with open positions at current prices.",
+      }),
+    ).toBeDefined();
+    expect(container.querySelectorAll(".equity-open")).toHaveLength(2); // the path and the legend
+  });
+
+  it("colours the line green when equity now is above the start, even after a realized loss", () => {
+    render(
+      <EquityChart
+        startingSol={10}
+        startedAtMs={START_MS}
+        nowMs={START_MS + 400_000}
+        trades={[trade("a", START_MS + 100_000, -0.05)]}
+        closedTradesCount={1}
+        currentEquitySol={10.2}
+        openPositionCount={2}
+      />,
+    );
+    expect(screen.getByTestId("equity-realized")).toHaveClass("gain");
+    expect(screen.getByTestId("equity-open")).toHaveClass("gain");
+  });
+
+  it("draws the dashed segment from the start when positions are open before any close", () => {
+    render(
+      <EquityChart
+        startingSol={10}
+        startedAtMs={START_MS}
+        nowMs={START_MS + 400_000}
+        trades={[]}
+        closedTradesCount={0}
+        currentEquitySol={10.2123}
+        openPositionCount={3}
+      />,
+    );
+    expect(screen.getByTestId("equity-open").getAttribute("d")).toMatch(
+      /^M 8 [\d.]+ V [\d.]+ H 712$/,
+    );
+    expect(screen.queryAllByTestId("equity-marker")).toEqual([]);
   });
 
   it("shows an empty state before the first trade", () => {
@@ -119,7 +209,7 @@ describe("EquityChart", () => {
     );
 
     expect(
-      screen.getByText("No closed trades yet. The equity line starts with the first one."),
+      screen.getByText("No trades yet. The equity line starts with the first position."),
     ).toBeDefined();
     expect(screen.queryByTestId("equity-marker")).toBeNull();
   });

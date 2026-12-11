@@ -80,6 +80,12 @@ describe("demo mode makes no requests", () => {
         expect(container.querySelectorAll("a").length).toBe(0);
       }
 
+      const elapsed = () => container.querySelector(".session-pill-time")?.textContent;
+      const before = elapsed();
+      fireEvent.click(page.getByRole("button", { name: "Skip 30 min" }));
+      expect(elapsed()).not.toBe(before);
+      expect(elapsed()).toMatch(/^4\dm/);
+
       fireEvent.click(page.getByRole("button", { name: "Start exiting" }));
       vi.spyOn(window, "confirm").mockReturnValue(true);
       fireEvent.click(page.getByRole("button", { name: "Emergency stop" }));

@@ -236,6 +236,37 @@ describe("TopBar", () => {
     expect(onScenarioChange).toHaveBeenCalledWith("mixed");
   });
 
+  it("offers Skip 30 min in demo mode, disabled once the session has ended", () => {
+    const onSkip = vi.fn();
+    const demo = {
+      speed: 1 as const,
+      onSpeedChange: vi.fn(),
+      scenario: "profitable",
+      scenarios: [{ id: "profitable", label: "Profitable", title: "A good session" }],
+      onScenarioChange: vi.fn(),
+      onSkip,
+    };
+    const { rerender } = render(
+      <TopBar activeTab="ACTIVE_SESSION" onSelectTab={vi.fn()} demo={{ ...demo, canSkip: true }} />,
+    );
+    const skip = screen.getByRole("button", { name: "Skip 30 min" });
+    expect(skip).toHaveAttribute("title", expect.stringContaining("Same seed, same results"));
+    fireEvent.click(skip);
+    expect(onSkip).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <TopBar
+        activeTab="ACTIVE_SESSION"
+        onSelectTab={vi.fn()}
+        demo={{ ...demo, canSkip: false }}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Skip 30 min" })).toBeDisabled();
+
+    rerender(<TopBar activeTab="ACTIVE_SESSION" onSelectTab={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: "Skip 30 min" })).toBeNull();
+  });
+
   it("styles Emergency stop as the red outlined button", () => {
     render(<TopBar activeTab="ACTIVE_SESSION" onSelectTab={vi.fn()} session={session} />);
     const stop = screen.getByRole("button", { name: "Emergency stop" });

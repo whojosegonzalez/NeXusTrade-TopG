@@ -317,6 +317,23 @@ code {
   color: var(--accent);
   background: var(--accent-soft);
 }
+.demo-skip {
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+.demo-skip:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+.demo-skip:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
 .session-pill {
   display: inline-flex;
   align-items: center;
@@ -660,6 +677,46 @@ caption {
 .equity-line.flat {
   stroke: var(--text-muted);
 }
+/* Open positions at current prices: the dashed stretch from the last close to now. */
+.equity-open {
+  fill: none;
+  stroke-width: 2;
+  stroke-dasharray: 5 4;
+  stroke: var(--text-muted);
+}
+.equity-open.gain {
+  stroke: var(--gain);
+}
+.equity-open.loss {
+  stroke: var(--loss);
+}
+.equity-now {
+  fill: var(--bg);
+  stroke-width: 2;
+  stroke: var(--text-muted);
+}
+.equity-now.gain {
+  stroke: var(--gain);
+}
+.equity-now.loss {
+  stroke: var(--loss);
+}
+.equity-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-4);
+  margin: var(--space-2) 0 0;
+  font-size: var(--fs-sm);
+  color: var(--text-muted);
+}
+.equity-swatch {
+  vertical-align: middle;
+}
+.equity-swatch line {
+  stroke: var(--text-muted);
+  fill: none;
+}
+
 .equity-start {
   stroke: var(--text-faint);
   stroke-width: 1;
