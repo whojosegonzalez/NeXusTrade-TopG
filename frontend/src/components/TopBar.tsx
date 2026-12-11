@@ -45,10 +45,19 @@ export interface TopBarProps {
   readonly onSelectTab: (tab: DashboardTab) => void;
   readonly session?: OverviewSession | undefined;
   readonly onSendCommand?: (action: SessionControlAction, targetPositionId?: string) => void;
+  /** When set, Emergency stop is shown disabled with this note, and never sends a command. */
+  readonly controlsDisabledNote?: string | undefined;
   readonly demo?: TopBarDemo | undefined;
 }
 
-export function TopBar({ activeTab, onSelectTab, session, onSendCommand, demo }: TopBarProps) {
+export function TopBar({
+  activeTab,
+  onSelectTab,
+  session,
+  onSendCommand,
+  controlsDisabledNote,
+  demo,
+}: TopBarProps) {
   const running = isSessionRunning(session);
 
   return (
@@ -114,19 +123,35 @@ export function TopBar({ activeTab, onSelectTab, session, onSendCommand, demo }:
           )}
           <SessionPill session={session} running={running} />
           {session && <Freshness lastTickAtMs={session.lastTickAtMs} running={running} />}
-          {running && (
-            <button
-              type="button"
-              className="btn btn-stop"
-              onClick={() => {
-                if (window.confirm(EMERGENCY_STOP_CONFIRMATION)) {
-                  onSendCommand?.("EMERGENCY_STOP");
-                }
-              }}
-            >
-              Emergency stop
-            </button>
-          )}
+          {running &&
+            (controlsDisabledNote !== undefined ? (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-stop"
+                  disabled
+                  title={controlsDisabledNote}
+                  aria-describedby="emergency-stop-note"
+                >
+                  Emergency stop
+                </button>
+                <span className="sr-only" id="emergency-stop-note">
+                  {controlsDisabledNote}
+                </span>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-stop"
+                onClick={() => {
+                  if (window.confirm(EMERGENCY_STOP_CONFIRMATION)) {
+                    onSendCommand?.("EMERGENCY_STOP");
+                  }
+                }}
+              >
+                Emergency stop
+              </button>
+            ))}
         </div>
       </div>
     </header>

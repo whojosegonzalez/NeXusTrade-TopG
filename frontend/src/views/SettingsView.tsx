@@ -1,13 +1,33 @@
 import { useState } from "react";
-import type { DashboardSettings, WalletTelemetry } from "@nexustrade/shared";
+import type { DashboardSettings } from "@nexustrade/shared";
+
+import { formatClockTime, formatNumber } from "../format.js";
+import type { PaperWalletState } from "../hooks/useLiveSessionState.js";
 
 export interface SettingsViewProps {
   readonly initialSettings?: DashboardSettings;
-  readonly walletTelemetry?: WalletTelemetry;
-  readonly onRefreshWallet?: (walletAddress: string) => Promise<void>;
+  /** The paper wallet as last read; idle until read. */
+  readonly wallet?: PaperWalletState;
+  readonly onRefreshWallet?: () => Promise<void>;
   readonly onSaveSettings?: (settings: DashboardSettings) => void;
   readonly onNavigateToActive?: () => void;
+  /** Session IDs already in the session history; a new session may not reuse one. */
+  readonly existingSessionIds?: readonly string[];
+  /** For starting a session; defaults to the global fetch. */
+  readonly fetchFn?: typeof fetch;
+  /** The time the default session ID is made from; defaults to now. */
+  readonly nowMs?: number;
 }
+
+/** A fresh session ID from the local time, to the second: session-paper-YYYYMMDD-HHMMSS. */
+export function defaultSessionId(nowMs: number): string {
+  const date = new Date(nowMs);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `session-paper-${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+}
+
+export const SESSION_HISTORY_URL = "/api/session/history";
+export const SESSION_START_URL = "/api/session/start";
 
 const envMeta = import.meta as unknown as { env?: Record<string, string | undefined> };
 const envWallet =
@@ -34,63 +54,16 @@ export const DEFAULT_SETTINGS: DashboardSettings = {
 
 export function SettingsView({
   initialSettings = DEFAULT_SETTINGS,
-  walletTelemetry,
+  wallet = { kind: "idle" },
   onRefreshWallet,
   onSaveSettings,
   onNavigateToActive,
+  existingSessionIds = [],
+  fetchFn = globalThis.fetch,
+  nowMs,
 }: SettingsViewProps) {
   const [settings, setSettings] = useState<DashboardSettings>(initialSettings);
-  const [isRefreshingWallet, setIsRefreshingWallet] = useState(false);
   const [savedNotification, setSavedNotification] = useState(false);
-
-  const [durationHours, setDurationHours] = useState(4);
-  const [sessionId, setSessionId] = useState("session-paper-12.81-01");
-  const [launchMaxPositions, setLaunchMaxPositions] = useState(5);
-  const [isStartingSession, setIsStartingSession] = useState(false);
-  const [startSessionError, setStartSessionError] = useState<string | null>(null);
-
-  const handleStartSession = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setIsStartingSession(true);
-    setStartSessionError(null);
-    try {
-      const res = await fetch("/api/session/start", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          durationHours,
-          sessionId,
-          maxConcurrentPositions: launchMaxPositions,
-        }),
-      });
-      if (!res.ok) {
-        throw new Error(`Failed to start session: ${res.statusText}`);
-      }
-      if (onNavigateToActive) {
-        onNavigateToActive();
-      }
-    } catch (err) {
-      setStartSessionError(err instanceof Error ? err.message : "Failed to start session");
-    } finally {
-      setIsStartingSession(false);
-    }
-  };
-
-  const totalSol = walletTelemetry?.solBalance ?? 0;
-  const gasReserve = settings.gasReserveSol;
-  const deployableSol = Math.max(0, totalSol - gasReserve);
-  const maxCapacity =
-    settings.positionSizeSol > 0 ? Math.floor(deployableSol / settings.positionSizeSol) : 0;
-
-  const handleRefresh = async () => {
-    if (!onRefreshWallet) return;
-    setIsRefreshingWallet(true);
-    try {
-      await onRefreshWallet(settings.walletAddress);
-    } finally {
-      setIsRefreshingWallet(false);
-    }
-  };
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
@@ -112,85 +85,29 @@ export function SettingsView({
       </div>
 
       <form onSubmit={handleSave} className="settings-form">
-        {/* 1. Wallet Header Card */}
+        <PaperWalletBlock
+          wallet={wallet}
+          positionSizeSol={settings.positionSizeSol}
+          gasReserveSol={settings.gasReserveSol}
+          onRead={onRefreshWallet}
+        />
+
         <section className="dashboard-section">
-          <h2>1. Wallet & Connectivity Audit</h2>
+          <h2>Live wallet address (not used in paper mode)</h2>
           <div className="form-group">
-            <label htmlFor="walletAddress">Solana Wallet Address / Public Key</label>
-            <div className="input-with-button">
-              <input
-                id="walletAddress"
-                type="text"
-                value={settings.walletAddress}
-                onChange={(e) => setSettings({ ...settings, walletAddress: e.target.value })}
-                placeholder="Enter Solana Base58 public key..."
-                className="text-input"
-              />
-              <button
-                type="button"
-                onClick={handleRefresh}
-                disabled={isRefreshingWallet || !settings.walletAddress.trim()}
-                className="btn btn-secondary"
-              >
-                {isRefreshingWallet ? "Querying RPC..." : "Refresh Wallet Info"}
-              </button>
-            </div>
-            {envWallet ? (
-              <small style={{ color: "#10b981", marginTop: "4px", display: "block" }}>
-                ✓ Pre-populated from .env (VITE_SOLANA_PUBLIC_KEY)
-              </small>
-            ) : null}
+            <label htmlFor="walletAddress">Live wallet address</label>
+            <input
+              id="walletAddress"
+              type="text"
+              value={settings.walletAddress}
+              onChange={(e) => setSettings({ ...settings, walletAddress: e.target.value })}
+              placeholder="Solana public key, for a future live mode"
+              className="text-input"
+            />
+            <small className="help-text">
+              Paper sessions don&apos;t use a real wallet: nothing is signed and no RPC is queried.
+            </small>
           </div>
-
-          <div className="wallet-stats-grid">
-            <div className="stat-card">
-              <span className="stat-label">Total SOL Balance</span>
-              <span className="stat-value">{totalSol.toFixed(4)} SOL</span>
-            </div>
-
-            <div className="stat-card highlight">
-              <span className="stat-label">Deployable SOL</span>
-              <span className="stat-value">{deployableSol.toFixed(4)} SOL</span>
-              <span className="stat-sub">
-                (Max Capacity: <strong>{maxCapacity}</strong> positions @ {settings.positionSizeSol}{" "}
-                SOL)
-              </span>
-            </div>
-
-            <div className="stat-card">
-              <span className="stat-label">Signature Readiness</span>
-              <span
-                className={`badge ${
-                  walletTelemetry?.signatureReady ? "badge-success" : "badge-neutral"
-                }`}
-              >
-                {walletTelemetry?.signatureReady
-                  ? "CONNECTED / READY"
-                  : "READ-ONLY / NOT CONNECTED"}
-              </span>
-            </div>
-          </div>
-
-          {walletTelemetry && walletTelemetry.tokens.length > 0 && (
-            <div className="token-holdings-list">
-              <h3>SPL Token Holdings ({walletTelemetry.tokens.length})</h3>
-              <ul className="tokens-ul">
-                {walletTelemetry.tokens.map((token) => (
-                  <li key={token.mint} className="token-li">
-                    <span className="token-symbol">{token.symbol}</span>
-                    <span className="token-amount">
-                      {token.amount.toLocaleString(undefined, {
-                        maximumFractionDigits: 4,
-                      })}
-                    </span>
-                    <span className="token-mint" title={token.mint}>
-                      {token.mint.slice(0, 4)}...{token.mint.slice(-4)}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
         </section>
 
         {/* 2. Position Sizing & Concurrency */}
@@ -300,9 +217,8 @@ export function SettingsView({
               className="text-input"
             />
             <div className="info-banner">
-              ℹ️ <strong>Auto-Wind-Down Trigger</strong>: When this target is satisfied, the system
-              automatically transitions the session into <strong>`START EXITING`</strong> mode
-              (freezing new buys and allowing open positions to ride to natural profit locks).
+              Not connected yet: the dashboard doesn&apos;t send Start exiting, so reaching this
+              goal doesn&apos;t end the session.
             </div>
           </div>
         </section>
@@ -409,70 +325,12 @@ export function SettingsView({
           </div>
         </section>
 
-        {/* 5. Launch Paper Trading Session */}
-        <section className="dashboard-section" aria-label="Launch Paper Trading Session">
-          <h2>5. Launch Paper Trading Session</h2>
-          <div className="grid-2col">
-            <div className="form-group">
-              <label htmlFor="launchDurationHours">Planned Session Duration (Hours)</label>
-              <input
-                id="launchDurationHours"
-                type="number"
-                min="0.1"
-                max="24"
-                step="0.5"
-                value={durationHours}
-                onChange={(e) => setDurationHours(parseFloat(e.target.value) || 4)}
-                className="text-input"
-              />
-              <small className="help-text">Default: 4 hours (e.g. 0.5 to 24h)</small>
-            </div>
-
-            <div className="form-group">
-              <label htmlFor="launchSessionId">Session ID Identifier</label>
-              <input
-                id="launchSessionId"
-                type="text"
-                value={sessionId}
-                onChange={(e) => setSessionId(e.target.value)}
-                className="text-input"
-              />
-              <small className="help-text">Auto-generated or custom run label</small>
-            </div>
-          </div>
-
-          <div className="form-group">
-            <label htmlFor="launchMaxPositions">
-              Session Max Positions: <strong>{launchMaxPositions}</strong>
-            </label>
-            <input
-              id="launchMaxPositions"
-              type="range"
-              min="1"
-              max="10"
-              step="1"
-              value={launchMaxPositions}
-              onChange={(e) => setLaunchMaxPositions(parseInt(e.target.value, 10))}
-              className="slider"
-            />
-          </div>
-
-          <div style={{ marginTop: "1rem" }}>
-            <button
-              type="button"
-              className="btn btn-success"
-              disabled={isStartingSession || !sessionId.trim()}
-              onClick={handleStartSession}
-            >
-              {isStartingSession ? "Launching Engine..." : "🚀 Start Paper Trading Session"}
-            </button>
-            {startSessionError && (
-              <span className="text-red ml-3" style={{ color: "#ef4444", marginLeft: "12px" }}>
-                ⚠️ {startSessionError}
-              </span>
-            )}
-          </div>
-        </section>
+        <LaunchSessionBlock
+          existingSessionIds={existingSessionIds}
+          fetchFn={fetchFn}
+          nowMs={nowMs}
+          onStarted={onNavigateToActive}
+        />
 
         {/* Action Controls */}
         <div className="form-actions">
@@ -487,5 +345,314 @@ export function SettingsView({
         </div>
       </form>
     </div>
+  );
+}
+
+/** The paper wallet: the daemon's own SOL, read from .tmp/virtual-wallet.json by the dev API. */
+function PaperWalletBlock({
+  wallet,
+  positionSizeSol,
+  gasReserveSol,
+  onRead,
+}: {
+  readonly wallet: PaperWalletState;
+  readonly positionSizeSol: number;
+  readonly gasReserveSol: number;
+  readonly onRead?: (() => Promise<void>) | undefined;
+}) {
+  return (
+    <section className="block paper-wallet" aria-labelledby="paper-wallet-heading">
+      <div className="block-head">
+        <h2 id="paper-wallet-heading">Paper wallet</h2>
+        <span className="meta">
+          Read from <code>.tmp\virtual-wallet.json</code>
+        </span>
+      </div>
+      <p className="view-scope">
+        The paper daemon&apos;s own SOL. Paper trades aren&apos;t signed and no RPC is queried: the
+        dev API reads the file.
+      </p>
+      <PaperWalletBody
+        wallet={wallet}
+        positionSizeSol={positionSizeSol}
+        gasReserveSol={gasReserveSol}
+      />
+      {onRead && (
+        <button
+          type="button"
+          className="btn"
+          disabled={wallet.kind === "loading"}
+          onClick={() => void onRead()}
+        >
+          {wallet.kind === "idle" ? "Read paper wallet" : "Read again"}
+        </button>
+      )}
+    </section>
+  );
+}
+
+function PaperWalletBody({
+  wallet,
+  positionSizeSol,
+  gasReserveSol,
+}: {
+  readonly wallet: PaperWalletState;
+  readonly positionSizeSol: number;
+  readonly gasReserveSol: number;
+}) {
+  if (wallet.kind === "idle") return <p className="empty-line">Not read yet.</p>;
+  if (wallet.kind === "loading") return <p className="empty-line">Reading…</p>;
+  if (wallet.kind === "unavailable") {
+    return (
+      <p className="empty-line wallet-unavailable" role="status" data-testid="wallet-unavailable">
+        Not available. {wallet.reason}
+      </p>
+    );
+  }
+  const { telemetry } = wallet;
+  const deployableSol = Math.max(0, telemetry.solBalance - gasReserveSol);
+  const capacity = positionSizeSol > 0 ? Math.floor(deployableSol / positionSizeSol) : 0;
+  const readAtMs = Date.parse(telemetry.fetchedAt);
+  return (
+    <>
+      <dl className="figures" data-testid="paper-wallet-figures">
+        <div className="figure">
+          <dt>Balance</dt>
+          <dd>{formatNumber(telemetry.solBalance, 4)} SOL</dd>
+        </div>
+        <div className="figure">
+          <dt>Deployable</dt>
+          <dd>{formatNumber(deployableSol, 4)} SOL</dd>
+          <dd className="figure-sub">After a {formatNumber(gasReserveSol, 2)} SOL reserve</dd>
+        </div>
+        <div className="figure">
+          <dt>Capacity</dt>
+          <dd>
+            {capacity} <span className="of">positions</span>
+          </dd>
+          <dd className="figure-sub">At {formatNumber(positionSizeSol, 2)} SOL each</dd>
+        </div>
+      </dl>
+      {Number.isFinite(readAtMs) && (
+        <p className="meta">Read at {formatClockTime(readAtMs, Date.now())}</p>
+      )}
+      {telemetry.tokens.length > 0 && (
+        <div className="token-holdings-list">
+          <h3>SPL Token Holdings ({telemetry.tokens.length})</h3>
+          <ul className="tokens-ul">
+            {telemetry.tokens.map((token) => (
+              <li key={token.mint} className="token-li">
+                <span className="token-symbol">{token.symbol}</span>
+                <span className="token-amount">
+                  {token.amount.toLocaleString(undefined, { maximumFractionDigits: 4 })}
+                </span>
+                <span className="token-mint" title={token.mint}>
+                  {token.mint.slice(0, 4)}...{token.mint.slice(-4)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </>
+  );
+}
+
+/**
+ * Starts a paper session: a fresh ID by default, an ID already in the session history refused
+ * (checked again just before starting), and a confirmation first, because starting launches the
+ * daemon.
+ */
+function LaunchSessionBlock({
+  existingSessionIds,
+  fetchFn,
+  nowMs,
+  onStarted,
+}: {
+  readonly existingSessionIds: readonly string[];
+  readonly fetchFn: typeof fetch;
+  readonly nowMs: number | undefined;
+  readonly onStarted?: (() => void) | undefined;
+}) {
+  const [durationHours, setDurationHours] = useState(4);
+  const [sessionId, setSessionId] = useState(() => defaultSessionId(nowMs ?? Date.now()));
+  const [launchMaxPositions, setLaunchMaxPositions] = useState(5);
+  const [confirming, setConfirming] = useState(false);
+  const [isStartingSession, setIsStartingSession] = useState(false);
+  const [startSessionError, setStartSessionError] = useState<string | null>(null);
+
+  const trimmedId = sessionId.trim();
+  const duplicate = existingSessionIds.includes(trimmedId);
+
+  const handleConfirm = async () => {
+    setIsStartingSession(true);
+    setStartSessionError(null);
+    try {
+      // The history may have changed since the page loaded: check it again before starting.
+      let history: unknown;
+      try {
+        const response = await fetchFn(SESSION_HISTORY_URL);
+        if (!response.ok) throw new Error(`the dev API answered ${response.status}`);
+        history = await response.json();
+        if (!Array.isArray(history)) throw new Error("the answer isn't a list");
+      } catch (error) {
+        throw new Error(
+          `Couldn't check the session history, so nothing was started (${error instanceof Error ? error.message : String(error)}).`,
+        );
+      }
+      if (
+        history.some(
+          (entry: unknown) =>
+            typeof entry === "object" &&
+            entry !== null &&
+            (entry as { sessionId?: unknown }).sessionId === trimmedId,
+        )
+      ) {
+        throw new Error(
+          `${trimmedId} is already in the session history, so nothing was started. Choose another ID.`,
+        );
+      }
+      const response = await fetchFn(SESSION_START_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          durationHours,
+          sessionId: trimmedId,
+          maxConcurrentPositions: launchMaxPositions,
+        }),
+      });
+      if (!response.ok) {
+        throw new Error(`The dev API didn't start the session (${response.status}).`);
+      }
+      setConfirming(false);
+      onStarted?.();
+    } catch (err) {
+      setConfirming(false);
+      setStartSessionError(err instanceof Error ? err.message : "Failed to start session");
+    } finally {
+      setIsStartingSession(false);
+    }
+  };
+
+  return (
+    <section
+      className="block launch-session"
+      aria-label="Launch Paper Trading Session"
+      aria-labelledby="launch-heading"
+    >
+      <div className="block-head">
+        <h2 id="launch-heading">Start a paper session</h2>
+        <span className="meta">Sent to the daemon when it starts</span>
+      </div>
+      <div className="form-grid">
+        <div className="form-group">
+          <label htmlFor="launchDurationHours">Duration (hours)</label>
+          <input
+            id="launchDurationHours"
+            type="number"
+            min="0.1"
+            max="24"
+            step="0.5"
+            value={durationHours}
+            onChange={(e) => setDurationHours(parseFloat(e.target.value) || 4)}
+            className="text-input"
+          />
+          <small className="help-text">Default 4 h, from 0.5 to 24 h</small>
+        </div>
+
+        <div className="form-group">
+          <label htmlFor="launchSessionId">Session ID</label>
+          <input
+            id="launchSessionId"
+            type="text"
+            value={sessionId}
+            onChange={(e) => {
+              setSessionId(e.target.value);
+              setStartSessionError(null);
+            }}
+            className="text-input"
+            aria-invalid={duplicate || trimmedId === "" ? true : undefined}
+            aria-describedby="launchSessionIdHelp"
+          />
+          <small
+            id="launchSessionIdHelp"
+            className={duplicate ? "help-text field-error" : "help-text"}
+          >
+            {duplicate
+              ? "Already in the session history. A reused ID would replace that session's history and skip settling the wallet, so choose another."
+              : "Made from the time; change it if you like."}
+          </small>
+        </div>
+
+        <div className="form-group">
+          <label htmlFor="launchMaxPositions">
+            Session Max Positions: <strong>{launchMaxPositions}</strong>
+          </label>
+          <input
+            id="launchMaxPositions"
+            type="range"
+            min="1"
+            max="10"
+            step="1"
+            value={launchMaxPositions}
+            onChange={(e) => setLaunchMaxPositions(parseInt(e.target.value, 10))}
+            className="slider"
+          />
+        </div>
+      </div>
+
+      {confirming ? (
+        <div
+          className="confirm-panel"
+          role="alertdialog"
+          aria-labelledby="start-confirm-title"
+          aria-describedby="start-confirm-body"
+        >
+          <p className="confirm-title" id="start-confirm-title">
+            {`Start paper session ${trimmedId}?`}
+          </p>
+          <p id="start-confirm-body">
+            {`This launches the paper daemon with live market data. It writes the paper wallet (.tmp\\virtual-wallet.json) and the session history. It runs for ${durationHours} h with up to ${launchMaxPositions} positions. The dashboard can't stop it: to stop it early, stop the daemon process.`}
+          </p>
+          <div className="confirm-actions">
+            <button
+              type="button"
+              className="btn btn-success"
+              disabled={isStartingSession}
+              onClick={() => void handleConfirm()}
+            >
+              {isStartingSession ? "Starting…" : "Start session"}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={isStartingSession}
+              onClick={() => setConfirming(false)}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="launch-actions">
+          <button
+            type="button"
+            className="btn btn-success"
+            disabled={trimmedId === "" || duplicate}
+            onClick={() => {
+              setStartSessionError(null);
+              setConfirming(true);
+            }}
+          >
+            Start paper trading session…
+          </button>
+        </div>
+      )}
+      {startSessionError && (
+        <p className="field-error" role="alert">
+          {startSessionError}
+        </p>
+      )}
+    </section>
   );
 }

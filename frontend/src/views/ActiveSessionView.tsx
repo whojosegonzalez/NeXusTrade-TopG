@@ -21,7 +21,14 @@ import type { OverviewPosition, OverviewSession, SessionClosedTrade } from "../s
 export interface ActiveSessionViewProps {
   readonly session?: OverviewSession | undefined;
   readonly onSendCommand?: (action: SessionControlAction, targetPositionId?: string) => void;
+  /**
+   * When set, the session and position controls are shown disabled with this note, and no
+   * command is ever sent. The live pages set it; the demo, whose controls work, doesn't.
+   */
+  readonly controlsDisabledNote?: string | undefined;
 }
+
+const CONTROLS_NOTE_ID = "session-controls-note";
 
 const TIER_WORDS: Readonly<Record<RatchetTier, string>> = {
   TIER_2: "Tier 2 locked (+35%)",
@@ -91,7 +98,11 @@ export function tradesNewestFirst(
   return [...trades].sort((left, right) => right.closedAtMs - left.closedAtMs);
 }
 
-export function ActiveSessionView({ session, onSendCommand }: ActiveSessionViewProps) {
+export function ActiveSessionView({
+  session,
+  onSendCommand,
+  controlsDisabledNote,
+}: ActiveSessionViewProps) {
   if (!session) {
     return (
       <div className="view overview" data-testid="active-session-view">
@@ -107,9 +118,14 @@ export function ActiveSessionView({ session, onSendCommand }: ActiveSessionViewP
     );
   }
 
+  const disabled = controlsDisabledNote !== undefined;
   const send = (action: SessionControlAction, positionId?: string) => {
-    onSendCommand?.(action, positionId);
+    if (!disabled) onSendCommand?.(action, positionId);
   };
+  const controls: ControlsState = disabled
+    ? { disabled: true, note: controlsDisabledNote, noteId: CONTROLS_NOTE_ID }
+    : { disabled: false };
+  const showsControls = hasSessionControls(session.status) || session.openPositions.length > 0;
   const nowMs = sessionNowMs(session);
   const netDirection = direction(session.netSessionPnlSol);
 
@@ -136,7 +152,14 @@ export function ActiveSessionView({ session, onSendCommand }: ActiveSessionViewP
           </p>
           <HealthLine session={session} />
         </div>
-        <SessionControls status={session.status} onAction={send} />
+        <div className="hero-side">
+          <SessionControls status={session.status} onAction={send} controls={controls} />
+          {controls.disabled && showsControls && (
+            <p className="controls-note" id={controls.noteId} data-testid="controls-note">
+              {controls.note}
+            </p>
+          )}
+        </div>
       </section>
 
       <EquityChart
@@ -183,7 +206,7 @@ export function ActiveSessionView({ session, onSendCommand }: ActiveSessionViewP
         </dl>
       </section>
 
-      <OpenPositions session={session} nowMs={nowMs} onAction={send} />
+      <OpenPositions session={session} nowMs={nowMs} onAction={send} controls={controls} />
       <Trades session={session} />
       <Watchlist items={session.watchlist} />
     </div>
@@ -241,31 +264,52 @@ function HeroUnrealized({ session }: { readonly session: OverviewSession }) {
   );
 }
 
+/** Whether the controls work, or are shown disabled with a note explaining why. */
+type ControlsState =
+  | { readonly disabled: false }
+  | { readonly disabled: true; readonly note: string; readonly noteId: string };
+
+function hasSessionControls(status: string): boolean {
+  return status === "RUNNING" || status === "PAUSED";
+}
+
+/** Props for a control button: disabled and described by the note, or working. */
+function controlProps(controls: ControlsState, onClick: () => void, title?: string) {
+  return controls.disabled
+    ? { disabled: true, title: controls.note, "aria-describedby": controls.noteId }
+    : { onClick, ...(title ? { title } : {}) };
+}
+
 function SessionControls({
   status,
   onAction,
+  controls,
 }: {
   readonly status: string;
   readonly onAction: (action: SessionControlAction) => void;
+  readonly controls: ControlsState;
 }) {
-  if (status !== "RUNNING" && status !== "PAUSED") return null;
+  if (!hasSessionControls(status)) return null;
   return (
     <div className="session-controls" role="group" aria-label="Session Control Suite">
       {status === "RUNNING" && (
-        <button type="button" className="btn" onClick={() => onAction("PAUSE")}>
+        <button type="button" className="btn" {...controlProps(controls, () => onAction("PAUSE"))}>
           Pause session
         </button>
       )}
       {status === "PAUSED" && (
-        <button type="button" className="btn" onClick={() => onAction("RESUME")}>
+        <button type="button" className="btn" {...controlProps(controls, () => onAction("RESUME"))}>
           Resume session
         </button>
       )}
       <button
         type="button"
         className="btn"
-        title="Graceful wind-down: no new buys; open positions ride to their exits"
-        onClick={() => onAction("START_EXITING")}
+        {...controlProps(
+          controls,
+          () => onAction("START_EXITING"),
+          "Graceful wind-down: no new buys; open positions ride to their exits",
+        )}
       >
         Start exiting
       </button>
@@ -277,10 +321,12 @@ function OpenPositions({
   session,
   nowMs,
   onAction,
+  controls,
 }: {
   readonly session: OverviewSession;
   readonly nowMs: number;
   readonly onAction: (action: SessionControlAction, positionId?: string) => void;
+  readonly controls: ControlsState;
 }) {
   const positions = session.openPositions;
   return (
@@ -323,6 +369,7 @@ function OpenPositions({
                   position={position}
                   nowMs={nowMs}
                   onAction={onAction}
+                  controls={controls}
                 />
               ))}
             </tbody>
@@ -337,10 +384,12 @@ function PositionRow({
   position,
   nowMs,
   onAction,
+  controls,
 }: {
   readonly position: OverviewPosition;
   readonly nowMs: number;
   readonly onAction: (action: SessionControlAction, positionId?: string) => void;
+  readonly controls: ControlsState;
 }) {
   const name = position.symbol ?? shortenMint(position.mintAddress);
   const openedAt = positionOpenedAtMs(position);
@@ -400,7 +449,7 @@ function PositionRow({
           type="button"
           className="btn btn-sm"
           aria-label={`Market close position: ${name}`}
-          onClick={() => onAction("MANUAL_EXIT", position.positionId)}
+          {...controlProps(controls, () => onAction("MANUAL_EXIT", position.positionId))}
         >
           Close
         </button>

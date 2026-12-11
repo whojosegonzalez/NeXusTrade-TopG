@@ -10,6 +10,7 @@ import type {
 import { TopBar, type DashboardTab } from "./components/TopBar.js";
 import { loadDashboardData, type DashboardData } from "./dashboardData.js";
 import { loadArchivedSessions } from "./historyArchive.js";
+import { CONTROLS_NOT_CONNECTED } from "./liveControls.js";
 import { loadObservationReport } from "./observationReport.js";
 import { useLiveSessionState } from "./hooks/useLiveSessionState.js";
 import { ActiveSessionView } from "./views/ActiveSessionView.js";
@@ -55,21 +56,22 @@ export function App({ load = loadDashboardData, defaultTab = "ACTIVE_SESSION" }:
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         session={liveState.activeSession}
-        onSendCommand={liveState.sendCommand}
+        controlsDisabledNote={CONTROLS_NOT_CONNECTED}
       />
       <main>
         {activeTab === "ACTIVE_SESSION" && (
           <ActiveSessionView
             session={liveState.activeSession}
-            onSendCommand={liveState.sendCommand}
+            controlsDisabledNote={CONTROLS_NOT_CONNECTED}
           />
         )}
 
         {activeTab === "SETTINGS" && (
           <SettingsView
             initialSettings={liveState.settings}
-            walletTelemetry={liveState.walletTelemetry}
+            wallet={liveState.wallet}
             onRefreshWallet={liveState.refreshWallet}
+            existingSessionIds={liveState.historySessions.map((entry) => entry.sessionId)}
             onSaveSettings={liveState.setSettings}
             onNavigateToActive={() => setActiveTab("ACTIVE_SESSION")}
           />

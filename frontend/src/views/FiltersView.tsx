@@ -128,6 +128,11 @@ function ReportBody({
       </section>
 
       <RejectionReasons breakdown={report.rejectionReasonBreakdown} />
+      {!demo && (
+        <p className="caution-note" role="note" data-testid="report-caution">
+          {REPORT_UNITS_CAUTION}
+        </p>
+      )}
       <MissedWinners rows={report.missedWinners} />
       <AvoidedRugs rows={report.avoidedRugs} />
     </>
@@ -178,6 +183,14 @@ function Token({
   if (mintAddress === undefined) return <>{symbol ?? DASH}</>;
   return <TokenLink mintAddress={mintAddress} symbol={symbol} />;
 }
+
+/**
+ * The daemon's report mixes USD and SOL prices (it passes a USD price where a SOL price is
+ * expected), so its largest gains and drops are unreliable. The numbers are shown as the file
+ * holds them; this note says so. The demo's generated report has no such mix.
+ */
+export const REPORT_UNITS_CAUTION =
+  "Known issue: this report mixes USD and SOL prices, so the largest gains, the group near +31% and RAY's drop are probably artefacts. A backend fix is planned.";
 
 function Block({
   id,

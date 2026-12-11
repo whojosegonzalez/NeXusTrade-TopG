@@ -116,6 +116,30 @@ describe("FiltersView", () => {
     expect(ray).toHaveTextContent("Failed the watchlist's entry checks−94.86%");
   });
 
+  it("puts one caution about the report's mixed units above missed winners and avoided rugs", async () => {
+    await renderLoaded(Promise.resolve({ kind: "ok", report: REPORT }));
+    const notes = screen.getAllByRole("note");
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toHaveTextContent(
+      "Known issue: this report mixes USD and SOL prices, so the largest gains, the group near +31% and RAY's drop are probably artefacts. A backend fix is planned.",
+    );
+    const missed = screen.getByRole("heading", { name: "Missed winners" });
+    expect(
+      notes[0]!.compareDocumentPosition(missed) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    const reasons = screen.getByRole("heading", { name: "Why candidates were rejected" });
+    expect(
+      reasons.compareDocumentPosition(notes[0]!) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    // The numbers are unchanged: no per-row flags.
+    expect(screen.getAllByTestId("missed-winner-row")[0]).toHaveTextContent("+17,179.76%");
+  });
+
+  it("leaves the caution out of the demo's generated report", () => {
+    render(<FiltersView report={REPORT} demo nowMs={NOW} />);
+    expect(screen.queryByRole("note")).toBeNull();
+  });
+
   it("shows — for missing figures and says when a list is empty", async () => {
     await renderLoaded(
       Promise.resolve({

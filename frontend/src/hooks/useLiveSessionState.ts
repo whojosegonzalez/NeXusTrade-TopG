@@ -1,13 +1,74 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type {
   ActiveSessionTelemetry,
   DashboardSettings,
   HistoricalSessionSummary,
-  SessionControlAction,
   WalletTelemetry,
 } from "@nexustrade/shared";
 
 import { DEFAULT_SETTINGS } from "../views/SettingsView.js";
+
+/** The URL the paper wallet is read from: the dev API reads .tmp/virtual-wallet.json. */
+export const PAPER_WALLET_URL = "/api/wallet/telemetry";
+
+/** The paper wallet as the dashboard last read it. There is no made-up fallback. */
+export type PaperWalletState =
+  | { readonly kind: "idle" }
+  | { readonly kind: "loading" }
+  | { readonly kind: "ok"; readonly telemetry: WalletTelemetry }
+  | { readonly kind: "unavailable"; readonly reason: string };
+
+/**
+ * Reads the paper wallet once. Any failed or non-OK answer, or one without a balance, is
+ * "unavailable" with the reason.
+ */
+export async function readPaperWallet(
+  fetchFn: typeof fetch,
+  gasReserveSol: number,
+): Promise<PaperWalletState> {
+  let response: Response;
+  try {
+    response = await fetchFn(`${PAPER_WALLET_URL}?reserve=${encodeURIComponent(gasReserveSol)}`);
+  } catch (error) {
+    return {
+      kind: "unavailable",
+      reason: `The dev API didn't answer (${error instanceof Error ? error.message : String(error)}).`,
+    };
+  }
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch {
+    body = undefined;
+  }
+  const record = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
+  if (!response.ok) {
+    const message = typeof record.message === "string" ? record.message : undefined;
+    const code = typeof record.error === "string" ? record.error : undefined;
+    return {
+      kind: "unavailable",
+      reason: `${message ?? code ?? "No reason given."} (the dev API answered ${response.status})`,
+    };
+  }
+  const solBalance = record.solBalance;
+  if (typeof solBalance !== "number" || !Number.isFinite(solBalance)) {
+    return { kind: "unavailable", reason: "The dev API's answer has no balance." };
+  }
+  return {
+    kind: "ok",
+    telemetry: {
+      solBalance,
+      deployableSol:
+        typeof record.deployableSol === "number" && Number.isFinite(record.deployableSol)
+          ? record.deployableSol
+          : Math.max(0, solBalance - gasReserveSol),
+      // Paper trades aren't signed, whatever the answer says.
+      signatureReady: false,
+      fetchedAt: typeof record.fetchedAt === "string" ? record.fetchedAt : new Date().toISOString(),
+      tokens: Array.isArray(record.tokens) ? (record.tokens as WalletTelemetry["tokens"]) : [],
+    },
+  };
+}
 
 export interface LiveSessionStateOptions {
   readonly pollIntervalMs?: number;
@@ -27,63 +88,19 @@ export function useLiveSessionState(options: LiveSessionStateOptions = {}) {
   } = options;
 
   const [settings, setSettings] = useState<DashboardSettings>(initialSettings);
-  const [walletTelemetry, setWalletTelemetry] = useState<WalletTelemetry | undefined>();
+  const [wallet, setWallet] = useState<PaperWalletState>({ kind: "idle" });
   const [activeSession, setActiveSession] = useState<ActiveSessionTelemetry | undefined>(
     initialSession,
   );
   const [historySessions, setHistorySessions] =
     useState<readonly HistoricalSessionSummary[]>(initialHistory);
-  const [goalSatisfied, setGoalSatisfied] = useState(false);
 
-  const autoExitTriggeredRef = useRef(false);
-
-  // Refresh wallet info callback
-  const refreshWallet = useCallback(
-    async (walletAddress: string) => {
-      try {
-        const res = await fetchFn(
-          `/api/wallet/telemetry?address=${encodeURIComponent(walletAddress)}&reserve=${settings.gasReserveSol}`,
-        );
-        if (res.ok) {
-          const data = (await res.json()) as WalletTelemetry;
-          setWalletTelemetry(data);
-        }
-      } catch {
-        // Fallback synthetic telemetry if backend is offline
-        const mockBalance = 10.0;
-        setWalletTelemetry({
-          solBalance: mockBalance,
-          deployableSol: Math.max(0, mockBalance - settings.gasReserveSol),
-          signatureReady: Boolean(walletAddress.trim()),
-          fetchedAt: new Date().toISOString(),
-          tokens: [],
-        });
-      }
-    },
-    [fetchFn, settings.gasReserveSol],
-  );
-
-  // Send session control command
-  const sendCommand = useCallback(
-    async (action: SessionControlAction, targetPositionId?: string) => {
-      try {
-        await fetchFn("/api/session/control", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action, targetPositionId, issuedAt: Date.now() }),
-        });
-      } catch {
-        // Optimistic local state update if offline
-        if (activeSession) {
-          if (action === "PAUSE") setActiveSession({ ...activeSession, status: "PAUSED" });
-          if (action === "RESUME") setActiveSession({ ...activeSession, status: "RUNNING" });
-          if (action === "START_EXITING") setActiveSession({ ...activeSession, status: "EXITING" });
-          if (action === "EMERGENCY_STOP") setActiveSession({ ...activeSession, status: "HALTED" });
-        }
-      }
-    },
-    [fetchFn, activeSession],
-  );
+  // Reads the paper wallet when asked. Session commands aren't sent from the live pages: the
+  // daemon doesn't read them, so this hook has no command sender and no goal auto-exit.
+  const refreshWallet = useCallback(async () => {
+    setWallet({ kind: "loading" });
+    setWallet(await readPaperWallet(fetchFn, settings.gasReserveSol));
+  }, [fetchFn, settings.gasReserveSol]);
 
   // Polling loop for active session telemetry
   useEffect(() => {
@@ -143,35 +160,13 @@ export function useLiveSessionState(options: LiveSessionStateOptions = {}) {
     };
   }, [fetchFn, pollIntervalMs]);
 
-  // Goal evaluation effect
-  useEffect(() => {
-    if (!activeSession || activeSession.status !== "RUNNING" || autoExitTriggeredRef.current) {
-      return;
-    }
-
-    let isSatisfied = false;
-    if (settings.goalMode === "PERCENT_GAIN") {
-      isSatisfied = activeSession.netSessionPnlPct >= settings.targetGoalValue;
-    } else if (settings.goalMode === "FINAL_SOL_BALANCE") {
-      isSatisfied = activeSession.currentPortfolioSol >= settings.targetGoalValue;
-    }
-
-    if (isSatisfied) {
-      autoExitTriggeredRef.current = true;
-      setGoalSatisfied(true);
-      void sendCommand("START_EXITING");
-    }
-  }, [activeSession, settings, sendCommand]);
-
   return {
     settings,
     setSettings,
-    walletTelemetry,
+    wallet,
     activeSession,
     historySessions,
     setHistorySessions,
     refreshWallet,
-    sendCommand,
-    goalSatisfied,
   };
 }

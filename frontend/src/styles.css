@@ -117,6 +117,55 @@ code {
   content: "● ";
 }
 
+/* A caution set apart from the figures: a known problem with the data shown. */
+.caution-note {
+  margin: var(--space-5) 0 0;
+  padding: var(--space-3) var(--space-4);
+  border-left: 3px solid var(--stale);
+  background: color-mix(in srgb, var(--stale) 8%, transparent);
+  color: var(--text);
+  font-size: var(--fs-sm);
+}
+
+/* Disabled live controls, and the one note that says why. */
+.hero-side {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--space-2);
+  max-width: 26rem;
+}
+.controls-note {
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--text-muted);
+  text-align: right;
+}
+
+/* Settings: errors on a field, and the confirmation before a session starts. */
+.field-error {
+  color: var(--loss);
+}
+.confirm-panel {
+  margin-top: var(--space-4);
+  padding: var(--space-4);
+  border: 1px solid var(--stale);
+  border-radius: var(--radius, 8px);
+}
+.confirm-panel p {
+  margin: 0 0 var(--space-3);
+}
+.confirm-title {
+  font-weight: 600;
+}
+.confirm-actions,
+.launch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+
 /* Filters: the observation report's tables, with row headers set like body text. */
 .filters-table tbody th {
   font-size: var(--fs-md);
@@ -1387,6 +1436,12 @@ meter {
    ========================================================================== */
 
 @media (max-width: 760px) {
+  .hero-side {
+    align-items: flex-start;
+  }
+  .controls-note {
+    text-align: left;
+  }
   .top-bar-inner {
     flex-wrap: wrap;
     row-gap: var(--space-2);
