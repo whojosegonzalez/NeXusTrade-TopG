@@ -12,6 +12,10 @@
  */
 import { createHash } from "node:crypto";
 import {
+  WSOL_MINT_ADDRESS,
+  parseDexScreenerCpmmTokenPairs,
+} from "../candidate-scanner/DexScreenerCpmmCandidateMarketParser.js";
+import {
   CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS,
   type CpmmActiveWindowResultSecurityVerification,
 } from "./cpmm-active-window-result-evidence.js";
@@ -316,6 +320,10 @@ export interface CpmmPaperEvidenceHandoffInput {
    * verification used; `null` when it was not read.
    */
   readonly lpBinding: CpmmHandoffLpBinding | null;
+  /** S7: the market values and the reads they name; `null` when none were supplied. */
+  readonly market: CpmmHandoffMarketEvidence | null;
+  /** §3.9.2: the sealed RugCheck report of the same security bundle; `null` when not supplied. */
+  readonly rugCheckReport: unknown;
   readonly conversion: CpmmHandoffConversion;
 }
 
@@ -775,6 +783,8 @@ export interface CpmmHandoffLpAmounts {
 interface LpPath {
   readonly codes: readonly string[];
   readonly amounts: CpmmHandoffLpAmounts | null;
+  /** The LP batch's context slot, when the binding held. */
+  readonly contextSlot: number | null;
 }
 
 const CANONICAL_DECIMAL = /^(0|[1-9]\d*)$/;
@@ -860,7 +870,7 @@ function lpAmountsOf(facts: unknown, satisfied: boolean): CpmmHandoffLpAmounts |
 
 /** §3.8.1 S6 LP: the §3.3 P1 read bound to the same bundle (rules 1–6), then the exact re-check. */
 function lpPathOf(input: CpmmPaperEvidenceHandoffInput, view: HandoffView): LpPath {
-  const mismatch: LpPath = { codes: ["LP_BINDING_MISMATCH"], amounts: null };
+  const mismatch: LpPath = { codes: ["LP_BINDING_MISMATCH"], amounts: null, contextSlot: null };
   const bound: unknown = input.lpBinding;
   if (!isRecord(bound)) return mismatch;
   const v = own(bound, "verification");
@@ -904,7 +914,10 @@ function lpPathOf(input: CpmmPaperEvidenceHandoffInput, view: HandoffView): LpPa
       satisfied === own(lpPart, "ok") &&
       own(lpPart, "basis") === "FULL" &&
       isSafeInt(lpSlot) &&
-      get(lp, "provenance", "contextSlot") === lpSlot,
+      get(lp, "provenance", "contextSlot") === lpSlot &&
+      // §2: the LP context slot is at or above the cutoff slot.
+      isSafeInt(cutoffSlot) &&
+      lpSlot >= cutoffSlot,
     // 6. The bundle's scoped result equals the projection's on the fields both carry.
     isRecord(scoped) && scopedFields(own(v, "scoped"), true) === scopedFields(scoped, false),
     // The recomputed claim and its LP facts are present.
@@ -912,18 +925,677 @@ function lpPathOf(input: CpmmPaperEvidenceHandoffInput, view: HandoffView): LpPa
   ];
   if (!rules.every(Boolean)) return mismatch;
   const amounts = lpAmountsOf(facts, satisfied === true);
-  return amounts === null ? { codes: ["LP_ARITHMETIC"], amounts: null } : { codes: [], amounts };
+  return amounts === null
+    ? { codes: ["LP_ARITHMETIC"], amounts: null, contextSlot: null }
+    : { codes: [], amounts, contextSlot: lpSlot as number };
 }
 
+// ---------------------------------------------------------------------------------------------
+// S7 Market inputs (§3.8.1 MB1–MB8, D9, §3.9.2)
+// ---------------------------------------------------------------------------------------------
+
+/** MB1: where one market value comes from. */
+export type CpmmHandoffMarketSource =
+  | { readonly kind: "PROVIDER_READ"; readonly readId: string }
+  | { readonly kind: "ACCOUNT_READ"; readonly readId: string }
+  /** D2 (c): synthetic evidence only. */
+  | { readonly kind: "SYNTHETIC" };
+
+/** One supplied market value with its MB7 unit, window and label. */
+export interface CpmmHandoffMarketValue {
+  readonly value: unknown;
+  readonly unit: string;
+  readonly window: string;
+  /** `OBSERVED` or `DERIVED` for a read; `SYNTHETIC` for a synthetic value. */
+  readonly label: string;
+  readonly source: CpmmHandoffMarketSource;
+  /** A `DERIVED` value's named inputs. */
+  readonly derivedFrom?: readonly string[];
+}
+
+/** A read's entry in the capture ledger (MB3, MB5). `completedAtMs` is `null` while pending. */
+export interface CpmmHandoffReadLedger {
+  readonly dispatchedAtMs: number;
+  readonly completedAtMs: number | null;
+  readonly httpStatus: number | null;
+  readonly bodyComplete: boolean;
+}
+
+interface CpmmHandoffReadEvidence {
+  readonly readId: string;
+  readonly request: unknown;
+  readonly ledger: CpmmHandoffReadLedger | null;
+  /** The complete retained body, as text. */
+  readonly body: string | null;
+  /** The body's sealed SHA-256. */
+  readonly sealedBodySha256: string | null;
+}
+
+/** A DexScreener token-pairs read, parsed by the CPMM parser against `P`, `M` and a pool state. */
+export interface CpmmHandoffProviderRead extends CpmmHandoffReadEvidence {
+  readonly poolState: unknown;
+}
+
+/** An on-chain account read (F5: its values cannot be recomputed in the first pass). */
+export interface CpmmHandoffAccountRead extends CpmmHandoffReadEvidence {
+  readonly accounts: readonly {
+    readonly role: string;
+    readonly address: string;
+    readonly contextSlot: number;
+  }[];
+}
+
+export interface CpmmHandoffMarketEvidence {
+  readonly values: Readonly<Partial<Record<CpmmHandoffMarketField, CpmmHandoffMarketValue>>>;
+  readonly providerReads: readonly CpmmHandoffProviderRead[];
+  readonly accountReads: readonly CpmmHandoffAccountRead[];
+}
+
+/** MB3: the evidence-age limit from a read's dispatch to `D`. */
+export const CPMM_HANDOFF_MAX_MARKET_READ_AGE_MS = 15_000;
+
+/** MB2: the parser's identity reasons. */
+const PARSER_IDENTITY_REASONS: ReadonlySet<string> = new Set([
+  "POOL_NOT_FOUND",
+  "AMBIGUOUS_POOL",
+  "CHAIN_NOT_SOLANA",
+  "DEX_NOT_RAYDIUM",
+  "DEX_LABEL_NOT_CPMM",
+  "UNSUPPORTED_RAYDIUM_POOL_TYPE",
+  "UNSUPPORTED_ORIENTATION",
+  "BASE_MINT_MISMATCH",
+  "QUOTE_NOT_WSOL",
+  "POOL_STATE_BINDING_MISMATCH",
+]);
 /**
- * S7 with no market evidence (slice E adds the MB rules for supplied evidence): a real bundle has
- * no admitted market source while D2 is undecided (MB1), and every gate input is missing (MB8).
- * The one-hour change is listed too: the established branch cannot be shown not to apply.
+ * A parser refusal for an unavailable field, by the field it reports. The parser stops at its
+ * first such field; `txns.m5` is reported as `buys5m`, the first of its two counts. The prices
+ * have no `MISSING_<FIELD>` code (they are not gate inputs), so their refusals are MB6.
  */
-function checkMarket(input: CpmmPaperEvidenceHandoffInput): string[] {
-  const out: string[] = input.evidenceOrigin === "SYNTHETIC" ? [] : ["MARKET_SOURCE_UNDECIDED"];
-  for (const f of CPMM_HANDOFF_MARKET_FIELDS) if (f.code !== null) out.push(f.code);
-  return out;
+const PARSER_UNAVAILABLE_FIELD: Readonly<Record<string, CpmmHandoffMarketField>> = {
+  SYMBOL_UNAVAILABLE: "symbol",
+  LIQUIDITY_UNAVAILABLE: "liquidityUsd",
+  MARKET_CAP_UNAVAILABLE: "marketCapUsd",
+  CREATION_TIME_UNAVAILABLE: "assetAgeSeconds",
+  M5_TXNS_UNAVAILABLE: "buys5m",
+  M5_VOLUME_UNAVAILABLE: "volume5mUsd",
+};
+/** MB6, MB7: the derived values and their named inputs. */
+const DERIVED_INPUTS: Readonly<Partial<Record<CpmmHandoffMarketField, readonly string[]>>> = {
+  lmcRatio: ["liquidityUsd", "marketCapUsd"],
+  assetAgeSeconds: ["pairCreatedAtMs", "decisionTimeMs"],
+  buyToSellRatio: ["buys5m", "sells5m"],
+};
+
+const isNonNegative = (v: unknown): v is number => isFiniteNumber(v) && v >= 0;
+/** MB8: presence and range, per field. */
+function marketValueInRange(field: CpmmHandoffMarketField, v: unknown): boolean {
+  switch (field) {
+    case "buys5m":
+    case "sells5m":
+    case "assetAgeSeconds":
+      return isCount(v);
+    case "marketCapUsd":
+      return isFiniteNumber(v) && v > 0;
+    case "momentum5mBps":
+    case "priceChange1hPct":
+      return isFiniteNumber(v);
+    case "symbol":
+      return isText(v);
+    case "spotPriceSol":
+    case "spotPriceUsd":
+      return isFiniteNumber(v) && v > 0;
+    default:
+      return isNonNegative(v);
+  }
+}
+
+/** §3.5: the strategy's established branch (macro-trend gate 12), as `evaluateCandidate` decides it. */
+export interface CpmmHandoffEstablishedBranchInputs {
+  readonly liquidityUsd: number;
+  readonly assetAgeSeconds: number;
+  readonly marketCapUsd: number;
+  readonly volume5mUsd: number;
+  readonly buyToSellRatio: number;
+  readonly holdersCount: number;
+  readonly minEstablishedHolders: number;
+}
+/**
+ * The predicate under which `evaluateCandidate` adds `ESTABLISHED_MACRO_TREND_GATE`, with
+ * `requireVerifiedHolders: true` and a supplied holder count. A test keeps it in step with the
+ * strategy (the gate is present exactly when this is `true`).
+ */
+export function cpmmHandoffEstablishedBranch(i: CpmmHandoffEstablishedBranchInputs): boolean {
+  const established =
+    i.liquidityUsd >= 50000 && i.assetAgeSeconds >= 1800 && i.assetAgeSeconds <= 7200;
+  const viral =
+    i.liquidityUsd >= 30000 &&
+    i.liquidityUsd < 50000 &&
+    i.marketCapUsd >= 150000 &&
+    i.assetAgeSeconds >= 900 &&
+    i.assetAgeSeconds <= 3600 &&
+    i.volume5mUsd >= 15000 &&
+    i.buyToSellRatio >= 1.5;
+  const minHolders = viral ? 1000 : i.minEstablishedHolders;
+  return (
+    (established || viral) &&
+    Number.isSafeInteger(i.holdersCount) &&
+    i.holdersCount >= 0 &&
+    i.holdersCount >= minHolders
+  );
+}
+/** The strategy's default `minEstablishedHolders` (thresholds stay in Z; the default is read). */
+export const CPMM_HANDOFF_MIN_ESTABLISHED_HOLDERS = 250;
+
+/** §3.9.2: the RugCheck report fields (report-only; they never fill or convert an input). */
+export type CpmmHandoffReportFields =
+  | { readonly status: "NOT_CHECKED" }
+  | {
+      readonly status: "CHECKED";
+      readonly reportSupplied: boolean;
+      /** `report.mint` equals `M` exactly; otherwise neither field is derived. */
+      readonly mintMatches: boolean;
+      readonly reportedSymbol: {
+        readonly value: string;
+        readonly label: "PROVIDER_REPORTED";
+      } | null;
+      readonly indicativeSolUsd: {
+        readonly value: number;
+        readonly labels: readonly ["PROVIDER_REPORTED", "AS_OF_UNKNOWN", "INDICATIVE"];
+      } | null;
+    };
+
+/** §3.9.2: WSOL's mint (the CPMM parser's constant). */
+const WSOL = WSOL_MINT_ADDRESS;
+
+function reportFieldsOf(report: unknown, target: HandoffView["target"]): CpmmHandoffReportFields {
+  const supplied = report !== null && report !== undefined;
+  const mintMatches = supplied && target !== null && own(report, "mint") === target.candidateMint;
+  if (!mintMatches || target === null) {
+    return {
+      status: "CHECKED",
+      reportSupplied: supplied,
+      mintMatches: false,
+      reportedSymbol: null,
+      indicativeSolUsd: null,
+    };
+  }
+  const symbol = get(report, "tokenMeta", "symbol");
+  const markets = own(report, "markets");
+  const entries = Array.isArray(markets)
+    ? markets.filter(
+        (m) => own(m, "pubkey") === target.poolAddress && own(m, "marketType") === "raydium_cpmm",
+      )
+    : [];
+  let indicative: number | null = null;
+  if (entries.length === 1) {
+    const lp = own(entries[0], "lp");
+    const base = own(lp, "baseMint");
+    const quote = own(lp, "quoteMint");
+    const price =
+      base === WSOL && quote === target.candidateMint
+        ? own(lp, "basePrice")
+        : quote === WSOL && base === target.candidateMint
+          ? own(lp, "quotePrice")
+          : undefined;
+    if (isFiniteNumber(price) && price > 0) indicative = price;
+  }
+  return {
+    status: "CHECKED",
+    reportSupplied: true,
+    mintMatches: true,
+    reportedSymbol: isText(symbol) ? { value: symbol, label: "PROVIDER_REPORTED" } : null,
+    indicativeSolUsd:
+      indicative === null
+        ? null
+        : {
+            value: indicative,
+            labels: ["PROVIDER_REPORTED", "AS_OF_UNKNOWN", "INDICATIVE"] as const,
+          },
+  };
+}
+
+/** A market value S7 admitted: supplied, labelled, in range and recomputed from its source. */
+export interface CpmmHandoffAdmittedMarketValue {
+  readonly value: number | string;
+  readonly unit: string;
+  readonly window: string;
+  readonly label: string;
+  readonly source: "PROVIDER_READ" | "ACCOUNT_READ" | "SYNTHETIC";
+  readonly readId?: string;
+  readonly derivedFrom?: readonly string[];
+}
+
+/** What the report records about one read. */
+export interface CpmmHandoffMarketRead {
+  readonly readId: string;
+  readonly kind: "PROVIDER_READ" | "ACCOUNT_READ";
+  readonly dispatchedAtMs: number | null;
+  readonly completedAtMs: number | null;
+  /** MB4: a provider read's window end is not known. */
+  readonly windowEnd: "PROVIDER_WINDOW_END_UNKNOWN" | null;
+  readonly contextSlots: readonly number[] | null;
+  /** The parser's result for a provider read: `OK`, its refusal reason, or `NOT_PARSED`. */
+  readonly parse: string | null;
+}
+
+interface MarketPath {
+  readonly codes: readonly string[];
+  readonly values: Readonly<
+    Partial<Record<CpmmHandoffMarketField, CpmmHandoffAdmittedMarketValue>>
+  >;
+  readonly reads: readonly CpmmHandoffMarketRead[];
+  /** D9: whether the one-hour change was excused because the established branch does not apply. */
+  readonly priceChange1hNotRequired: boolean;
+}
+
+interface SuppliedValue {
+  readonly value: unknown;
+  readonly unit: unknown;
+  readonly window: unknown;
+  readonly label: unknown;
+  readonly kind: CpmmHandoffAdmittedMarketValue["source"] | null;
+  readonly readId: string | null;
+  readonly derivedFrom: string[] | null;
+}
+
+const listOf = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+
+/** §3.8.1 S7: MB1–MB7 in order, then `MISSING_<FIELD>` in §3.5 order. */
+function marketPathOf(input: CpmmPaperEvidenceHandoffInput, view: HandoffView): MarketPath {
+  const codes = new Set<string>();
+  const target = view.target;
+  const D = view.decisionTimeMs;
+  // MB1: no market source is admitted for a real bundle while D2 is undecided.
+  const sealed = input.evidenceOrigin !== "SYNTHETIC";
+  if (sealed) codes.add("MARKET_SOURCE_UNDECIDED");
+  const market: unknown = sealed ? null : input.market;
+  const values = own(market, "values");
+  const failed = new Set<CpmmHandoffMarketField>();
+  const fromRefusedRead = new Set<CpmmHandoffMarketField>();
+  const supplied = new Map<CpmmHandoffMarketField, SuppliedValue>();
+
+  for (const spec of CPMM_HANDOFF_MARKET_FIELDS) {
+    const v = own(values, spec.field);
+    if (v === undefined || v === null) continue;
+    const source = own(v, "source");
+    const kind = own(source, "kind");
+    const readId = own(source, "readId");
+    const s: SuppliedValue = {
+      value: own(v, "value"),
+      unit: own(v, "unit"),
+      window: own(v, "window"),
+      label: own(v, "label"),
+      kind:
+        kind === "SYNTHETIC" && readId === undefined
+          ? "SYNTHETIC"
+          : (kind === "PROVIDER_READ" || kind === "ACCOUNT_READ") && isText(readId)
+            ? kind
+            : null,
+      readId: isText(readId) ? readId : null,
+      derivedFrom: strings(own(v, "derivedFrom")),
+    };
+    supplied.set(spec.field, s);
+    // MB1: exactly one provider read, one account read, or a synthetic value.
+    if (s.kind === null) {
+      codes.add("MARKET_SOURCE_UNDECIDED");
+      failed.add(spec.field);
+    }
+    // MB7: unit, window and label; a derived value names its inputs.
+    const derived = s.kind !== "SYNTHETIC" && DERIVED_INPUTS[spec.field] !== undefined;
+    const expectedLabel = s.kind === "SYNTHETIC" ? "SYNTHETIC" : derived ? "DERIVED" : "OBSERVED";
+    if (
+      s.unit !== spec.unit ||
+      s.window !== spec.window ||
+      s.label !== expectedLabel ||
+      (derived &&
+        (s.derivedFrom === null ||
+          JSON.stringify(s.derivedFrom) !== JSON.stringify(DERIVED_INPUTS[spec.field])))
+    ) {
+      codes.add("MARKET_UNIT_UNLABELLED");
+      failed.add(spec.field);
+    }
+  }
+  const sourcedBy = (kind: "PROVIDER_READ" | "ACCOUNT_READ") => {
+    const byRead = new Map<string, CpmmHandoffMarketField[]>();
+    for (const [field, s] of supplied) {
+      if (s.kind === kind && s.readId !== null) {
+        byRead.set(s.readId, [...(byRead.get(s.readId) ?? []), field]);
+      }
+    }
+    return byRead;
+  };
+  const providerSourced = sourcedBy("PROVIDER_READ");
+  const accountSourced = sourcedBy("ACCOUNT_READ");
+  // MB1: provider and account reads combined in one handoff (D2, D3 undecided).
+  if (providerSourced.size > 0 && accountSourced.size > 0) {
+    codes.add("MARKET_SOURCE_UNDECIDED");
+    for (const fields of [...providerSourced.values(), ...accountSourced.values()]) {
+      for (const f of fields) failed.add(f);
+    }
+  }
+
+  const reads: CpmmHandoffMarketRead[] = [];
+  /** MB3 and MB5 for one read; true when its evidence is complete enough to recompute from. */
+  const readEvidence = (read: unknown, fields: readonly CpmmHandoffMarketField[]): boolean => {
+    const ledger = own(read, "ledger");
+    const dispatched = own(ledger, "dispatchedAtMs");
+    const completed = own(ledger, "completedAtMs");
+    const request = own(read, "request");
+    const body = own(read, "body");
+    const sealedSha = own(read, "sealedBodySha256");
+    const complete =
+      request !== undefined &&
+      request !== null &&
+      isSafeInt(dispatched) &&
+      isSafeInt(completed) &&
+      isSafeInt(own(ledger, "httpStatus")) &&
+      own(ledger, "bodyComplete") === true &&
+      typeof body === "string" &&
+      typeof sealedSha === "string" &&
+      SHA256.test(sealedSha);
+    let timely = D !== null && isSafeInt(dispatched);
+    if (D !== null && isSafeInt(dispatched)) {
+      if (dispatched > D) {
+        codes.add("MARKET_FUTURE_DATED");
+        timely = false;
+      }
+      if (D - dispatched > CPMM_HANDOFF_MAX_MARKET_READ_AGE_MS) {
+        codes.add("MARKET_STALE_AT_D");
+        timely = false;
+      }
+    }
+    if (D === null || !isSafeInt(completed) || completed > D) {
+      codes.add("MARKET_COMPLETED_AFTER_D");
+      timely = false;
+    }
+    if (!complete) codes.add("MARKET_EVIDENCE_MISSING");
+    if (!complete || !timely) for (const f of fields) failed.add(f);
+    if (complete && sha256Hex(body) !== sealedSha) {
+      codes.add("MARKET_NOT_RECOMPUTED");
+      for (const f of fields) failed.add(f);
+      return false;
+    }
+    return complete;
+  };
+  const one = (list: unknown, readId: string): unknown => {
+    const matches = listOf(list).filter((r) => own(r, "readId") === readId);
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+  const readTimes = (read: unknown) => {
+    const t = (k: string) => {
+      const x = get(read, "ledger", k);
+      return isSafeInt(x) ? x : null;
+    };
+    return { dispatchedAtMs: t("dispatchedAtMs"), completedAtMs: t("completedAtMs") };
+  };
+
+  // Provider reads: parsed against P and M, and every value recomputed from the parse.
+  for (const [readId, fields] of [...providerSourced].sort(([a], [b]) => (a < b ? -1 : 1))) {
+    const read = one(own(market, "providerReads"), readId);
+    if (read === undefined) {
+      codes.add("MARKET_EVIDENCE_MISSING");
+      for (const f of fields) failed.add(f);
+      continue;
+    }
+    const usable = readEvidence(read, fields);
+    let parse = "NOT_PARSED";
+    if (usable && target !== null && D !== null) {
+      let json: unknown;
+      let parsedJson = true;
+      try {
+        json = JSON.parse(own(read, "body") as string);
+      } catch {
+        parsedJson = false;
+      }
+      const parsed = parsedJson
+        ? parseDexScreenerCpmmTokenPairs({
+            json,
+            target,
+            poolState: own(read, "poolState") as never,
+            receivedAtMs: readTimes(read).completedAtMs,
+          })
+        : ({ ok: false, reason: "MALFORMED_RESPONSE" } as const);
+      if (!parsed.ok) {
+        parse = parsed.reason;
+        // A refused read is reported once; the values it sourced are not listed again.
+        const unavailable = PARSER_UNAVAILABLE_FIELD[parsed.reason];
+        if (PARSER_IDENTITY_REASONS.has(parsed.reason)) codes.add("MARKET_IDENTITY_MISMATCH");
+        else if (unavailable !== undefined) {
+          codes.add(CPMM_HANDOFF_MARKET_FIELDS.find((f) => f.field === unavailable)!.code!);
+        } else codes.add("MARKET_NOT_RECOMPUTED");
+        for (const f of fields) {
+          fromRefusedRead.add(f);
+          failed.add(f);
+        }
+      } else {
+        parse = "OK";
+        const { pool, spot, provenance } = parsed;
+        const recomputed: Partial<Record<CpmmHandoffMarketField, unknown>> = {
+          liquidityUsd: pool.liquidityUsd,
+          marketCapUsd: pool.marketCapUsd,
+          lmcRatio: pool.marketCapUsd > 0 ? pool.liquidityUsd / pool.marketCapUsd : undefined,
+          assetAgeSeconds: Math.floor((D - provenance.creation.pairCreatedAtMs) / 1000),
+          volume5mUsd: pool.volume5mUsd,
+          buys5m: pool.buys5m,
+          sells5m: pool.sells5m,
+          buyToSellRatio: pool.sells5m > 0 ? pool.buys5m / pool.sells5m : pool.buys5m,
+          symbol: pool.symbol,
+          momentum5mBps: spot.momentum5mBps,
+          priceChange1hPct: spot.priceChange1hPct,
+          spotPriceSol: pool.spotPriceSol,
+          spotPriceUsd: pool.spotPriceUsd,
+        };
+        for (const f of fields) {
+          const expected = recomputed[f];
+          if (expected === undefined || supplied.get(f)!.value !== expected) {
+            codes.add("MARKET_NOT_RECOMPUTED");
+            failed.add(f);
+          }
+        }
+      }
+    }
+    reads.push({
+      readId,
+      kind: "PROVIDER_READ",
+      ...readTimes(read),
+      windowEnd: "PROVIDER_WINDOW_END_UNKNOWN",
+      contextSlots: null,
+      parse,
+    });
+  }
+
+  // Account reads: identity and slots checked; their values cannot be recomputed (F5).
+  const cutoffSlot = get(view.projection, "result", "enumeration", "cutoff", "slot");
+  const allSlots = new Set<number>();
+  for (const [readId, fields] of [...accountSourced].sort(([a], [b]) => (a < b ? -1 : 1))) {
+    const read = one(own(market, "accountReads"), readId);
+    for (const f of fields) failed.add(f);
+    if (read === undefined) {
+      codes.add("MARKET_EVIDENCE_MISSING");
+      continue;
+    }
+    readEvidence(read, fields);
+    const accounts = listOf(own(read, "accounts"));
+    const slots = new Set<number>();
+    let slotsValid = accounts.length > 0;
+    for (const a of accounts) {
+      const role = own(a, "role");
+      const address = own(a, "address");
+      const slot = own(a, "contextSlot");
+      if (
+        target === null ||
+        (role === "POOL" && address !== target.poolAddress) ||
+        (role === "MINT" && address !== target.candidateMint)
+      ) {
+        codes.add("MARKET_IDENTITY_MISMATCH");
+      }
+      if (isSafeInt(slot)) slots.add(slot);
+      else slotsValid = false;
+    }
+    if (!slotsValid) codes.add("MARKET_EVIDENCE_MISSING");
+    if (
+      slots.size > 1 ||
+      !isSafeInt(cutoffSlot) ||
+      [...slots].some((s) => s < (cutoffSlot as number))
+    ) {
+      codes.add("MARKET_SLOT_MISMATCH");
+    }
+    for (const s of slots) allSlots.add(s);
+    codes.add("MARKET_NOT_RECOMPUTED");
+    reads.push({
+      readId,
+      kind: "ACCOUNT_READ",
+      ...readTimes(read),
+      windowEnd: null,
+      contextSlots: [...slots].sort((a, b) => a - b),
+      parse: null,
+    });
+  }
+  if (allSlots.size > 1) codes.add("MARKET_SLOT_MISMATCH");
+
+  // MB8 and the admitted values.
+  const admitted: Partial<Record<CpmmHandoffMarketField, CpmmHandoffAdmittedMarketValue>> = {};
+  const usable = (f: CpmmHandoffMarketField): boolean => {
+    const s = supplied.get(f);
+    return (
+      s !== undefined && !failed.has(f) && !fromRefusedRead.has(f) && marketValueInRange(f, s.value)
+    );
+  };
+  for (const spec of CPMM_HANDOFF_MARKET_FIELDS) {
+    if (!usable(spec.field)) continue;
+    const s = supplied.get(spec.field)!;
+    admitted[spec.field] = {
+      value: s.value as number | string,
+      unit: spec.unit,
+      window: spec.window,
+      label: s.label as string,
+      source: s.kind!,
+      ...(s.readId === null ? {} : { readId: s.readId }),
+      ...(s.label === "DERIVED" ? { derivedFrom: s.derivedFrom! } : {}),
+    };
+  }
+  // D9: the one-hour change is required unless the established branch is shown not to apply.
+  const n = (f: CpmmHandoffMarketField) => admitted[f]?.value as number;
+  const holders = own(view.gate11, "holdersCount");
+  const branchInputsPassed =
+    (["liquidityUsd", "assetAgeSeconds", "marketCapUsd", "volume5mUsd", "buyToSellRatio"] as const)
+      .map((f) => admitted[f] !== undefined)
+      .every(Boolean) && isCount(holders);
+  const priceChange1hNotRequired =
+    branchInputsPassed &&
+    !cpmmHandoffEstablishedBranch({
+      liquidityUsd: n("liquidityUsd"),
+      assetAgeSeconds: n("assetAgeSeconds"),
+      marketCapUsd: n("marketCapUsd"),
+      volume5mUsd: n("volume5mUsd"),
+      buyToSellRatio: n("buyToSellRatio"),
+      holdersCount: holders as number,
+      minEstablishedHolders: CPMM_HANDOFF_MIN_ESTABLISHED_HOLDERS,
+    });
+  for (const spec of CPMM_HANDOFF_MARKET_FIELDS) {
+    if (spec.code === null || fromRefusedRead.has(spec.field)) continue;
+    const s = supplied.get(spec.field);
+    if (s !== undefined && marketValueInRange(spec.field, s.value)) continue;
+    if (spec.field === "priceChange1hPct" && priceChange1hNotRequired) continue;
+    codes.add(spec.code);
+  }
+  return { codes: [...codes], values: admitted, reads, priceChange1hNotRequired };
+}
+
+// ---------------------------------------------------------------------------------------------
+// The record, the strategy inputs and the report (§2, §3, §3.8)
+// ---------------------------------------------------------------------------------------------
+
+/** §3.1–§3.5: the strategy inputs, present only on `ACCEPTED`; nothing here admits them (H6). */
+export interface CpmmHandoffStrategyInputs {
+  readonly candidateFlowResult: {
+    readonly poolAddress: string;
+    readonly tokenMint: string;
+    readonly recentBuys60s: number;
+    readonly recentSells60s: number;
+    readonly flowCoverage: "SUFFICIENT";
+    readonly isCoverageSufficient: true;
+    readonly evaluationTimestampMs: number;
+    readonly windowStartMs: number;
+    readonly windowEndMs: number;
+    readonly connectionEpoch: number;
+    /** D1: `false`, and no paper-qualification context. */
+    readonly isPaperQualified: false;
+  };
+  readonly rugMetrics: {
+    readonly rugScore: number;
+    readonly hasDangerRisk: boolean;
+    readonly top10HolderPct: number;
+    readonly holdersCount: number;
+    readonly bundlerPct: number;
+  };
+  readonly requireVerifiedHolders: true;
+  readonly lpBurnPct: {
+    readonly value: number;
+    readonly text: string;
+    readonly metricProvenance: "SEALED_LP_BATCH_AT_D";
+  };
+  /** The admitted market values, each with its unit, window, label and source. */
+  readonly market: Readonly<
+    Partial<Record<CpmmHandoffMarketField, CpmmHandoffAdmittedMarketValue>>
+  >;
+}
+
+/** §2: the handoff record, present only on `ACCEPTED`. */
+export interface CpmmPaperEvidenceHandoffRecord {
+  readonly kind: typeof CPMM_PAPER_EVIDENCE_HANDOFF_RECORD_KIND;
+  readonly version: 1;
+  readonly binding: {
+    readonly runId: string | null;
+    readonly resultManifestSha256: string;
+    readonly securityManifestSha256: string;
+    readonly target: { readonly poolAddress: string; readonly candidateMint: string };
+  };
+  readonly time: {
+    readonly decisionTimeMs: number;
+    readonly window: { readonly startMs: number; readonly endMs: number };
+    readonly cutoff: { readonly slot: number; readonly retrievedAtMs: number };
+    readonly cutoffAgeMs: number;
+    readonly epoch: number;
+  };
+  readonly flow: {
+    readonly buys: number;
+    readonly sells: number;
+    readonly flowRatio: number;
+    readonly unit: string;
+    readonly outcome: string;
+    readonly paperOnlyFlowEligible: boolean;
+    readonly paperFlowEligibleAsOfDecision: boolean;
+    readonly qualificationReason: string;
+    readonly providerAssumptions: readonly string[];
+    readonly uncertainties: readonly string[];
+  };
+  readonly security: {
+    readonly lp: CpmmHandoffLpAmounts & {
+      readonly policy: "100 * burned >= 90 * issued";
+      readonly contextSlot: number;
+    };
+    readonly authorities: {
+      readonly mintAuthorityDisabled: true;
+      readonly freezeAuthorityDisabled: true;
+      readonly splTokenProgram: true;
+    };
+    readonly rugScore: number;
+    readonly hasDangerRisk: boolean;
+    readonly top10HolderPct: number;
+    readonly holdersCount: number;
+    readonly bundlerPct: number;
+    readonly bundlerProvenance: "PROVIDER_REPORTED_UNVERIFIED";
+    readonly bundlerMetric: "INITIAL_LAUNCH_ALLOCATION_PROXY";
+    readonly requireVerifiedHolders: true;
+  };
+  readonly status: {
+    readonly qualification: { readonly status: "QUALIFIED"; readonly reasons: readonly string[] };
+    readonly provenance: typeof Q_PROVENANCE_LABELS;
+    readonly flags: typeof CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS;
+  };
+  readonly limitations: readonly string[];
 }
 
 export interface CpmmPaperEvidenceHandoffReport {
@@ -948,14 +1620,131 @@ export interface CpmmPaperEvidenceHandoffReport {
     };
   };
   readonly outcome: CpmmHandoffOutcome;
+  /** §2: only when `ACCEPTED`; absent, never null-filled, when refused (H4). */
+  readonly record?: CpmmPaperEvidenceHandoffRecord;
+  /** §3: only when `ACCEPTED`; absent when refused (H4). */
+  readonly strategyInputs?: CpmmHandoffStrategyInputs;
   /** Non-null only when S6 ran; `amounts` only when it passed. */
   readonly lp: {
     readonly status: CpmmHandoffStageStatus;
     readonly securityManifestSha256: string | null;
     readonly amounts: CpmmHandoffLpAmounts | null;
   } | null;
+  /** Non-null only when S7 ran: the admitted values and what each read showed. */
+  readonly market: {
+    readonly status: CpmmHandoffStageStatus;
+    readonly values: Readonly<
+      Partial<Record<CpmmHandoffMarketField, CpmmHandoffAdmittedMarketValue>>
+    >;
+    readonly reads: readonly CpmmHandoffMarketRead[];
+    readonly priceChange1hNotRequired: boolean;
+  } | null;
+  /** §3.9.2: report-only; `NOT_CHECKED` when S7 did not run. */
+  readonly reportFields: CpmmHandoffReportFields;
   readonly flags: typeof CPMM_HANDOFF_FLAGS;
   readonly limitations: readonly string[];
+}
+
+/** A view's fields once their stage passed: every one present. */
+type Present<T> = { readonly [K in keyof T]-?: Exclude<T[K], undefined> };
+
+function acceptedParts(
+  view: HandoffView,
+  lp: LpPath,
+  market: MarketPath,
+  resultSha: string,
+  securitySha: string,
+): { record: CpmmPaperEvidenceHandoffRecord; strategyInputs: CpmmHandoffStrategyInputs } {
+  // Every value below passed its stage; the reads repeat the checks' own-property reads.
+  const f = flowFieldsOf(view) as Present<FlowFields>;
+  const s = securityFieldsOf(view) as Present<SecurityFields>;
+  const target = view.target!;
+  const D = view.decisionTimeMs!;
+  const cutoff = get(view.projection, "result", "enumeration", "cutoff");
+  const cutoffSlot = own(cutoff, "slot") as number;
+  const retrievedAtMs = own(cutoff, "retrievedAtMs") as number;
+  const amounts = lp.amounts!;
+  const record: CpmmPaperEvidenceHandoffRecord = {
+    kind: CPMM_PAPER_EVIDENCE_HANDOFF_RECORD_KIND,
+    version: 1,
+    binding: {
+      runId: view.manifest.runId,
+      resultManifestSha256: resultSha,
+      securityManifestSha256: securitySha,
+      target: { ...target },
+    },
+    time: {
+      decisionTimeMs: D,
+      window: { startMs: f["window.startMs"], endMs: f["window.endMs"] },
+      cutoff: { slot: cutoffSlot, retrievedAtMs },
+      cutoffAgeMs: D - retrievedAtMs,
+      epoch: f.epoch,
+    },
+    flow: {
+      buys: f.buys,
+      sells: f.sells,
+      flowRatio: f.flowRatio,
+      unit: f.unit,
+      outcome: f.outcome,
+      paperOnlyFlowEligible: f.paperOnlyFlowEligible,
+      paperFlowEligibleAsOfDecision: f.paperFlowEligibleAsOfDecision,
+      qualificationReason: f.qualificationReason,
+      providerAssumptions: [...f.providerAssumptions],
+      uncertainties: [...f.uncertainties],
+    },
+    security: {
+      lp: { ...amounts, policy: "100 * burned >= 90 * issued", contextSlot: lp.contextSlot! },
+      authorities: {
+        mintAuthorityDisabled: true,
+        freezeAuthorityDisabled: true,
+        splTokenProgram: true,
+      },
+      rugScore: s.rugScore,
+      hasDangerRisk: s.hasDangerRisk,
+      top10HolderPct: s.top10HolderPct,
+      holdersCount: s.holdersCount,
+      bundlerPct: s.bundlerPct,
+      bundlerProvenance: "PROVIDER_REPORTED_UNVERIFIED",
+      bundlerMetric: "INITIAL_LAUNCH_ALLOCATION_PROXY",
+      requireVerifiedHolders: true,
+    },
+    status: {
+      qualification: { status: "QUALIFIED", reasons: [] },
+      provenance: { ...Q_PROVENANCE_LABELS },
+      flags: { ...CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS },
+    },
+    limitations: [...CPMM_HANDOFF_LIMITATIONS],
+  };
+  const strategyInputs: CpmmHandoffStrategyInputs = {
+    candidateFlowResult: {
+      poolAddress: target.poolAddress,
+      tokenMint: target.candidateMint,
+      recentBuys60s: f.buys,
+      recentSells60s: f.sells,
+      flowCoverage: "SUFFICIENT",
+      isCoverageSufficient: true,
+      evaluationTimestampMs: D,
+      windowStartMs: f["window.startMs"],
+      windowEndMs: f["window.endMs"],
+      connectionEpoch: f.epoch,
+      isPaperQualified: false,
+    },
+    rugMetrics: {
+      rugScore: s.rugScore,
+      hasDangerRisk: s.hasDangerRisk,
+      top10HolderPct: s.top10HolderPct,
+      holdersCount: s.holdersCount,
+      bundlerPct: s.bundlerPct,
+    },
+    requireVerifiedHolders: true,
+    lpBurnPct: {
+      value: amounts.lpBurnPct,
+      text: amounts.lpBurnPctText,
+      metricProvenance: "SEALED_LP_BATCH_AT_D",
+    },
+    market: { ...market.values },
+  };
+  return { record, strategyInputs };
 }
 
 /**
@@ -967,7 +1756,9 @@ export function buildCpmmPaperEvidenceHandoffReport(
 ): CpmmPaperEvidenceHandoffReport {
   const view = viewOf(input);
   let lp: LpPath | undefined;
+  let market: MarketPath | undefined;
   const lpPath = (): LpPath => (lp ??= lpPathOf(input, view));
+  const marketPath = (): MarketPath => (market ??= marketPathOf(input, view));
   const outcome = runCpmmHandoffStages({
     S1: () => checkEvidence(input, view),
     S2: () => checkQualification(view),
@@ -975,12 +1766,17 @@ export function buildCpmmPaperEvidenceHandoffReport(
     S4: () => checkFlow(view),
     S5: () => checkSecurityValues(view),
     S6: () => lpPath().codes,
-    S7: () => checkMarket(input),
+    S7: () => marketPath().codes,
   });
   const resultSha = own(input.verification, "manifestSha256");
   const securitySha = get(view.projection, "security", "readManifestSha256");
   const status = view.status;
   const check = own(view.security, "status");
+  const boundSha = own(input.lpBinding, "manifestSha256");
+  const accepted =
+    outcome.handoff === "ACCEPTED" && lp !== undefined && market !== undefined
+      ? acceptedParts(view, lp, market, resultSha as string, securitySha as string)
+      : null;
   return deepFreeze({
     kind: CPMM_PAPER_EVIDENCE_HANDOFF_REPORT_KIND,
     version: 1 as const,
@@ -1001,16 +1797,28 @@ export function buildCpmmPaperEvidenceHandoffReport(
       },
     },
     outcome,
+    ...(accepted === null ? {} : accepted),
     lp:
       lp === undefined
         ? null
         : {
             status: outcome.stages[5]!.status,
-            securityManifestSha256: isText(own(input.lpBinding, "manifestSha256"))
-              ? (own(input.lpBinding, "manifestSha256") as string)
-              : null,
+            securityManifestSha256: isText(boundSha) ? boundSha : null,
             amounts: lp.amounts,
           },
+    market:
+      market === undefined
+        ? null
+        : {
+            status: outcome.stages[6]!.status,
+            values: market.values,
+            reads: market.reads,
+            priceChange1hNotRequired: market.priceChange1hNotRequired,
+          },
+    reportFields:
+      market === undefined
+        ? ({ status: "NOT_CHECKED" } as const)
+        : reportFieldsOf(input.rugCheckReport, view.target),
     flags: { ...CPMM_HANDOFF_FLAGS },
     limitations: [...CPMM_HANDOFF_LIMITATIONS],
   });

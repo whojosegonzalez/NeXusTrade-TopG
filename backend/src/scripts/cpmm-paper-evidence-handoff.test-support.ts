@@ -14,9 +14,13 @@ import {
   CPMM_PAPER_FLOW_NON_CERTIFICATIONS,
   CPMM_PAPER_FLOW_UNCERTAINTIES,
 } from "./cpmm-paper-flow-policy.js";
-import type {
-  CpmmHandoffLpBinding,
-  CpmmPaperEvidenceHandoffInput,
+import { WSOL_MINT_ADDRESS } from "../candidate-scanner/DexScreenerCpmmCandidateMarketParser.js";
+import {
+  CPMM_HANDOFF_MARKET_FIELDS,
+  type CpmmHandoffLpBinding,
+  type CpmmHandoffMarketEvidence,
+  type CpmmHandoffMarketField,
+  type CpmmPaperEvidenceHandoffInput,
 } from "./cpmm-paper-evidence-handoff-core.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -110,6 +114,171 @@ export function sqGate11Inputs(): Doc {
     requireVerifiedHolders: true,
     thresholdsApplied: false,
     strategyGateAdmitted: false,
+  };
+}
+
+const spec = (field: CpmmHandoffMarketField) =>
+  CPMM_HANDOFF_MARKET_FIELDS.find((f) => f.field === field)!;
+
+/** A synthetic market value (D2 (c)) with the field's unit and window. */
+export const synthetic = (field: CpmmHandoffMarketField, value: unknown): Doc => ({
+  value,
+  unit: spec(field).unit,
+  window: spec(field).window,
+  label: "SYNTHETIC",
+  source: { kind: "SYNTHETIC" },
+});
+
+/**
+ * §5 `SQ`'s market inputs, all synthetic: they pass the non-V4 gates, with an explicit momentum of
+ * `0` and a disposal of `$500` against `$20,000` of liquidity. Off the established branch.
+ */
+export const SQ_MARKET = Object.freeze({
+  liquidityUsd: 20_000,
+  marketCapUsd: 50_000,
+  lmcRatio: 0.4,
+  assetAgeSeconds: 600,
+  volume5mUsd: 5_000,
+  buys5m: 30,
+  sells5m: 15,
+  buyToSellRatio: 2,
+  symbol: "SQTOKEN",
+  momentum5mBps: 0,
+  priceChange1hPct: 2,
+  maxSingleDisposalUsd: 500,
+});
+
+export function sqMarket(): Doc {
+  return {
+    values: Object.fromEntries(
+      Object.entries(SQ_MARKET).map(([f, v]) => [f, synthetic(f as CpmmHandoffMarketField, v)]),
+    ),
+    providerReads: [],
+    accountReads: [],
+  };
+}
+
+/** §3.9.2: a RugCheck report for `SQ` whose mint is `M`, with one CPMM market for `P`. */
+export function sqRugCheckReport(): Doc {
+  return {
+    mint: SQ.M,
+    tokenMeta: { symbol: "SQTOKEN" },
+    markets: [
+      {
+        pubkey: SQ.P,
+        marketType: "raydium_cpmm",
+        lp: { baseMint: SQ.M, quoteMint: WSOL_MINT_ADDRESS, basePrice: 0.0075, quotePrice: 150.25 },
+      },
+    ],
+  };
+}
+
+/** A DexScreener token-pairs pair for `SQ` that the CPMM parser accepts (HM1). */
+export function sqPair(): Doc {
+  return {
+    chainId: "solana",
+    dexId: "raydium",
+    pairAddress: SQ.P,
+    labels: ["CPMM"],
+    baseToken: { address: SQ.M, name: "SQ Token", symbol: "SQTOKEN" },
+    quoteToken: { address: WSOL_MINT_ADDRESS, name: "Wrapped SOL", symbol: "SOL" },
+    priceNative: "0.00005",
+    priceUsd: "0.0075",
+    txns: { m5: { buys: 30, sells: 15 } },
+    volume: { m5: 5_000 },
+    priceChange: { m5: 0.5, h1: 2 },
+    liquidity: { usd: 20_000, base: 1_000_000, quote: 50 },
+    marketCap: 50_000,
+    pairCreatedAt: SQ.D - 600_000,
+  };
+}
+
+/** An on-chain CPMM pool state bound to `P` and `M`, as the parser requires. */
+export function sqPoolState(): Doc {
+  return {
+    ok: true,
+    poolAddress: SQ.P,
+    candidateMint: SQ.M,
+    wsolMint: WSOL_MINT_ADDRESS,
+    orientation: "TOKEN_0_BASE_WSOL_QUOTE",
+    spotPriceSolApprox: 0.00005,
+    swapActivationTimeSec: 1_799_999_000n,
+  };
+}
+
+/** A retained provider read of `body`, dispatched and completed at the given times. */
+export function providerRead(
+  readId: string,
+  body: string,
+  dispatchedAtMs = SQ.D - 4_000,
+  completedAtMs: number | null = SQ.D - 3_500,
+): Doc {
+  return {
+    readId,
+    request: { url: "synthetic://dexscreener/token-pairs/v1/solana/SQ" },
+    ledger: { dispatchedAtMs, completedAtMs, httpStatus: 200, bodyComplete: true },
+    body,
+    sealedBodySha256: sha256(body),
+    poolState: sqPoolState(),
+  };
+}
+
+const observed = (field: CpmmHandoffMarketField, value: unknown, readId: string): Doc => ({
+  value,
+  unit: spec(field).unit,
+  window: spec(field).window,
+  label: "OBSERVED",
+  source: { kind: "PROVIDER_READ", readId },
+});
+const derived = (
+  field: CpmmHandoffMarketField,
+  value: unknown,
+  readId: string,
+  derivedFrom: string[],
+): Doc => ({ ...observed(field, value, readId), label: "DERIVED", derivedFrom });
+
+/**
+ * HM1: `SQ`'s market with every provider field from one read of `sqPair()` (recomputed values),
+ * and the disposal still synthetic (no provider supplies it).
+ */
+export function sqProviderMarket(pair: Doc = sqPair(), readId = "dexscreener-1"): Doc {
+  const body = JSON.stringify({ schemaVersion: "1.0.0", pairs: [pair] });
+  // A body may lack a field (HM5, HM6): the value is then a claim the parser cannot back.
+  const liq = pair.liquidity?.usd;
+  const mcap = pair.marketCap;
+  const buys = pair.txns?.m5?.buys;
+  const sells = pair.txns?.m5?.sells;
+  return {
+    values: {
+      liquidityUsd: observed("liquidityUsd", liq, readId),
+      marketCapUsd: observed("marketCapUsd", mcap, readId),
+      lmcRatio: derived("lmcRatio", liq / mcap, readId, ["liquidityUsd", "marketCapUsd"]),
+      assetAgeSeconds: derived(
+        "assetAgeSeconds",
+        Math.floor((SQ.D - pair.pairCreatedAt) / 1000),
+        readId,
+        ["pairCreatedAtMs", "decisionTimeMs"],
+      ),
+      volume5mUsd: observed("volume5mUsd", pair.volume?.m5, readId),
+      buys5m: observed("buys5m", buys, readId),
+      sells5m: observed("sells5m", sells, readId),
+      buyToSellRatio: derived("buyToSellRatio", sells > 0 ? buys / sells : buys, readId, [
+        "buys5m",
+        "sells5m",
+      ]),
+      symbol: observed("symbol", pair.baseToken.symbol, readId),
+      momentum5mBps: observed(
+        "momentum5mBps",
+        pair.priceChange?.m5 === undefined ? undefined : Math.round(pair.priceChange.m5 * 100),
+        readId,
+      ),
+      priceChange1hPct: observed("priceChange1hPct", pair.priceChange?.h1, readId),
+      maxSingleDisposalUsd: synthetic("maxSingleDisposalUsd", 500),
+      spotPriceSol: observed("spotPriceSol", Number(pair.priceNative), readId),
+      spotPriceUsd: observed("spotPriceUsd", Number(pair.priceUsd), readId),
+    },
+    providerReads: [providerRead(readId, body)],
+    accountReads: [],
   };
 }
 
@@ -271,6 +440,8 @@ export interface SqDraft {
   resultManifestText: string | null;
   verification: Doc | null;
   lpBinding: Doc | null;
+  market: Doc | null;
+  rugCheckReport: Doc | null;
   conversion: {
     executionContext: string;
     conversionTimeMs: number | null;
@@ -322,6 +493,8 @@ export function sq(): SqDraft {
       },
     },
     lpBinding: sqLpBinding(),
+    market: sqMarket(),
+    rugCheckReport: sqRugCheckReport(),
     conversion: {
       executionContext: "PAPER_SIMULATION",
       conversionTimeMs: SQ.D,
@@ -408,4 +581,5 @@ export const asInput = (draft: SqDraft): CpmmPaperEvidenceHandoffInput => ({
   ...draft,
   verification: draft.verification as unknown as CpmmActiveWindowResultSecurityVerification | null,
   lpBinding: draft.lpBinding as unknown as CpmmHandoffLpBinding | null,
+  market: draft.market as unknown as CpmmHandoffMarketEvidence | null,
 });

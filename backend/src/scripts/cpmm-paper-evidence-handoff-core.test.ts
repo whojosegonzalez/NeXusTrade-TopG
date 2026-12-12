@@ -6,28 +6,43 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
+import type { WatchlistCandidateItem } from "@nexustrade/shared";
+import {
+  BUY_GATE_DEFAULTS,
+  BuyGateTriggerService,
+} from "../candidate-scanner/BuyGateTriggerService.js";
+import { WSOL_MINT_ADDRESS } from "../candidate-scanner/DexScreenerCpmmCandidateMarketParser.js";
+import { CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS } from "./cpmm-active-window-result-evidence.js";
+import { CPMM_PAPER_FLOW_UNCERTAINTIES } from "./cpmm-paper-flow-policy.js";
 import {
   CPMM_HANDOFF_FLAGS,
   CPMM_HANDOFF_FLOW_FIELD_CODES,
+  CPMM_HANDOFF_MIN_ESTABLISHED_HOLDERS,
   CPMM_HANDOFF_LIMITATIONS,
   CPMM_HANDOFF_MARKET_FIELDS,
   CPMM_HANDOFF_SECURITY_FIELD_CODES,
   CPMM_HANDOFF_STAGES,
   buildCpmmPaperEvidenceHandoffReport,
   canonicalCpmmHandoffJson,
+  cpmmHandoffEstablishedBranch,
   establishCpmmHandoffManifest,
   runCpmmHandoffStages,
+  type CpmmHandoffMarketField,
   type CpmmHandoffStageCheck,
   type CpmmHandoffStageId,
   type CpmmPaperEvidenceHandoffReport,
 } from "./cpmm-paper-evidence-handoff-core.js";
 import {
   SQ,
+  SQ_MARKET,
   asInput,
   aw05CredentialFree,
   legacyVersion,
   sha256,
   sq,
+  sqMarket,
+  sqPair,
+  sqProviderMarket,
   withManifest,
   type Doc,
   type SqDraft,
@@ -413,7 +428,7 @@ const flow = (v: Doc): Doc => v.recomputed.paperFlow;
 const OTHER = "Other111111111111111111111111111111111111";
 
 describe("Step 8 handoff, slice C: HQ1 and the report's binding", () => {
-  it("HQ1 (to S6): SQ passes S1–S6; S7 refuses until the market inputs are supplied (slice E)", () => {
+  it("HQ1: SQ passes all seven stages; the binding is verified and copied from the bundle", () => {
     const r = build(sq());
     expect(stageStatuses(r)).toEqual([
       "S1:PASSED",
@@ -422,11 +437,10 @@ describe("Step 8 handoff, slice C: HQ1 and the report's binding", () => {
       "S4:PASSED",
       "S5:PASSED",
       "S6:PASSED",
-      "S7:REFUSED",
+      "S7:PASSED",
     ]);
-    // Synthetic evidence has no MB1 refusal; every gate input is missing (MB8).
-    const missing = CPMM_HANDOFF_MARKET_FIELDS.flatMap((f) => (f.code === null ? [] : [f.code]));
-    expect(r.outcome.refusal).toEqual({ primary: "MISSING_LIQUIDITY", all: missing });
+    expect(r.outcome.handoff).toBe("ACCEPTED");
+    expect(r.outcome.refusal).toBeNull();
     const text = sq().resultManifestText!;
     expect(r.binding).toEqual({
       verified: true,
@@ -1313,5 +1327,736 @@ describe("Step 8 handoff, slice D: S6 LP (§3.3)", () => {
     d.conversion.executionContext = "PRODUCTION";
     expect(build(d).lp).toBeNull();
     expect(build(aw05CredentialFree()).lp).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Slice E: S7, market inputs (synthetic; HM1–HM9, HQ16, HQ16a, HS3–HS5, the real-bundle case)
+// ---------------------------------------------------------------------------------------------
+
+const values = (d: SqDraft): Doc => d.market!.values;
+const withMarket = (f: (d: SqDraft, values: Doc) => void, market?: Doc): SqDraft => {
+  const d = sq();
+  if (market !== undefined) d.market = market;
+  f(d, values(d));
+  return d;
+};
+const provider = (pair: Doc = sqPair()): SqDraft => withMarket(() => {}, sqProviderMarket(pair));
+const read0 = (d: SqDraft): Doc => d.market!.providerReads[0];
+/** Replaces the provider read's body and keeps its sealed digest in step. */
+function setBody(d: SqDraft, body: string): void {
+  read0(d).body = body;
+  read0(d).sealedBodySha256 = sha256(body);
+}
+const MISSING_ALL = CPMM_HANDOFF_MARKET_FIELDS.flatMap((f) => (f.code === null ? [] : [f.code]));
+
+describe("Step 8 handoff, slice E: HQ1 accepted, with the record and the strategy inputs", () => {
+  it("HQ1: SQ is ACCEPTED; the record, strategy inputs and report fields are as §2 and §3", () => {
+    const r = build(sq());
+    expect(r.outcome).toEqual({
+      handoff: "ACCEPTED",
+      refusal: null,
+      stages: CPMM_HANDOFF_STAGES.map((s) => ({
+        stage: s.id,
+        name: s.name,
+        status: "PASSED",
+        codes: [],
+      })),
+    });
+    const text = sq().resultManifestText!;
+    expect(r.record).toEqual({
+      kind: "CPMM_PAPER_EVIDENCE_HANDOFF",
+      version: 1,
+      binding: {
+        runId: "sq-run",
+        resultManifestSha256: sha256(text),
+        securityManifestSha256: SQ.SECURITY_MANIFEST_SHA256,
+        target: { poolAddress: SQ.P, candidateMint: SQ.M },
+      },
+      time: {
+        decisionTimeMs: SQ.D,
+        window: { startMs: SQ.C - 60_000, endMs: SQ.C },
+        cutoff: { slot: SQ.CUTOFF_SLOT, retrievedAtMs: SQ.CUTOFF_RETRIEVED_AT_MS },
+        cutoffAgeMs: 4_000,
+        epoch: 1,
+      },
+      flow: {
+        buys: 3,
+        sells: 1,
+        flowRatio: 3,
+        unit: "SWAP_EVENTS",
+        outcome: "DECIDED_PAPER_FLOW_ELIGIBLE",
+        paperOnlyFlowEligible: true,
+        paperFlowEligibleAsOfDecision: true,
+        qualificationReason: "ACTIVE_WINDOW_RESOLVED_TARGET_SWAPS",
+        providerAssumptions: ["SQ synthetic provider assumption"],
+        uncertainties: ["SQ synthetic slice uncertainty", ...CPMM_PAPER_FLOW_UNCERTAINTIES],
+      },
+      security: {
+        lp: {
+          poolLpSupply: "1000000100",
+          lpMintSupply: "50000000",
+          initialUnmintedLp: "100",
+          issued: "1000000000",
+          burned: "950000000",
+          bps: 9500,
+          lpBurnPct: 95,
+          lpBurnPctText: "95.00",
+          metricProvenance: "SEALED_LP_BATCH_AT_D",
+          policy: "100 * burned >= 90 * issued",
+          contextSlot: SQ.LP_CONTEXT_SLOT,
+        },
+        authorities: {
+          mintAuthorityDisabled: true,
+          freezeAuthorityDisabled: true,
+          splTokenProgram: true,
+        },
+        rugScore: 120,
+        hasDangerRisk: false,
+        top10HolderPct: 0.22,
+        holdersCount: 480,
+        bundlerPct: 0.04,
+        bundlerProvenance: "PROVIDER_REPORTED_UNVERIFIED",
+        bundlerMetric: "INITIAL_LAUNCH_ALLOCATION_PROXY",
+        requireVerifiedHolders: true,
+      },
+      status: {
+        qualification: { status: "QUALIFIED", reasons: [] },
+        provenance: {
+          eligibilityBasis: "VERIFIED_AFTER_CAPTURE",
+          answerAtDecisionTime: "NOT_AVAILABLE",
+          decisionTimeProvenanceEstablishedAfterSealing: false,
+        },
+        flags: CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS,
+      },
+      limitations: CPMM_HANDOFF_LIMITATIONS,
+    });
+    expect(r.strategyInputs!.candidateFlowResult).toEqual({
+      poolAddress: SQ.P,
+      tokenMint: SQ.M,
+      recentBuys60s: 3,
+      recentSells60s: 1,
+      flowCoverage: "SUFFICIENT",
+      isCoverageSufficient: true,
+      evaluationTimestampMs: SQ.D,
+      windowStartMs: SQ.C - 60_000,
+      windowEndMs: SQ.C,
+      connectionEpoch: 1,
+      isPaperQualified: false,
+    });
+    expect(r.strategyInputs!.rugMetrics).toEqual({
+      rugScore: 120,
+      hasDangerRisk: false,
+      top10HolderPct: 0.22,
+      holdersCount: 480,
+      bundlerPct: 0.04,
+    });
+    expect(r.strategyInputs!.requireVerifiedHolders).toBe(true);
+    expect(r.strategyInputs!.lpBurnPct).toEqual({
+      value: 95,
+      text: "95.00",
+      metricProvenance: "SEALED_LP_BATCH_AT_D",
+    });
+    expect(
+      Object.fromEntries(Object.entries(r.strategyInputs!.market).map(([f, v]) => [f, v!.value])),
+    ).toEqual(SQ_MARKET);
+    for (const [field, v] of Object.entries(r.strategyInputs!.market)) {
+      const s = CPMM_HANDOFF_MARKET_FIELDS.find((f) => f.field === field)!;
+      expect(v, field).toEqual({
+        value: SQ_MARKET[field as keyof typeof SQ_MARKET],
+        unit: s.unit,
+        window: s.window,
+        label: "SYNTHETIC",
+        source: "SYNTHETIC",
+      });
+    }
+    expect(r.market).toEqual({
+      status: "PASSED",
+      values: r.strategyInputs!.market,
+      reads: [],
+      priceChange1hNotRequired: true,
+    });
+    expect(r.reportFields).toEqual({
+      status: "CHECKED",
+      reportSupplied: true,
+      mintMatches: true,
+      reportedSymbol: { value: "SQTOKEN", label: "PROVIDER_REPORTED" },
+      indicativeSolUsd: {
+        value: 150.25,
+        labels: ["PROVIDER_REPORTED", "AS_OF_UNKNOWN", "INDICATIVE"],
+      },
+    });
+    expect(r.flags).toEqual({
+      strategyGateAdmitted: false,
+      isPaperQualified: false,
+      orderPlaced: false,
+      walletChanged: false,
+    });
+  });
+
+  it("a refused handoff carries no record and no strategy inputs: absent, not null-filled (H4)", () => {
+    const d = withMarket((_, v) => delete v.momentum5mBps);
+    const r = build(d);
+    expect(r.outcome.handoff).toBe("REFUSED");
+    expect("record" in r).toBe(false);
+    expect("strategyInputs" in r).toBe(false);
+    expect(canonicalCpmmHandoffJson(r)).not.toMatch(/"(record|strategyInputs)"/);
+  });
+
+  it("the core never calls a buy gate (H6): it does not import the strategy's gate service", () => {
+    const source = readFileSync(
+      fileURLToPath(new URL("./cpmm-paper-evidence-handoff-core.ts", import.meta.url)),
+      "utf8",
+    );
+    expect(source).not.toMatch(/BuyGateTriggerService|evaluateCandidate\(/);
+  });
+});
+
+describe("Step 8 handoff, slice E: S7 missing inputs and the real bundle", () => {
+  it("HQ16: SQ without momentum5mBps refuses at S7 with MISSING_MOMENTUM5M, never 0", () => {
+    for (const replace of [undefined, null, Number.NaN, "0"]) {
+      const d = withMarket((_, v) => {
+        if (replace === undefined) delete v.momentum5mBps;
+        else v.momentum5mBps.value = replace;
+      });
+      expect(refusal(d, "S7"), String(replace)).toEqual(["MISSING_MOMENTUM5M"]);
+      expect(build(d).market!.values.momentum5mBps, String(replace)).toBeUndefined();
+    }
+  });
+
+  it("HQ16a: SQ without a finite disposal value refuses with MISSING_MAX_SINGLE_DISPOSAL; nothing is evaluated on 0", () => {
+    for (const replace of [undefined, null, Number.NaN, Infinity, -1]) {
+      const d = withMarket((_, v) => {
+        if (replace === undefined) delete v.maxSingleDisposalUsd;
+        else v.maxSingleDisposalUsd.value = replace;
+      });
+      expect(refusal(d, "S7"), String(replace)).toEqual(["MISSING_MAX_SINGLE_DISPOSAL"]);
+      expect(build(d).market!.values.maxSingleDisposalUsd).toBeUndefined();
+    }
+  });
+
+  it("the real-bundle case: a sealed bundle reaching S7 refuses with MARKET_SOURCE_UNDECIDED, then every MISSING code ending with the disposal", () => {
+    for (const market of [null, sqMarket()]) {
+      const d = sq();
+      d.evidenceOrigin = "SEALED_BUNDLE";
+      d.market = market;
+      const r = build(d);
+      expect(refusal(d, "S7")).toEqual(["MARKET_SOURCE_UNDECIDED", ...MISSING_ALL]);
+      expect(r.outcome.refusal!.primary).toBe("MARKET_SOURCE_UNDECIDED");
+      expect(r.outcome.refusal!.all.at(-1)).toBe("MISSING_MAX_SINGLE_DISPOSAL");
+      // No market source is admitted for a real bundle, whatever was supplied.
+      expect(r.market!.values).toEqual({});
+    }
+  });
+
+  it("S7 not checked: no market section, report fields NOT_CHECKED, no market code", () => {
+    for (const d of [aw05CredentialFree(), legacyVersion(1)]) {
+      const r = build(d);
+      expect(r.market).toBeNull();
+      expect(r.reportFields).toEqual({ status: "NOT_CHECKED" });
+      expect(r.outcome.refusal!.all.some((c) => c.startsWith("MARKET_"))).toBe(false);
+      expect(r.outcome.refusal!.all).not.toContain("MISSING_MAX_SINGLE_DISPOSAL");
+    }
+  });
+
+  it("MB8: counts and the age must be integers, the market cap positive, the symbol non-empty; momentum and the 1h change may be negative", () => {
+    const cases: Array<[CpmmHandoffMarketField, unknown, string]> = [
+      ["buys5m", 1.5, "MISSING_BUYS5M"],
+      ["sells5m", -1, "MISSING_SELLS5M"],
+      ["assetAgeSeconds", 600.5, "MISSING_ASSET_AGE"],
+      ["marketCapUsd", 0, "MISSING_MARKET_CAP"],
+      ["liquidityUsd", -1, "MISSING_LIQUIDITY"],
+      ["lmcRatio", "0.4", "MISSING_LMC_RATIO"],
+      ["volume5mUsd", Infinity, "MISSING_VOLUME5M"],
+      ["buyToSellRatio", -2, "MISSING_BUY_TO_SELL_RATIO"],
+      ["symbol", "   ", "MISSING_SYMBOL"],
+    ];
+    for (const [field, value, code] of cases) {
+      const d = withMarket((_, v) => (v[field].value = value));
+      expect(refusal(d, "S7"), field).toEqual([code]);
+    }
+    const negative = withMarket((_, v) => {
+      v.momentum5mBps.value = -50;
+      v.priceChange1hPct.value = -20;
+    });
+    expect(build(negative).outcome.handoff).toBe("ACCEPTED");
+  });
+
+  it("MB1: a value whose source is not exactly one read or a synthetic value gives MARKET_SOURCE_UNDECIDED", () => {
+    const cases: Array<[string, (v: Doc) => void]> = [
+      ["unknown kind", (v) => (v.liquidityUsd.source = { kind: "PROVIDER" })],
+      ["no source", (v) => delete v.liquidityUsd.source],
+      ["read without id", (v) => (v.liquidityUsd.source = { kind: "PROVIDER_READ" })],
+      [
+        "synthetic with a read",
+        (v) => (v.liquidityUsd.source = { kind: "SYNTHETIC", readId: "x" }),
+      ],
+    ];
+    for (const [label, f] of cases) {
+      const all = refusal(
+        withMarket((_, v) => f(v)),
+        "S7",
+      );
+      expect(all[0], label).toBe("MARKET_SOURCE_UNDECIDED");
+    }
+  });
+
+  it("MB7: a value without its unit, window or label, or a derived value without its inputs, gives MARKET_UNIT_UNLABELLED", () => {
+    const cases: Array<[string, (v: Doc) => void]> = [
+      ["unit", (v) => (v.liquidityUsd.unit = "SOL")],
+      ["window", (v) => (v.volume5mUsd.window = "h1")],
+      ["label", (v) => (v.symbol.label = "OBSERVED")],
+      ["no label", (v) => delete v.marketCapUsd.label],
+    ];
+    for (const [label, f] of cases) {
+      expect(
+        refusal(
+          withMarket((_, v) => f(v)),
+          "S7",
+        ),
+        label,
+      ).toEqual(["MARKET_UNIT_UNLABELLED"]);
+    }
+    const noInputs = provider();
+    delete values(noInputs).lmcRatio.derivedFrom;
+    expect(refusal(noInputs, "S7")).toEqual(["MARKET_UNIT_UNLABELLED"]);
+    const observedDerived = provider();
+    values(observedDerived).buyToSellRatio.label = "OBSERVED";
+    expect(refusal(observedDerived, "S7")).toEqual(["MARKET_UNIT_UNLABELLED"]);
+  });
+});
+
+describe("Step 8 handoff, slice E: S7 provider reads (HM1–HM8)", () => {
+  it("HM1: a provider body read 4,000 ms before D: values recomputed, labelled, with units, windows and an unknown window end", () => {
+    const d = provider();
+    const r = build(d);
+    expect(r.outcome.handoff).toBe("ACCEPTED");
+    expect(r.market!.reads).toEqual([
+      {
+        readId: "dexscreener-1",
+        kind: "PROVIDER_READ",
+        dispatchedAtMs: SQ.D - 4_000,
+        completedAtMs: SQ.D - 3_500,
+        windowEnd: "PROVIDER_WINDOW_END_UNKNOWN",
+        contextSlots: null,
+        parse: "OK",
+      },
+    ]);
+    const v = r.market!.values;
+    expect(v.liquidityUsd).toEqual({
+      value: 20_000,
+      unit: "USD",
+      window: "AT_READ",
+      label: "OBSERVED",
+      source: "PROVIDER_READ",
+      readId: "dexscreener-1",
+    });
+    expect(v.buyToSellRatio).toEqual({
+      value: 2,
+      unit: "RATIO",
+      window: "m5",
+      label: "DERIVED",
+      source: "PROVIDER_READ",
+      readId: "dexscreener-1",
+      derivedFrom: ["buys5m", "sells5m"],
+    });
+    expect(v.assetAgeSeconds!.value).toBe(600);
+    expect(v.momentum5mBps!.value).toBe(50);
+    expect(v.spotPriceSol!.value).toBe(0.00005);
+    expect(v.maxSingleDisposalUsd!.source).toBe("SYNTHETIC");
+    // HQ17 with a provider read: the same bundle twice gives the same bytes.
+    expect(canonicalCpmmHandoffJson(r)).toBe(canonicalCpmmHandoffJson(build(provider())));
+    for (const spec of CPMM_HANDOFF_MARKET_FIELDS) {
+      expect(v[spec.field], spec.field).toMatchObject({ unit: spec.unit, window: spec.window });
+    }
+  });
+
+  it("HM2: a read dispatched 15,001 ms before D gives MARKET_STALE_AT_D; 15,000 ms passes", () => {
+    const stale = provider();
+    read0(stale).ledger.dispatchedAtMs = SQ.D - 15_001;
+    expect(refusal(stale, "S7")).toEqual(["MARKET_STALE_AT_D"]);
+    const edge = provider();
+    read0(edge).ledger.dispatchedAtMs = SQ.D - 15_000;
+    expect(build(edge).outcome.handoff).toBe("ACCEPTED");
+  });
+
+  it("HM3: completed after D, or still pending at D, gives MARKET_COMPLETED_AFTER_D; dispatched after D is future-dated", () => {
+    const late = provider();
+    read0(late).ledger.completedAtMs = SQ.D + 1;
+    expect(refusal(late, "S7")).toEqual(["MARKET_COMPLETED_AFTER_D"]);
+    const pending = provider();
+    Object.assign(read0(pending).ledger, {
+      completedAtMs: null,
+      httpStatus: null,
+      bodyComplete: false,
+    });
+    read0(pending).body = null;
+    expect(refusal(pending, "S7")).toEqual(["MARKET_COMPLETED_AFTER_D", "MARKET_EVIDENCE_MISSING"]);
+    const future = provider();
+    Object.assign(read0(future).ledger, { dispatchedAtMs: SQ.D + 1, completedAtMs: SQ.D + 2 });
+    expect(refusal(future, "S7")).toEqual(["MARKET_FUTURE_DATED", "MARKET_COMPLETED_AFTER_D"]);
+  });
+
+  it("HM4: a body for another pair, not CPMM, reversed, ambiguous, or a pool state for another pool gives MARKET_IDENTITY_MISMATCH once", () => {
+    const pairs: Array<[string, Doc[]]> = [
+      ["another pair", [{ ...sqPair(), pairAddress: OTHER }]],
+      ["not CPMM", [{ ...sqPair(), labels: ["CLMM"] }]],
+      [
+        "reversed",
+        [
+          {
+            ...sqPair(),
+            baseToken: sqPair().quoteToken,
+            quoteToken: sqPair().baseToken,
+          },
+        ],
+      ],
+      ["two matching pairs", [sqPair(), sqPair()]],
+    ];
+    for (const [label, list] of pairs) {
+      const d = provider();
+      setBody(d, JSON.stringify({ pairs: list }));
+      expect(refusal(d, "S7"), label).toEqual(["MARKET_IDENTITY_MISMATCH"]);
+      expect(build(d).market!.values.liquidityUsd, label).toBeUndefined();
+    }
+    const otherPool = provider();
+    read0(otherPool).poolState.poolAddress = OTHER;
+    expect(refusal(otherPool, "S7")).toEqual(["MARKET_IDENTITY_MISMATCH"]);
+    expect(build(otherPool).market!.reads[0]!.parse).toBe("POOL_STATE_BINDING_MISMATCH");
+  });
+
+  it("HM5: a body without volume.m5 gives MISSING_VOLUME5M once, never 0; without txns.m5, MISSING_BUYS5M", () => {
+    const noVolume = sqPair();
+    delete noVolume.volume;
+    const d = provider(noVolume);
+    expect(refusal(d, "S7")).toEqual(["MISSING_VOLUME5M"]);
+    expect(build(d).market!.values.volume5mUsd).toBeUndefined();
+    expect(build(d).market!.reads[0]!.parse).toBe("M5_VOLUME_UNAVAILABLE");
+    const noTxns = sqPair();
+    delete noTxns.txns;
+    expect(refusal(provider(noTxns), "S7")).toEqual(["MISSING_BUYS5M"]);
+  });
+
+  it("HP5: a stale body that also lacks volume.m5 gives [MARKET_STALE_AT_D, MISSING_VOLUME5M]", () => {
+    const noVolume = sqPair();
+    delete noVolume.volume;
+    const d = provider(noVolume);
+    read0(d).ledger.dispatchedAtMs = SQ.D - 15_001;
+    const r = build(d);
+    expect(r.outcome.refusal).toEqual({
+      primary: "MARKET_STALE_AT_D",
+      all: ["MARKET_STALE_AT_D", "MISSING_VOLUME5M"],
+    });
+  });
+
+  it("a parser refusal that is neither identity nor an unavailable field is MARKET_NOT_RECOMPUTED", () => {
+    const cases: Array<[string, (d: SqDraft) => void]> = [
+      ["not JSON", (d) => setBody(d, "{")],
+      ["no pairs", (d) => setBody(d, JSON.stringify({ pairs: [] }))],
+      [
+        "price invalid",
+        (d) => setBody(d, JSON.stringify({ pairs: [{ ...sqPair(), priceUsd: "0" }] })),
+      ],
+      ["no pool state", (d) => (read0(d).poolState = null)],
+    ];
+    for (const [label, f] of cases) {
+      const d = provider();
+      f(d);
+      expect(refusal(d, "S7"), label).toEqual(["MARKET_NOT_RECOMPUTED"]);
+    }
+  });
+
+  it("HM6: the one-hour change absent on the established branch gives MISSING_PRICE_CHANGE_1H, never 0; off the branch it is not required", () => {
+    // Off the branch (SQ: $20,000 liquidity): excused, and recorded as excused.
+    const off = withMarket((_, v) => delete v.priceChange1hPct);
+    expect(build(off).outcome.handoff).toBe("ACCEPTED");
+    expect(build(off).market!.priceChange1hNotRequired).toBe(true);
+    // On the established branch ($60,000, 2,000 s, 480 holders): listed.
+    const on = withMarket((_, v) => {
+      delete v.priceChange1hPct;
+      v.liquidityUsd.value = 60_000;
+      v.lmcRatio.value = 1.2;
+      v.assetAgeSeconds.value = 2_000;
+    });
+    expect(refusal(on, "S7")).toEqual(["MISSING_PRICE_CHANGE_1H"]);
+    // Branch undecidable (liquidity missing): listed.
+    const unknown = withMarket((_, v) => {
+      delete v.priceChange1hPct;
+      delete v.liquidityUsd;
+    });
+    expect(refusal(unknown, "S7")).toEqual(["MISSING_LIQUIDITY", "MISSING_PRICE_CHANGE_1H"]);
+    // A provider body without priceChange.h1, on the branch.
+    const pair: Doc = { ...sqPair(), liquidity: { usd: 60_000 }, pairCreatedAt: SQ.D - 2_000_000 };
+    delete pair.priceChange.h1;
+    const fromBody = provider(pair);
+    delete values(fromBody).priceChange1hPct;
+    expect(refusal(fromBody, "S7")).toEqual(["MISSING_PRICE_CHANGE_1H"]);
+    // Claimed from a body that lacks it: not recomputed.
+    const claimed = provider(pair);
+    values(claimed).priceChange1hPct.value = 2;
+    expect(refusal(claimed, "S7")).toEqual(["MARKET_NOT_RECOMPUTED"]);
+  });
+
+  it("HM7: a value naming no retained read or body is MARKET_EVIDENCE_MISSING; a body off its digest, or a value off its body, is MARKET_NOT_RECOMPUTED", () => {
+    const noRead = provider();
+    values(noRead).liquidityUsd.source.readId = "never-read";
+    expect(refusal(noRead, "S7")).toEqual(["MARKET_EVIDENCE_MISSING"]);
+    const noBody = provider();
+    read0(noBody).body = null;
+    expect(refusal(noBody, "S7")).toEqual(["MARKET_EVIDENCE_MISSING"]);
+    const noDigest = provider();
+    read0(noDigest).sealedBodySha256 = null;
+    expect(refusal(noDigest, "S7")).toEqual(["MARKET_EVIDENCE_MISSING"]);
+    const noRequest = provider();
+    read0(noRequest).request = null;
+    expect(refusal(noRequest, "S7")).toEqual(["MARKET_EVIDENCE_MISSING"]);
+    const incomplete = provider();
+    read0(incomplete).ledger.bodyComplete = false;
+    expect(refusal(incomplete, "S7")).toEqual(["MARKET_EVIDENCE_MISSING"]);
+    const offDigest = provider();
+    read0(offDigest).body = `${read0(offDigest).body} `;
+    expect(refusal(offDigest, "S7")).toEqual(["MARKET_NOT_RECOMPUTED"]);
+    const offBody = provider();
+    values(offBody).liquidityUsd.value = 20_001;
+    expect(refusal(offBody, "S7")).toEqual(["MARKET_NOT_RECOMPUTED"]);
+    const disposal = provider();
+    values(disposal).maxSingleDisposalUsd = {
+      ...values(disposal).liquidityUsd,
+      value: 500,
+      window: "CUTOFF_MINUS_180S",
+    };
+    expect(refusal(disposal, "S7")).toEqual(["MARKET_NOT_RECOMPUTED"]);
+  });
+});
+
+describe("Step 8 handoff, slice E: S7 account reads (HM8, HM9; F5)", () => {
+  const accountRead = (readId: string, slots: number[], pool: string = SQ.P): Doc => {
+    const body = JSON.stringify({ synthetic: readId });
+    return {
+      readId,
+      request: { method: "getMultipleAccounts" },
+      ledger: {
+        dispatchedAtMs: SQ.D - 2_000,
+        completedAtMs: SQ.D - 1_900,
+        httpStatus: 200,
+        bodyComplete: true,
+      },
+      body,
+      sealedBodySha256: sha256(body),
+      accounts: slots.map((contextSlot, i) => ({
+        role: i === 0 ? "POOL" : "VAULT",
+        address: i === 0 ? pool : `Vault${i}`,
+        contextSlot,
+      })),
+    };
+  };
+  const fromAccount = (readId: string): Doc => ({
+    value: 0.00005,
+    unit: "SOL_PER_TOKEN",
+    window: "AT_READ",
+    label: "OBSERVED",
+    source: { kind: "ACCOUNT_READ", readId },
+  });
+  const accountMarket = (reads: Doc[], spotFrom = "reserves-1"): SqDraft =>
+    withMarket((d, v) => {
+      v.spotPriceSol = fromAccount(spotFrom);
+      d.market!.accountReads = reads;
+    });
+
+  it("F5: a value from an account read cannot be recomputed in the first pass", () => {
+    const d = accountMarket([accountRead("reserves-1", [SQ.CUTOFF_SLOT + 5, SQ.CUTOFF_SLOT + 5])]);
+    expect(refusal(d, "S7")).toEqual(["MARKET_NOT_RECOMPUTED"]);
+    expect(build(d).market!.reads[0]).toMatchObject({
+      kind: "ACCOUNT_READ",
+      contextSlots: [SQ.CUTOFF_SLOT + 5],
+      windowEnd: null,
+    });
+  });
+
+  it("HM8: liquidity from the provider and the spot price from the reserves in one handoff gives MARKET_SOURCE_UNDECIDED first", () => {
+    const d = provider();
+    values(d).spotPriceSol = fromAccount("reserves-1");
+    d.market!.accountReads = [accountRead("reserves-1", [SQ.CUTOFF_SLOT + 5])];
+    const all = refusal(d, "S7");
+    expect(all[0]).toBe("MARKET_SOURCE_UNDECIDED");
+    expect(all).toEqual(["MARKET_SOURCE_UNDECIDED", "MARKET_NOT_RECOMPUTED"]);
+  });
+
+  it("HM9: accounts at two context slots, reads at different slots, or a slot below the cutoff gives MARKET_SLOT_MISMATCH", () => {
+    const twoSlots = accountMarket([
+      accountRead("reserves-1", [SQ.CUTOFF_SLOT + 5, SQ.CUTOFF_SLOT + 6]),
+    ]);
+    expect(refusal(twoSlots, "S7")).toEqual(["MARKET_SLOT_MISMATCH", "MARKET_NOT_RECOMPUTED"]);
+    const below = accountMarket([accountRead("reserves-1", [SQ.CUTOFF_SLOT - 1])]);
+    expect(refusal(below, "S7")).toEqual(["MARKET_SLOT_MISMATCH", "MARKET_NOT_RECOMPUTED"]);
+    const apart = withMarket((d, v) => {
+      v.spotPriceSol = fromAccount("reserves-1");
+      v.spotPriceUsd = { ...fromAccount("reserves-2"), unit: "USD_PER_TOKEN" };
+      d.market!.accountReads = [
+        accountRead("reserves-1", [SQ.CUTOFF_SLOT + 5]),
+        accountRead("reserves-2", [SQ.CUTOFF_SLOT + 7]),
+      ];
+    });
+    expect(refusal(apart, "S7")).toEqual(["MARKET_SLOT_MISMATCH", "MARKET_NOT_RECOMPUTED"]);
+  });
+
+  it("MB2: an account read of another pool is MARKET_IDENTITY_MISMATCH", () => {
+    const d = accountMarket([accountRead("reserves-1", [SQ.CUTOFF_SLOT + 5], OTHER)]);
+    expect(refusal(d, "S7")).toEqual(["MARKET_IDENTITY_MISMATCH", "MARKET_NOT_RECOMPUTED"]);
+  });
+});
+
+describe("Step 8 handoff, slice E: the RugCheck report fields (§3.9.2; HS3–HS5)", () => {
+  it("HS3: a report for another mint, or with an empty symbol, derives neither field; the symbol input is never filled from it", () => {
+    for (const edit of [
+      (rep: Doc) => (rep.mint = OTHER),
+      (rep: Doc) => (rep.tokenMeta.symbol = ""),
+      (rep: Doc) => delete rep.tokenMeta,
+    ]) {
+      const d = withMarket((d, v) => {
+        delete v.symbol;
+        edit(d.rugCheckReport!);
+      });
+      expect(refusal(d, "S7")).toEqual(["MISSING_SYMBOL"]);
+      expect(build(d).reportFields).toMatchObject({ status: "CHECKED", reportedSymbol: null });
+    }
+    const otherMint = withMarket((d) => (d.rugCheckReport!.mint = OTHER));
+    expect(build(otherMint).reportFields).toMatchObject({
+      mintMatches: false,
+      reportedSymbol: null,
+      indicativeSolUsd: null,
+    });
+    // A matched report is recorded, and still never fills the input.
+    const matched = withMarket((_, v) => delete v.symbol);
+    expect(refusal(matched, "S7")).toEqual(["MISSING_SYMBOL"]);
+    expect(build(matched).reportFields).toMatchObject({
+      reportedSymbol: { value: "SQTOKEN", label: "PROVIDER_REPORTED" },
+    });
+    expect(build(matched).market!.values.symbol).toBeUndefined();
+  });
+
+  it("HS4: no single CPMM entry for P with a WSOL side and a positive price gives no indicative rate, and no refusal from that alone", () => {
+    const entry = (rep: Doc) => rep.markets[0];
+    const cases: Array<[string, (rep: Doc) => void]> = [
+      ["absent", (rep) => (rep.markets = [])],
+      ["duplicated", (rep) => rep.markets.push(structuredClone(entry(rep)))],
+      ["another type", (rep) => (entry(rep).marketType = "raydium")],
+      ["another pool", (rep) => (entry(rep).pubkey = OTHER)],
+      ["no WSOL side", (rep) => (entry(rep).lp.quoteMint = OTHER)],
+      ["price 0", (rep) => (entry(rep).lp.quotePrice = 0)],
+      ["price text", (rep) => (entry(rep).lp.quotePrice = "150.25")],
+      ["no markets", (rep) => delete rep.markets],
+    ];
+    for (const [label, f] of cases) {
+      const d = withMarket((d) => f(d.rugCheckReport!));
+      const r = build(d);
+      expect(r.outcome.handoff, label).toBe("ACCEPTED");
+      expect(r.reportFields, label).toMatchObject({ mintMatches: true, indicativeSolUsd: null });
+    }
+    // WSOL as the base side: its base price is the rate.
+    const reversed = withMarket((d) => {
+      d.rugCheckReport!.markets[0].lp = {
+        baseMint: WSOL_MINT_ADDRESS,
+        quoteMint: SQ.M,
+        basePrice: 151.5,
+        quotePrice: 0.0075,
+      };
+    });
+    expect(build(reversed).reportFields).toMatchObject({ indicativeSolUsd: { value: 151.5 } });
+    // No report at all.
+    const none = withMarket((d) => (d.rugCheckReport = null));
+    expect(build(none).reportFields).toEqual({
+      status: "CHECKED",
+      reportSupplied: false,
+      mintMatches: false,
+      reportedSymbol: null,
+      indicativeSolUsd: null,
+    });
+  });
+
+  it("HS5: the indicative rate fills and converts nothing: every USD input absent is listed", () => {
+    const d = withMarket((_, v) => {
+      delete v.liquidityUsd;
+      delete v.marketCapUsd;
+      delete v.volume5mUsd;
+      delete v.maxSingleDisposalUsd;
+    });
+    const r = build(d);
+    expect(refusal(d, "S7")).toEqual([
+      "MISSING_LIQUIDITY",
+      "MISSING_MARKET_CAP",
+      "MISSING_VOLUME5M",
+      "MISSING_MAX_SINGLE_DISPOSAL",
+    ]);
+    expect(r.reportFields).toMatchObject({ indicativeSolUsd: { value: 150.25 } });
+    const admitted = r.market!.values;
+    for (const f of ["liquidityUsd", "marketCapUsd", "volume5mUsd", "maxSingleDisposalUsd"]) {
+      expect(admitted[f as CpmmHandoffMarketField], f).toBeUndefined();
+    }
+  });
+});
+
+describe("Step 8 handoff, slice E: the one-hour rule's established branch matches the strategy", () => {
+  it("parity: ESTABLISHED_MACRO_TREND_GATE is present exactly when the handoff's branch predicate holds", () => {
+    const service = new BuyGateTriggerService();
+    let present = 0;
+    let checked = 0;
+    for (const liquidityUsd of [29_999, 30_000, 49_999, 50_000])
+      for (const assetAgeSeconds of [899, 900, 1_799, 1_800, 3_600, 3_601, 7_200, 7_201])
+        for (const marketCapUsd of [149_999, 150_000])
+          for (const volume5mUsd of [14_999, 15_000])
+            for (const buyToSellRatio of [1.49, 1.5])
+              for (const holdersCount of [249, 250, 999, 1_000]) {
+                const item: WatchlistCandidateItem = {
+                  poolId: SQ.P,
+                  mintAddress: SQ.M,
+                  symbol: "SQTOKEN",
+                  liquidityUsd,
+                  marketCapUsd,
+                  lmcRatio: liquidityUsd / marketCapUsd,
+                  lpBurnPct: 95,
+                  assetAgeSeconds,
+                  volume5mUsd,
+                  buys5m: 30,
+                  sells5m: 15,
+                  buyToSellRatio,
+                  status: "WATCHING",
+                  discoveredAt: "2027-01-15T08:00:00.000Z",
+                  lastEvaluatedAt: "2027-01-15T08:00:00.000Z",
+                };
+                const gates = service.evaluateCandidate(item, {
+                  holdersCount,
+                  requireVerifiedHolders: true,
+                }).gates;
+                const macro = gates.some((g) => g.name === "ESTABLISHED_MACRO_TREND_GATE");
+                const branch = cpmmHandoffEstablishedBranch({
+                  liquidityUsd,
+                  assetAgeSeconds,
+                  marketCapUsd,
+                  volume5mUsd,
+                  buyToSellRatio,
+                  holdersCount,
+                  minEstablishedHolders: CPMM_HANDOFF_MIN_ESTABLISHED_HOLDERS,
+                });
+                expect(macro, JSON.stringify(item)).toBe(branch);
+                if (macro) present += 1;
+                checked += 1;
+              }
+    // The grid reaches both branches and both answers.
+    expect(checked).toBe(1_024);
+    expect(present).toBeGreaterThan(0);
+    expect(present).toBeLessThan(checked);
+    expect(CPMM_HANDOFF_MIN_ESTABLISHED_HOLDERS).toBe(BUY_GATE_DEFAULTS.minEstablishedHolders);
+  });
+});
+
+describe("Step 8 handoff, slice E: the §2 LP context-slot rule", () => {
+  it("an LP context slot below the cutoff slot gives LP_BINDING_MISMATCH", () => {
+    const d = sq();
+    const slot = SQ.CUTOFF_SLOT - 1;
+    lpClaim(d).lp.provenance.contextSlot = slot;
+    lpBound(d).verification.scoped.slots.lpContextSlot = slot;
+    sec(d.verification!).scoped.contextSlots.lp = slot;
+    expect(refusal(d, "S6")).toEqual(["LP_BINDING_MISMATCH"]);
   });
 });
