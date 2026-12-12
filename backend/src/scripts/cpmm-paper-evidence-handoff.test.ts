@@ -145,6 +145,71 @@ describe("Step 8 handoff, slice H: the report path (O7)", () => {
   });
 });
 
+describe("Step 8 handoff, G–H fix-up: only an actual `..` segment leaves a directory", () => {
+  it("data/research/..review is inside data/research: refused, and no file is created", async () => {
+    const dir = path.join(root, "data", "research", "..review");
+    mkdirSync(dir, { recursive: true });
+    const out = path.join(dir, "report.json");
+    const q = quiet();
+    const r = await runCpmmPaperEvidenceHandoffCli(args(out), { projectRoot: root, log: q.log });
+    expect(r).toEqual({ exitCode: 1, report: null, outPath: null });
+    expect(q.lines[0]).toBe("[HANDOFF] [OUT_REFUSED] OUT_INSIDE_DATA_RESEARCH");
+    expect(existsSync(out)).toBe(false);
+    expect(cpmmHandoffOutPathRefusal(out, root, [])).toBe("OUT_INSIDE_DATA_RESEARCH");
+  });
+
+  it("the same rule for an evidence directory read: result-x/..notes is inside result-x", async () => {
+    const dir = path.join(root, "evidence", "result-x", "..notes");
+    mkdirSync(dir, { recursive: true });
+    const out = path.join(dir, "report.json");
+    const q = quiet();
+    const r = await runCpmmPaperEvidenceHandoffCli(
+      ["--result-dir", "evidence/result-x", "--pool", SQ.P, "--mint", SQ.M, "--out", out],
+      { projectRoot: root, log: q.log },
+    );
+    expect(r.exitCode).toBe(1);
+    expect(q.lines[0]).toBe("[HANDOFF] [OUT_REFUSED] OUT_INSIDE_EVIDENCE");
+    expect(existsSync(out)).toBe(false);
+    expect(cpmmHandoffOutPathRefusal(out, root, [path.join(root, "evidence", "result-x")])).toBe(
+      "OUT_INSIDE_EVIDENCE",
+    );
+  });
+
+  it("a real `..` still leaves: data/research/../x.json is outside data/research", () => {
+    const research = path.join(root, "data", "research");
+    expect(
+      cpmmHandoffOutPathRefusal(`${research}${path.sep}..${path.sep}x.json`, root, []),
+    ).toBeNull();
+    expect(
+      cpmmHandoffOutPathRefusal(
+        `${research}${path.sep}..${path.sep}research${path.sep}x.json`,
+        root,
+        [],
+      ),
+    ).toBe("OUT_INSIDE_DATA_RESEARCH");
+  });
+
+  it("a valid path whose segment starts with two dots is written once, exclusively", async () => {
+    const dir = path.join(outside, "..notes");
+    mkdirSync(dir, { recursive: true });
+    const out = path.join(dir, "report.json");
+    const r = await runCpmmPaperEvidenceHandoffCli(args(out), {
+      projectRoot: root,
+      log: quiet().log,
+    });
+    expect(r.exitCode).toBe(0);
+    const text = readFileSync(out, "utf8");
+    const q = quiet();
+    const again = await runCpmmPaperEvidenceHandoffCli(args(out), {
+      projectRoot: root,
+      log: q.log,
+    });
+    expect(again.exitCode).toBe(1);
+    expect(q.lines[0]).toBe("[HANDOFF] [OUT_REFUSED] OUT_EXISTS");
+    expect(readFileSync(out, "utf8")).toBe(text);
+  });
+});
+
 describe("Step 8 handoff, slice H: a report is written whatever the outcome (exit 0)", () => {
   it("an unreadable result refuses at S1; the report is canonical JSON, and no request is made (HX1)", async () => {
     const fetchSpy = vi.fn(async () => {

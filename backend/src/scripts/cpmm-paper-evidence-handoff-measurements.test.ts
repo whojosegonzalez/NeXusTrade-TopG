@@ -448,6 +448,122 @@ describe("Step 8 handoff, slice G: the five-minute counts (§3.9.4)", () => {
   });
 });
 
+describe("Step 8 handoff, G–H fix-up: the joined listing counts each signature once", () => {
+  const listed = (d: Draft, signature: string) =>
+    d.listing.records.find((r) => r.signature === signature)!;
+
+  it("an identical duplicate at the page join is counted once: no extra history slot, no double count", () => {
+    // The anchor is the bootstrap page's newest record and the enumeration's oldest (§3.9.4).
+    const d = base();
+    tx(d, "anchor", -180, [sell(700n)], { pre: true });
+    for (let k = 1; k <= 7; k += 1) tx(d, `hist-${k}`, -180 - k, [buy(1n)], { pre: true });
+    tx(d, "notified", -30, [sell(50n)]);
+    d.listing.records.push({ ...listed(d, "anchor") }, { ...listed(d, "notified") });
+    const counts = cpmmCountsMeasure(d);
+    expect(counts).toMatchObject({
+      coverage: { status: "MEASURED", reason: null, reasons: [] },
+      buys5mOnChain: 7,
+      sells5mOnChain: 2,
+      volume5mSol: "757",
+    });
+    const disposal = cpmmDisposalMeasure(d);
+    expect(disposal.coverage.status).toBe("MEASURED");
+    expect(disposal.counted.map((c) => c.signature)).toEqual(["anchor", "notified"]);
+    expect(disposal.maxSingleTransactionSellLamports).toBe("700");
+  });
+
+  it("conflicting records for one signature refuse both windows with LISTING_CONFLICT", () => {
+    const variants: Array<[string, Record<string, unknown>]> = [
+      ["block time", { blockTimeSec: CUT_SEC - 31 }],
+      ["error", { err: { InstructionError: [0, "Custom"] } }],
+      ["subscription side", { preSubscription: true }],
+    ];
+    for (const [label, change] of variants) {
+      const d = tx(base(), "s", -30, [sell(50n)]);
+      tx(d, "other", -20, [sell(10n)]);
+      d.listing.records.push({ ...listed(d, "s"), ...change });
+      expect(cpmmDisposalMeasure(d), label).toMatchObject({
+        coverage: {
+          status: "UNAVAILABLE",
+          reason: "DISPOSAL_LISTING_CONFLICT",
+          reasons: ["DISPOSAL_LISTING_CONFLICT"],
+        },
+        maxSingleTransactionSellLamports: null,
+        counted: [],
+      });
+      expect(cpmmCountsMeasure(d), label).toMatchObject({
+        coverage: {
+          status: "UNAVAILABLE",
+          reason: "COUNTS_LISTING_CONFLICT",
+          reasons: ["COUNTS_LISTING_CONFLICT"],
+        },
+        buys5mOnChain: null,
+        sells5mOnChain: null,
+        volume5mSol: null,
+      });
+    }
+    // A conflict anywhere in the listing refuses: the listing itself is inconsistent.
+    const far = tx(base(), "old", -400, [buy(1n)], { pre: true });
+    far.listing.records.push({ ...listed(far, "old"), blockTimeSec: CUT_SEC - 401 });
+    expect(cpmmCountsMeasure(far).coverage.reason).toBe("COUNTS_LISTING_CONFLICT");
+    // Its place in the fixed order: after the scope, before the listing's reach.
+    far.listing.oldestListedBlockTimeMs = CUT - 300_000;
+    expect(cpmmCountsMeasure({ ...far, scopeAccepted: false }).coverage.reasons).toEqual([
+      "COUNTS_SCOPE_UNDECIDED",
+      "COUNTS_LISTING_CONFLICT",
+      "COUNTS_WINDOW_NOT_LISTED",
+    ]);
+  });
+
+  it("a decoded transaction with no swap at the target pool and mint is POLICY_PENDING_NO_TARGET", () => {
+    const offTarget: Array<[string, CpmmMeasurementTradeEvent[]]> = [
+      ["no events", []],
+      ["another pool", [sell(900n, OTHER_POOL)]],
+      [
+        "another mint",
+        [{ ...sell(900n), tokenMint: "MintN11111111111111111111111111111111111111" }],
+      ],
+      ["both sides elsewhere", [buy(5n, OTHER_POOL), sell(6n, OTHER_POOL)]],
+    ];
+    for (const [label, events] of offTarget) {
+      const d = tx(base(), "off-target", -20, events);
+      tx(d, "on-target", -10, [sell(100n)]);
+      expect(cpmmDisposalMeasure(d), label).toMatchObject({
+        coverage: {
+          status: "UNAVAILABLE",
+          reason: "POLICY_PENDING_NO_TARGET",
+          reasons: ["POLICY_PENDING_NO_TARGET"],
+        },
+        maxSingleTransactionSellLamports: null,
+      });
+      expect(cpmmCountsMeasure(d), label).toMatchObject({
+        coverage: { status: "UNAVAILABLE", reason: "POLICY_PENDING_NO_TARGET" },
+        sells5mOnChain: null,
+      });
+    }
+  });
+
+  it("a mixed transaction stays measurable, using only its target swaps", () => {
+    const d = tx(base(), "mixed", -20, [
+      sell(300n),
+      sell(5_000n, OTHER_POOL),
+      buy(40n),
+      buy(9_000n, OTHER_POOL),
+    ]);
+    expect(cpmmDisposalMeasure(d)).toMatchObject({
+      coverage: { status: "MEASURED" },
+      maxSingleTransactionSellLamports: "300",
+      maxSingleTransactionSignature: "mixed",
+    });
+    expect(cpmmCountsMeasure(d)).toMatchObject({
+      coverage: { status: "MEASURED" },
+      buys5mOnChain: 1,
+      sells5mOnChain: 1,
+      volume5mSol: "340",
+    });
+  });
+});
+
 describe("Step 8 handoff, slice G: momentum and the one-hour change are not derived (§3.9.5)", () => {
   it("HC7: a basis mismatch or one endpoint leaves both MISSING; no basis derives them in the first pass", () => {
     const effective = { basis: "EFFECTIVE", slot: 100 } as const;

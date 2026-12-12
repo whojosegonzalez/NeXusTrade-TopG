@@ -876,14 +876,15 @@ Labels never change the measure, its coverage or its status.
 - **`MEASURED`** or **`MEASURED_ZERO`**: every coverage condition of §3.9.4 holds for this window.
 - **Otherwise unavailable**, with the first reason in this fixed order:
   1. `DISPOSAL_SCOPE_UNDECIDED`: the measurement scope is not accepted. Since the 2026-12-09 acceptance it is, so the report field no longer stops here. `maxSingleDisposalUsd` still refuses (D10)
-  2. `DISPOSAL_WINDOW_NOT_LISTED`
+  2. `DISPOSAL_LISTING_CONFLICT` (G–H fix-up): the joined listing holds two different records for one signature (block time, error or subscription side). Any such signature refuses, wherever it falls: the listing itself is inconsistent
+  3. `DISPOSAL_WINDOW_NOT_LISTED`
      - proposed next, with the V5 contract (§7): `DISPOSAL_WINDOW_MEMBERSHIP_UNKNOWN`
-  3. `POLICY_PENDING_FAILED_TRANSACTION`
-  4. `DISPOSAL_RETRIEVAL_CAP`
-  5. `DISPOSAL_RETRIEVAL_INCOMPLETE`
-  6. `DISPOSAL_RETRIEVAL_AFTER_D`
-  7. `DISPOSAL_DECODE_UNRESOLVED`
-  8. `POLICY_PENDING_NO_TARGET`
+  4. `POLICY_PENDING_FAILED_TRANSACTION`
+  5. `DISPOSAL_RETRIEVAL_CAP`
+  6. `DISPOSAL_RETRIEVAL_INCOMPLETE`
+  7. `DISPOSAL_RETRIEVAL_AFTER_D`
+  8. `DISPOSAL_DECODE_UNRESOLVED`
+  9. `POLICY_PENDING_NO_TARGET`
 
 **The kept refusal test** (AW05, sealed V4 evidence, read only; HD1):
 
@@ -915,7 +916,7 @@ These are the proposed source of `buys5m` and `sells5m` (and so of `buyToSellRat
 
 **Listing (no change to any request).**
 
-- **The source:** the enumeration's pages, from the cutoff down to the anchor, joined at the anchor to the bootstrap page. The anchor is the bootstrap page's newest record (`CpmmWitnessedHistory.ts:544`), so the two form one continuous listing.
+- **The source:** the enumeration's pages, from the cutoff down to the anchor, joined at the anchor to the bootstrap page. The anchor is the bootstrap page's newest record (`CpmmWitnessedHistory.ts:544`), so the two form one continuous listing. Each signature counts once: the anchor, on both pages, is one record, and so is any identical repeat. Two different records for one signature make both windows unavailable (`DISPOSAL_LISTING_CONFLICT`, `COUNTS_LISTING_CONFLICT`); no record is chosen between them.
 - **When the window counts as listed:** the bootstrap page's oldest record is older than the window start, or the page is short (fewer than `20` records, so the end of history).
 - **The gap:** a transaction between the bootstrap request and `tAck` appears only in the enumeration (AW05's bootstrap was dispatched `537 ms` before `tAck`). If it falls in the window, it was neither in the history set nor notified, so it is unretrieved.
 
@@ -929,21 +930,22 @@ this table's timing, reservation and uniqueness rules. Where they differ, the co
 | **Dispatch**             | `getTransaction` by signature, newest first, at most one at a time, only while the tracker is idle, within `[tAck, E − historyRequestTimeoutMs)` where `E` is the enumeration's planned start. Both bounds are checked against the dispatch timestamp before charging (contract §4). **The lane is serialized through response completion**, so a history request already dispatched holds any tracker request that arrives behind it, up to `max(historyRequestTimeoutMs, 2,500 ms)` when callbacks run on time, and longer when they run late (contract §5.2). The revision 8 claim of a one-pacing-interval bound is withdrawn |
 | **Completion**           | at the enumeration's start, a queued history request is withdrawn (not charged) and an in-flight one is aborted (charged) (contract §6). A completion after `D` is never used                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | **Tracker independence** | the tracker keeps V4's behaviour and its own reservation set. History waits while the tracker is busy, then skips a signature the tracker retrieved successfully and retrieves one whose tracker retrieval failed. A signature history retrieved first and the tracker later is retrieved twice, and `W` uses the tracker's copy (contract §5)                                                                                                                                                                                                                                                                                    |
-| **Classification**       | the accepted CPMM decoder. A listed record with a non-null `err` is not retrieved: it invokes the pending failed-transaction policy. `NO_MATCHING_SWAPS` invokes the pending no-target policy. Either makes every field whose window contains it unavailable (D23). Neither is skipped or counted as zero                                                                                                                                                                                                                                                                                                                         |
+| **Classification**       | the accepted CPMM decoder. A listed record with a non-null `err` is not retrieved: it invokes the pending failed-transaction policy. `NO_MATCHING_SWAPS`, or a decoded transaction with no swap at `P` and `M`, invokes the pending no-target policy. A transaction with swaps at `P` and `M` is measured on those swaps only; its other swaps are ignored. Either makes every field whose window contains it unavailable (D23). Neither is skipped or counted as zero                                                                                                                                                            |
 
 **Statuses:**
 
 - **`MEASURED`:** the window is listed, every listed successful signature in it was retrieved and complete by `D`, each decodes, and no pending policy is invoked.
 - **Otherwise unavailable**, with the first reason in this fixed order:
   1. `COUNTS_SCOPE_UNDECIDED`: the measurement scope is not accepted. Since the 2026-12-09 acceptance it is, so the report fields no longer stop here. The strategy inputs `buys5m` and `sells5m` still refuse (D21)
-  2. `COUNTS_WINDOW_NOT_LISTED`
+  2. `COUNTS_LISTING_CONFLICT` (G–H fix-up): the joined listing holds two different records for one signature (block time, error or subscription side). Any such signature refuses, wherever it falls: the listing itself is inconsistent
+  3. `COUNTS_WINDOW_NOT_LISTED`
      - proposed next, with the V5 contract (§7): `COUNTS_WINDOW_MEMBERSHIP_UNKNOWN`
-  3. `POLICY_PENDING_FAILED_TRANSACTION`
-  4. `COUNTS_RETRIEVAL_CAP`: a listed in-window history signature beyond the `H` reserved
-  5. `COUNTS_RETRIEVAL_INCOMPLETE`
-  6. `COUNTS_RETRIEVAL_AFTER_D`
-  7. `COUNTS_DECODE_UNRESOLVED`
-  8. `POLICY_PENDING_NO_TARGET`
+  4. `POLICY_PENDING_FAILED_TRANSACTION`
+  5. `COUNTS_RETRIEVAL_CAP`: a listed in-window history signature beyond the `H` reserved
+  6. `COUNTS_RETRIEVAL_INCOMPLETE`
+  7. `COUNTS_RETRIEVAL_AFTER_D`
+  8. `COUNTS_DECODE_UNRESOLVED`
+  9. `POLICY_PENDING_NO_TARGET`
 
 There is never a provider fallback (MB1) and never a zero substitute (H4). The disposal window
 uses the same rules, and its status is decided on its own: a disposal window can be `MEASURED` while
@@ -1239,7 +1241,8 @@ each commit passes the pilot handoff's pin check:
   result read-only: `--result-dir`, `--pool`, `--mint`, `--out`, and optionally `--context` and
   `--project-root`. It has no `--analysis-credentials` flag (an unknown flag is a usage error),
   loads no configuration, makes no request, and writes only `--out`: a new file (`wx`) outside
-  `data/research` and every evidence directory read. It exits `0` whenever a report is written. The
+  `data/research` and every evidence directory read. Only an actual `..` segment leaves a directory:
+  `data/research/..review/` is inside `data/research` (G–H fix-up). It exits `0` whenever a report is written. The
   loader supplies no market evidence and no RugCheck report (`rugCheckReport` null), and converts
   as of the verified `D`. HL8 runs the binding read and the exact re-check on their own; the sealed
   suite hashes the wallet and every `data/research` manifest before and after (HX2). The V4-R4
@@ -1250,7 +1253,9 @@ each commit passes the pilot handoff's pin check:
   (D10, D11, D21). They model the history set as the listed successful pre-subscription signatures,
   newest first, up to `H`; the V5 contract's 240-second floor and tracker accounting stay with V5
   (HC5). The deferred rows and the credentialed expectations stay as explicit `todo` entries, with
-  a test that this section still states each expected value.
+  a test that this section still states each expected value. G–H fix-up: the joined listing counts
+  each signature once and refuses conflicting records (`*_LISTING_CONFLICT`), and a decoded
+  transaction with no swap at `P` and `M` is `POLICY_PENDING_NO_TARGET`.
 - **From slice F**, every report carries the diagnostics, A1 and A2. Strategy inputs appear only on
   `ACCEPTED`, and only synthetic evidence can be accepted: a real bundle refuses at S7 with
   `MARKET_SOURCE_UNDECIDED` until D2 is decided, and its diagnostics are all `NOT_EVALUABLE`.

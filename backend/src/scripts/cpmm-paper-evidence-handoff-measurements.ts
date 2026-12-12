@@ -8,6 +8,11 @@
  * replaced by a provider's counts (MB1) or by zero (H4). Momentum and the one-hour change are not
  * derived (§3.9.5, D4, D9).
  *
+ * The joined listing counts each signature once: an identical record repeated at the page join is
+ * one record, and two different records for one signature make the listing inconsistent
+ * (`LISTING_CONFLICT`). A decoded transaction with no swap at the target pool and mint is
+ * `POLICY_PENDING_NO_TARGET`; a transaction with target swaps is measured on those swaps only.
+ *
  * Exact amounts are `bigint` lamports, returned as decimal strings. The history set is modelled as the
  * listed successful pre-subscription signatures, newest first, up to `H`; the V5 contract's
  * 240-second floor and its tracker accounting (HC5) are deferred to V5.
@@ -85,6 +90,7 @@ export const CPMM_MEASUREMENT_MAX_HISTORY_RESERVED = 8;
 /** The fixed reason order of §3.9.3 and §3.9.4 (the scope reasons no longer stop anything). */
 const REASONS = [
   "SCOPE_UNDECIDED",
+  "LISTING_CONFLICT",
   "WINDOW_NOT_LISTED",
   "POLICY_PENDING_FAILED_TRANSACTION",
   "RETRIEVAL_CAP",
@@ -107,10 +113,48 @@ export interface CpmmMeasurementCoverage {
 
 const ms = (sec: number) => sec * 1000;
 
+const atTarget = (i: CpmmMeasurementInput, e: CpmmMeasurementTradeEvent) =>
+  e.poolId === i.pool && e.tokenMint === i.mint;
+
+/** A record's listed facts as text, with object keys sorted, to compare two records of one signature. */
+function listedKey(r: CpmmMeasurementListedSignature): string {
+  return JSON.stringify([r.blockTimeSec, r.preSubscription, r.err], (_k, x: unknown) =>
+    typeof x === "bigint"
+      ? `${x.toString()}n`
+      : x !== null && typeof x === "object" && !Array.isArray(x)
+        ? Object.fromEntries(
+            Object.entries(x as Record<string, unknown>).sort(([a], [b]) =>
+              a < b ? -1 : a > b ? 1 : 0,
+            ),
+          )
+        : x,
+  );
+}
+
+/**
+ * §3.9.4: the joined listing, each signature once, in first-listed order. The anchor appears on
+ * both pages; an identical repeat is one record. A signature with two different records is left
+ * out and named: the listing is inconsistent, and both windows refuse.
+ */
+function joinedListing(records: readonly CpmmMeasurementListedSignature[]) {
+  const first = new Map<string, CpmmMeasurementListedSignature>();
+  const conflicting = new Set<string>();
+  for (const r of records) {
+    const seen = first.get(r.signature);
+    if (seen === undefined) first.set(r.signature, r);
+    else if (listedKey(seen) !== listedKey(r)) conflicting.add(r.signature);
+  }
+  return {
+    records: [...first.values()].filter((r) => !conflicting.has(r.signature)),
+    conflicting,
+  };
+}
+
 /** §3.9.4's coverage conditions for one window `[cutoff − widthMs, cutoff)`, in their order. */
 function coverageOf(i: CpmmMeasurementInput, widthMs: number) {
   const start = i.cutoffBlockTimeMs - widthMs;
-  const inWindow = i.listing.records.filter(
+  const listing = joinedListing(i.listing.records);
+  const inWindow = listing.records.filter(
     (r) => ms(r.blockTimeSec) >= start && ms(r.blockTimeSec) < i.cutoffBlockTimeMs,
   );
   const successful = inWindow.filter((r) => r.err === null);
@@ -119,7 +163,7 @@ function coverageOf(i: CpmmMeasurementInput, widthMs: number) {
     Math.min(CPMM_MEASUREMENT_MAX_HISTORY_RESERVED, Math.floor(i.historyReserved)),
   );
   // History retrieves newest first, up to `H`: a listed history signature beyond it is capped.
-  const history = i.listing.records
+  const history = listing.records
     .filter((r) => r.err === null && r.preSubscription)
     .map((r, k) => ({ r, k }))
     .sort((a, b) => b.r.blockTimeSec - a.r.blockTimeSec || a.k - b.k)
@@ -129,6 +173,7 @@ function coverageOf(i: CpmmMeasurementInput, widthMs: number) {
   const used: CpmmMeasurementRetrieval[] = [];
   const holds = new Set<Reason>();
   if (i.scopeAccepted === false) holds.add("SCOPE_UNDECIDED");
+  if (listing.conflicting.size > 0) holds.add("LISTING_CONFLICT");
   if (!(i.listing.endOfHistory || i.listing.oldestListedBlockTimeMs < start)) {
     holds.add("WINDOW_NOT_LISTED");
   }
@@ -139,15 +184,17 @@ function coverageOf(i: CpmmMeasurementInput, widthMs: number) {
     else if (got === undefined) holds.add("RETRIEVAL_INCOMPLETE");
     else if (got.completedAtMs > i.decisionTimeMs) holds.add("RETRIEVAL_AFTER_D");
     else if (got.decode.status === "UNRESOLVED") holds.add("DECODE_UNRESOLVED");
-    else if (got.decode.status === "NO_MATCHING_SWAPS") holds.add("POLICY_PENDING_NO_TARGET");
-    else used.push(got);
+    else if (
+      got.decode.status === "NO_MATCHING_SWAPS" ||
+      !got.decode.events.some((e) => atTarget(i, e))
+    ) {
+      holds.add("POLICY_PENDING_NO_TARGET");
+    } else used.push(got);
   }
   const reasons = REASONS.filter((r) => holds.has(r));
   return { reasons, used };
 }
 
-const atTarget = (i: CpmmMeasurementInput, e: CpmmMeasurementTradeEvent) =>
-  e.poolId === i.pool && e.tokenMint === i.mint;
 const eventsOf = (r: CpmmMeasurementRetrieval) =>
   r.decode.status === "DECODED" ? r.decode.events : [];
 

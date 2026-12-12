@@ -152,9 +152,11 @@ function real(p: string): string {
   }
 }
 const fold = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
+/** Only an actual `..` segment leaves `parent`: a name such as `..review` is inside it. */
 function inside(child: string, parent: string): boolean {
   const rel = path.relative(fold(parent), fold(child));
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  if (rel === "") return true;
+  return rel.split(/[\\/]/)[0] !== ".." && !path.isAbsolute(rel);
 }
 
 /**
