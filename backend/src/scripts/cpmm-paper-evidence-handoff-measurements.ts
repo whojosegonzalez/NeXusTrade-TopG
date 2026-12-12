@@ -13,6 +13,11 @@
  * (`LISTING_CONFLICT`). A decoded transaction with no swap at the target pool and mint is
  * `POLICY_PENDING_NO_TARGET`; a transaction with target swaps is measured on those swaps only.
  *
+ * Retrievals count each signature once too, whatever their input order: identical copies are one
+ * retrieval. Copies that disagree in any field are never chosen between (the V5 contract decides
+ * between a history and a tracker copy, HC5): a window they fall in, listed or by a copy's block time,
+ * is unavailable (`RETRIEVAL_CONFLICT`), and such a signature is never counted or listed in the gap.
+ *
  * Exact amounts are `bigint` lamports, returned as decimal strings. The history set is modelled as the
  * listed successful pre-subscription signatures, newest first, up to `H`; the V5 contract's
  * 240-second floor and its tracker accounting (HC5) are deferred to V5.
@@ -91,6 +96,7 @@ export const CPMM_MEASUREMENT_MAX_HISTORY_RESERVED = 8;
 const REASONS = [
   "SCOPE_UNDECIDED",
   "LISTING_CONFLICT",
+  "RETRIEVAL_CONFLICT",
   "WINDOW_NOT_LISTED",
   "POLICY_PENDING_FAILED_TRANSACTION",
   "RETRIEVAL_CAP",
@@ -116,9 +122,9 @@ const ms = (sec: number) => sec * 1000;
 const atTarget = (i: CpmmMeasurementInput, e: CpmmMeasurementTradeEvent) =>
   e.poolId === i.pool && e.tokenMint === i.mint;
 
-/** A record's listed facts as text, with object keys sorted, to compare two records of one signature. */
-function listedKey(r: CpmmMeasurementListedSignature): string {
-  return JSON.stringify([r.blockTimeSec, r.preSubscription, r.err], (_k, x: unknown) =>
+/** A value as text, with object keys sorted and bigints kept exact, to compare two copies. */
+const stableText = (value: unknown): string =>
+  JSON.stringify(value, (_k, x: unknown) =>
     typeof x === "bigint"
       ? `${x.toString()}n`
       : x !== null && typeof x === "object" && !Array.isArray(x)
@@ -129,6 +135,43 @@ function listedKey(r: CpmmMeasurementListedSignature): string {
           )
         : x,
   );
+
+/** A record's listed facts, to compare two records of one signature. */
+const listedKey = (r: CpmmMeasurementListedSignature): string =>
+  stableText([r.blockTimeSec, r.preSubscription, r.err]);
+
+/** Every field of a retrieval the measures read, events and owners in their given order. */
+const retrievalKey = (r: CpmmMeasurementRetrieval): string =>
+  stableText([
+    r.blockTimeSec,
+    r.completedAtMs,
+    r.decode.status,
+    r.decode.status === "DECODED"
+      ? [
+          r.decode.events.map((e) => [e.poolId, e.tokenMint, e.side, e.solAmount]),
+          r.decode.owners ?? [],
+        ]
+      : null,
+  ]);
+
+/**
+ * Each retrieved signature once, independent of input order. Identical copies are one retrieval;
+ * copies that disagree are set apart with every copy, and none of them is chosen.
+ */
+function retrievalCopies(retrievals: readonly CpmmMeasurementRetrieval[]) {
+  const bySignature = new Map<string, CpmmMeasurementRetrieval[]>();
+  for (const r of retrievals) {
+    const copies = bySignature.get(r.signature);
+    if (copies === undefined) bySignature.set(r.signature, [r]);
+    else copies.push(r);
+  }
+  const unique = new Map<string, CpmmMeasurementRetrieval>();
+  const conflicting = new Map<string, readonly CpmmMeasurementRetrieval[]>();
+  for (const [signature, copies] of bySignature) {
+    if (new Set(copies.map(retrievalKey)).size === 1) unique.set(signature, copies[0]!);
+    else conflicting.set(signature, copies);
+  }
+  return { unique, conflicting };
 }
 
 /**
@@ -153,10 +196,10 @@ function joinedListing(records: readonly CpmmMeasurementListedSignature[]) {
 /** §3.9.4's coverage conditions for one window `[cutoff − widthMs, cutoff)`, in their order. */
 function coverageOf(i: CpmmMeasurementInput, widthMs: number) {
   const start = i.cutoffBlockTimeMs - widthMs;
+  const inThisWindow = (sec: number) => ms(sec) >= start && ms(sec) < i.cutoffBlockTimeMs;
   const listing = joinedListing(i.listing.records);
-  const inWindow = listing.records.filter(
-    (r) => ms(r.blockTimeSec) >= start && ms(r.blockTimeSec) < i.cutoffBlockTimeMs,
-  );
+  const inWindow = listing.records.filter((r) => inThisWindow(r.blockTimeSec));
+  const listedHere = new Set(inWindow.map((r) => r.signature));
   const successful = inWindow.filter((r) => r.err === null);
   const reserved = Math.max(
     0,
@@ -169,18 +212,26 @@ function coverageOf(i: CpmmMeasurementInput, widthMs: number) {
     .sort((a, b) => b.r.blockTimeSec - a.r.blockTimeSec || a.k - b.k)
     .map(({ r }) => r.signature);
   const capped = new Set(history.slice(reserved));
-  const retrieved = new Map(i.retrievals.map((r) => [r.signature, r]));
+  const copies = retrievalCopies(i.retrievals);
   const used: CpmmMeasurementRetrieval[] = [];
   const holds = new Set<Reason>();
   if (i.scopeAccepted === false) holds.add("SCOPE_UNDECIDED");
   if (listing.conflicting.size > 0) holds.add("LISTING_CONFLICT");
+  // A conflict falls in this window when its signature is listed here or any copy's block time is.
+  for (const [signature, versions] of copies.conflicting) {
+    if (listedHere.has(signature) || versions.some((c) => inThisWindow(c.blockTimeSec))) {
+      holds.add("RETRIEVAL_CONFLICT");
+    }
+  }
   if (!(i.listing.endOfHistory || i.listing.oldestListedBlockTimeMs < start)) {
     holds.add("WINDOW_NOT_LISTED");
   }
   if (inWindow.some((r) => r.err !== null)) holds.add("POLICY_PENDING_FAILED_TRANSACTION");
   for (const r of successful) {
-    const got = retrieved.get(r.signature);
+    const got = copies.unique.get(r.signature);
     if (capped.has(r.signature)) holds.add("RETRIEVAL_CAP");
+    else if (copies.conflicting.has(r.signature))
+      continue; // RETRIEVAL_CONFLICT holds
     else if (got === undefined) holds.add("RETRIEVAL_INCOMPLETE");
     else if (got.completedAtMs > i.decisionTimeMs) holds.add("RETRIEVAL_AFTER_D");
     else if (got.decode.status === "UNRESOLVED") holds.add("DECODE_UNRESOLVED");
@@ -192,7 +243,7 @@ function coverageOf(i: CpmmMeasurementInput, widthMs: number) {
     } else used.push(got);
   }
   const reasons = REASONS.filter((r) => holds.has(r));
-  return { reasons, used };
+  return { reasons, used, copies };
 }
 
 const eventsOf = (r: CpmmMeasurementRetrieval) =>
@@ -217,8 +268,13 @@ export interface CpmmDisposalMeasure {
     readonly owners: readonly string[];
     readonly roles: readonly string[];
   }>;
-  /** Tracker-retrieved transactions at or after the cutoff, complete by `D`: listed, never counted. */
+  /**
+   * Tracker-retrieved transactions at or after the cutoff, complete by `D`: listed once, never
+   * counted. A signature whose copies disagree is not listed here.
+   */
   readonly gapSignatures: readonly string[];
+  /** Every signature whose retrieved copies disagree, wherever it falls; none is chosen or counted. */
+  readonly retrievalConflictSignatures: readonly string[];
   readonly cutoffToDecisionGapMs: {
     readonly ms: number;
     readonly label: "NOT_COVERED";
@@ -242,7 +298,7 @@ function rolesOf(owners: readonly string[], labels: CpmmMeasurementLabels | unde
 
 /** §3.9.3: the largest single-transaction sell at `P` in `[cutoff − 180 s, cutoff)`. */
 export function cpmmDisposalMeasure(i: CpmmMeasurementInput): CpmmDisposalMeasure {
-  const { reasons, used } = coverageOf(i, CPMM_MEASUREMENT_DISPOSAL_WINDOW_MS);
+  const { reasons, used, copies } = coverageOf(i, CPMM_MEASUREMENT_DISPOSAL_WINDOW_MS);
   const counted = used
     .map((r) => ({
       r,
@@ -263,7 +319,7 @@ export function cpmmDisposalMeasure(i: CpmmMeasurementInput): CpmmDisposalMeasur
     }
   }
   const depth = i.effectiveDepthLamports;
-  const gap = i.retrievals
+  const gap = [...copies.unique.values()]
     .filter((r) => ms(r.blockTimeSec) >= i.cutoffBlockTimeMs && r.completedAtMs <= i.decisionTimeMs)
     .map((r) => r.signature)
     .sort();
@@ -300,6 +356,7 @@ export function cpmmDisposalMeasure(i: CpmmMeasurementInput): CpmmDisposalMeasur
         })
       : [],
     gapSignatures: gap,
+    retrievalConflictSignatures: [...copies.conflicting.keys()].sort(),
     cutoffToDecisionGapMs: { ms: i.onChainCutoffAgeMs, label: "NOT_COVERED", basis: "MIXED" },
     gateInput: "MISSING_MAX_SINGLE_DISPOSAL",
   };

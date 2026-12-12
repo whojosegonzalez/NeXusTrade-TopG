@@ -868,7 +868,7 @@ Labels never change the measure, its coverage or its status.
 **The gap from the cutoff to `D` is disclosed:**
 
 - **`cutoffToDecisionGapMs`** is the verified `timing.onChainCutoffAgeMs`: AW03 `5,521`, AW04 `5,998` and AW05 `10,667` ms. It is labelled `NOT_COVERED` and mixed basis.
-- **Tracker-retrieved transactions** with a block time at or after the cutoff and complete by `D` are listed by signature as in the gap, and never counted.
+- **Tracker-retrieved transactions** with a block time at or after the cutoff and complete by `D` are listed by signature as in the gap, each once, and never counted. A signature whose retrieved copies disagree is not listed in the gap; the measure names it in `retrievalConflictSignatures` (duplicate-retrieval fix-up).
 - **A transaction known only after `D`** is never used (H2).
 
 **Statuses:**
@@ -877,14 +877,15 @@ Labels never change the measure, its coverage or its status.
 - **Otherwise unavailable**, with the first reason in this fixed order:
   1. `DISPOSAL_SCOPE_UNDECIDED`: the measurement scope is not accepted. Since the 2026-12-09 acceptance it is, so the report field no longer stops here. `maxSingleDisposalUsd` still refuses (D10)
   2. `DISPOSAL_LISTING_CONFLICT` (G–H fix-up): the joined listing holds two different records for one signature (block time, error or subscription side). Any such signature refuses, wherever it falls: the listing itself is inconsistent
-  3. `DISPOSAL_WINDOW_NOT_LISTED`
+  3. `DISPOSAL_RETRIEVAL_CONFLICT` (duplicate-retrieval fix-up): two retrieved copies of one signature disagree in a field the measures read (block time, completion time, decode status, events or owners), and the signature is listed in this window or a copy's block time falls in it. No copy is chosen, whatever the input order; a conflict outside the window, or in the gap, does not refuse it
+  4. `DISPOSAL_WINDOW_NOT_LISTED`
      - proposed next, with the V5 contract (§7): `DISPOSAL_WINDOW_MEMBERSHIP_UNKNOWN`
-  4. `POLICY_PENDING_FAILED_TRANSACTION`
-  5. `DISPOSAL_RETRIEVAL_CAP`
-  6. `DISPOSAL_RETRIEVAL_INCOMPLETE`
-  7. `DISPOSAL_RETRIEVAL_AFTER_D`
-  8. `DISPOSAL_DECODE_UNRESOLVED`
-  9. `POLICY_PENDING_NO_TARGET`
+  5. `POLICY_PENDING_FAILED_TRANSACTION`
+  6. `DISPOSAL_RETRIEVAL_CAP`
+  7. `DISPOSAL_RETRIEVAL_INCOMPLETE`
+  8. `DISPOSAL_RETRIEVAL_AFTER_D`
+  9. `DISPOSAL_DECODE_UNRESOLVED`
+  10. `POLICY_PENDING_NO_TARGET`
 
 **The kept refusal test** (AW05, sealed V4 evidence, read only; HD1):
 
@@ -929,7 +930,7 @@ this table's timing, reservation and uniqueness rules. Where they differ, the co
 | **Reservation**          | fixed when the bootstrap page anchors, before the subscription: `H = min(8, size of the history set)`, and the tracker's capacity is `22 − H` (`14` to `22`) for the epoch. `H` limits charged history dispatches; it is not a fixed rank prefix. History selects only while the tracker is idle. A signature with usable tracker evidence is skipped without using budget, and a completed tracker failure stays eligible within the window and budget. The cap applies only after the evidence check (contract §3, §4.2). Unused budget is not returned. Transaction retrievals stay at `22` or fewer in total (D22)            |
 | **Dispatch**             | `getTransaction` by signature, newest first, at most one at a time, only while the tracker is idle, within `[tAck, E − historyRequestTimeoutMs)` where `E` is the enumeration's planned start. Both bounds are checked against the dispatch timestamp before charging (contract §4). **The lane is serialized through response completion**, so a history request already dispatched holds any tracker request that arrives behind it, up to `max(historyRequestTimeoutMs, 2,500 ms)` when callbacks run on time, and longer when they run late (contract §5.2). The revision 8 claim of a one-pacing-interval bound is withdrawn |
 | **Completion**           | at the enumeration's start, a queued history request is withdrawn (not charged) and an in-flight one is aborted (charged) (contract §6). A completion after `D` is never used                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| **Tracker independence** | the tracker keeps V4's behaviour and its own reservation set. History waits while the tracker is busy, then skips a signature the tracker retrieved successfully and retrieves one whose tracker retrieval failed. A signature history retrieved first and the tracker later is retrieved twice, and `W` uses the tracker's copy (contract §5)                                                                                                                                                                                                                                                                                    |
+| **Tracker independence** | the tracker keeps V4's behaviour and its own reservation set. History waits while the tracker is busy, then skips a signature the tracker retrieved successfully and retrieves one whose tracker retrieval failed. A signature history retrieved first and the tracker later is retrieved twice, and `W` uses the tracker's copy (contract §5). The first-pass measures carry no copy provenance and make no such choice: identical copies count once, and copies that disagree refuse (`*_RETRIEVAL_CONFLICT`). Choosing the tracker's copy stays with V5 (HC5)                                                                  |
 | **Classification**       | the accepted CPMM decoder. A listed record with a non-null `err` is not retrieved: it invokes the pending failed-transaction policy. `NO_MATCHING_SWAPS`, or a decoded transaction with no swap at `P` and `M`, invokes the pending no-target policy. A transaction with swaps at `P` and `M` is measured on those swaps only; its other swaps are ignored. Either makes every field whose window contains it unavailable (D23). Neither is skipped or counted as zero                                                                                                                                                            |
 
 **Statuses:**
@@ -938,14 +939,15 @@ this table's timing, reservation and uniqueness rules. Where they differ, the co
 - **Otherwise unavailable**, with the first reason in this fixed order:
   1. `COUNTS_SCOPE_UNDECIDED`: the measurement scope is not accepted. Since the 2026-12-09 acceptance it is, so the report fields no longer stop here. The strategy inputs `buys5m` and `sells5m` still refuse (D21)
   2. `COUNTS_LISTING_CONFLICT` (G–H fix-up): the joined listing holds two different records for one signature (block time, error or subscription side). Any such signature refuses, wherever it falls: the listing itself is inconsistent
-  3. `COUNTS_WINDOW_NOT_LISTED`
+  3. `COUNTS_RETRIEVAL_CONFLICT` (duplicate-retrieval fix-up): two retrieved copies of one signature disagree in a field the measures read (block time, completion time, decode status, events or owners), and the signature is listed in this window or a copy's block time falls in it. No copy is chosen, whatever the input order; a conflict outside the window, or in the gap, does not refuse it
+  4. `COUNTS_WINDOW_NOT_LISTED`
      - proposed next, with the V5 contract (§7): `COUNTS_WINDOW_MEMBERSHIP_UNKNOWN`
-  4. `POLICY_PENDING_FAILED_TRANSACTION`
-  5. `COUNTS_RETRIEVAL_CAP`: a listed in-window history signature beyond the `H` reserved
-  6. `COUNTS_RETRIEVAL_INCOMPLETE`
-  7. `COUNTS_RETRIEVAL_AFTER_D`
-  8. `COUNTS_DECODE_UNRESOLVED`
-  9. `POLICY_PENDING_NO_TARGET`
+  5. `POLICY_PENDING_FAILED_TRANSACTION`
+  6. `COUNTS_RETRIEVAL_CAP`: a listed in-window history signature beyond the `H` reserved
+  7. `COUNTS_RETRIEVAL_INCOMPLETE`
+  8. `COUNTS_RETRIEVAL_AFTER_D`
+  9. `COUNTS_DECODE_UNRESOLVED`
+  10. `POLICY_PENDING_NO_TARGET`
 
 There is never a provider fallback (MB1) and never a zero substitute (H4). The disposal window
 uses the same rules, and its status is decided on its own: a disposal window can be `MEASURED` while
@@ -1255,7 +1257,10 @@ each commit passes the pilot handoff's pin check:
   (HC5). The deferred rows and the credentialed expectations stay as explicit `todo` entries, with
   a test that this section still states each expected value. G–H fix-up: the joined listing counts
   each signature once and refuses conflicting records (`*_LISTING_CONFLICT`), and a decoded
-  transaction with no swap at `P` and `M` is `POLICY_PENDING_NO_TARGET`.
+  transaction with no swap at `P` and `M` is `POLICY_PENDING_NO_TARGET`. Duplicate-retrieval fix-up:
+  retrievals count each signature once as well, independent of input order; copies that disagree
+  refuse every window they fall in (`*_RETRIEVAL_CONFLICT`), are never counted or listed in the gap,
+  and are named in `retrievalConflictSignatures`. The tracker-versus-history choice stays with V5.
 - **From slice F**, every report carries the diagnostics, A1 and A2. Strategy inputs appear only on
   `ACCEPTED`, and only synthetic evidence can be accepted: a real bundle refuses at S7 with
   `MARKET_SOURCE_UNDECIDED` until D2 is decided, and its diagnostics are all `NOT_EVALUABLE`.

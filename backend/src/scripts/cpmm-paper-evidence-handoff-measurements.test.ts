@@ -564,6 +564,163 @@ describe("Step 8 handoff, G–H fix-up: the joined listing counts each signature
   });
 });
 
+describe("Step 8 handoff, duplicate-retrieval fix-up: retrieval copies never depend on input order", () => {
+  /** Another retrieval of `signature`, with `change` applied. */
+  const copyOf = (
+    d: Draft,
+    signature: string,
+    change: Partial<CpmmMeasurementRetrieval>,
+  ): CpmmMeasurementRetrieval => ({
+    ...d.retrievals.find((r) => r.signature === signature)!,
+    ...change,
+  });
+  const reversed = (d: Draft): Draft => ({ ...d, retrievals: [...d.retrievals].reverse() });
+  const both = (d: Draft) => ({ disposal: cpmmDisposalMeasure(d), counts: cpmmCountsMeasure(d) });
+  const REFUSED = {
+    disposal: {
+      coverage: {
+        status: "UNAVAILABLE",
+        reason: "DISPOSAL_RETRIEVAL_CONFLICT",
+        reasons: ["DISPOSAL_RETRIEVAL_CONFLICT"],
+      },
+      maxSingleTransactionSellLamports: null,
+      maxSingleTransactionSignature: null,
+      maxSingleTransactionSellShareOfDepth: null,
+      counted: [],
+    },
+    counts: {
+      coverage: {
+        status: "UNAVAILABLE",
+        reason: "COUNTS_RETRIEVAL_CONFLICT",
+        reasons: ["COUNTS_RETRIEVAL_CONFLICT"],
+      },
+      buys5mOnChain: null,
+      sells5mOnChain: null,
+      volume5mSol: null,
+    },
+  };
+
+  it("conflicting copies of an in-window signature give the same refusal in either order", () => {
+    // Before the fix the last copy in input order decided: 300 one way, 700 the other.
+    const d = tx(base(), "other", -60, [sell(100n)]);
+    tx(d, "doubled", -20, [sell(700n)]);
+    d.retrievals.push(
+      copyOf(d, "doubled", { decode: { status: "DECODED", events: [sell(300n)], owners: [] } }),
+    );
+    const forward = both(d);
+    expect(both(reversed(d))).toEqual(forward);
+    expect(forward).toMatchObject(REFUSED);
+    expect(forward.disposal.retrievalConflictSignatures).toEqual(["doubled"]);
+    expect(forward.disposal.gapSignatures).toEqual([]);
+  });
+
+  it.each<[string, Partial<CpmmMeasurementRetrieval>]>([
+    ["decode status", { decode: { status: "UNRESOLVED" } }],
+    ["no matching swaps", { decode: { status: "NO_MATCHING_SWAPS" } }],
+    ["completion after D", { completedAtMs: D + 1 }],
+    // History first, the tracker later: choosing between them is V5's (HC5), so it refuses here.
+    ["completion time only, both by D", { completedAtMs: D - 2_000 }],
+    ["block time", { blockTimeSec: CUT_SEC - 21 }],
+    [
+      "owners (labels shown in counted)",
+      { decode: { status: "DECODED", events: [sell(700n), buy(5n)], owners: ["W"] } },
+    ],
+    ["event order", { decode: { status: "DECODED", events: [buy(5n), sell(700n)], owners: [] } }],
+  ])("copies that differ in %s refuse both windows, in either order", (_label, change) => {
+    const d = tx(base(), "other", -60, [sell(100n)]);
+    tx(d, "doubled", -20, [sell(700n), buy(5n)]);
+    d.retrievals.push(copyOf(d, "doubled", change));
+    const forward = both(d);
+    expect(both(reversed(d))).toEqual(forward);
+    expect(forward).toMatchObject(REFUSED);
+    expect(forward.disposal.retrievalConflictSignatures).toEqual(["doubled"]);
+  });
+
+  it("a conflict refuses only the windows it falls in; a gap conflict refuses neither", () => {
+    // Listed at cutoff − 240 s: in the counts window, outside the disposal window.
+    const d = tx(base(), "other", -60, [sell(100n)]);
+    tx(d, "counts-only", -240, [buy(9n)]);
+    d.retrievals.push(copyOf(d, "counts-only", { decode: { status: "UNRESOLVED" } }));
+    // Retrieved after the cutoff, complete by D, its copies disagreeing: not an unambiguous gap entry.
+    tx(d, "gap-conflict", 2, [sell(1_000n)], { listed: false, completedAtMs: D - 500 });
+    d.retrievals.push(copyOf(d, "gap-conflict", { completedAtMs: D - 400 }));
+    tx(d, "gap-plain", 3, [sell(2_000n)], { listed: false, completedAtMs: D - 300 });
+    const forward = both(d);
+    expect(both(reversed(d))).toEqual(forward);
+    expect(forward.disposal).toMatchObject({
+      coverage: { status: "MEASURED", reason: null, reasons: [] },
+      maxSingleTransactionSellLamports: "100",
+      gapSignatures: ["gap-plain"],
+      retrievalConflictSignatures: ["counts-only", "gap-conflict"],
+    });
+    expect(forward.counts).toMatchObject(REFUSED.counts);
+    // Unlisted copies that disagree and fall in a window refuse it too.
+    const unlisted = tx(base(), "other", -60, [sell(100n)]);
+    tx(unlisted, "unlisted", -100, [sell(5n)], { listed: false });
+    unlisted.retrievals.push(copyOf(unlisted, "unlisted", { completedAtMs: D + 1 }));
+    expect(both(unlisted)).toMatchObject(REFUSED);
+  });
+
+  it("identical copies count once: no double count, no extra history slot", () => {
+    const d = base();
+    tx(d, "hist", -100, [sell(700n), buy(3n)], { pre: true });
+    tx(d, "notified", -30, [sell(50n)]);
+    for (const r of [...d.retrievals]) {
+      d.retrievals.push(
+        r.decode.status === "DECODED"
+          ? { ...r, decode: { ...r.decode, events: r.decode.events.map((e) => ({ ...e })) } }
+          : { ...r },
+      );
+    }
+    const forward = both(d);
+    expect(both(reversed(d))).toEqual(forward);
+    expect(forward.counts).toMatchObject({
+      coverage: { status: "MEASURED", reason: null, reasons: [] },
+      buys5mOnChain: 1,
+      sells5mOnChain: 2,
+      volume5mSol: "753",
+    });
+    expect(forward.disposal).toMatchObject({
+      coverage: { status: "MEASURED" },
+      maxSingleTransactionSellLamports: "700",
+      maxSingleTransactionSignature: "hist",
+    });
+    expect(forward.disposal.counted.map((c) => c.signature)).toEqual(["hist", "notified"]);
+  });
+
+  it("an unambiguous gap signature complete by D appears once", () => {
+    const d = tx(base(), "in-window", -10, [sell(100n)]);
+    tx(d, "gap-sell", 2, [sell(1_000_000n)], { listed: false, completedAtMs: D - 500 });
+    tx(d, "gap-late", 3, [sell(1n)], { listed: false, completedAtMs: D + 1 });
+    d.retrievals.push(...d.retrievals.map((r) => ({ ...r })));
+    const forward = cpmmDisposalMeasure(d);
+    expect(cpmmDisposalMeasure(reversed(d))).toEqual(forward);
+    expect(forward.gapSignatures).toEqual(["gap-sell"]);
+    expect(forward.retrievalConflictSignatures).toEqual([]);
+    expect(forward.maxSingleTransactionSellLamports).toBe("100");
+  });
+
+  it("RETRIEVAL_CONFLICT sits after LISTING_CONFLICT and before the listing's reach", () => {
+    const d = tx(base(), "old", -250, [buy(1n)]);
+    d.listing.records.push({ ...d.listing.records[0]!, blockTimeSec: CUT_SEC - 251 });
+    tx(d, "doubled", -20, [sell(7n)]);
+    d.retrievals.push(copyOf(d, "doubled", { completedAtMs: D + 1 }));
+    d.listing.oldestListedBlockTimeMs = CUT - 100_000;
+    expect(cpmmCountsMeasure({ ...d, scopeAccepted: false }).coverage.reasons).toEqual([
+      "COUNTS_SCOPE_UNDECIDED",
+      "COUNTS_LISTING_CONFLICT",
+      "COUNTS_RETRIEVAL_CONFLICT",
+      "COUNTS_WINDOW_NOT_LISTED",
+    ]);
+    expect(cpmmDisposalMeasure({ ...d, scopeAccepted: false }).coverage.reasons).toEqual([
+      "DISPOSAL_SCOPE_UNDECIDED",
+      "DISPOSAL_LISTING_CONFLICT",
+      "DISPOSAL_RETRIEVAL_CONFLICT",
+      "DISPOSAL_WINDOW_NOT_LISTED",
+    ]);
+  });
+});
+
 describe("Step 8 handoff, slice G: momentum and the one-hour change are not derived (§3.9.5)", () => {
   it("HC7: a basis mismatch or one endpoint leaves both MISSING; no basis derives them in the first pass", () => {
     const effective = { basis: "EFFECTIVE", slot: 100 } as const;
