@@ -1227,6 +1227,12 @@ each commit passes the pilot handoff's pin check:
 - **For slice F:** a blacklisted or unresolved symbol stops the gate diagnostics downstream (gates
   1–12 `NOT_EVALUABLE`). **For slice H:** HL8 checks the LP arithmetic separately from the handoff,
   which refuses early.
+- **From slice G**, the §3.9 measurements exist as pure functions over synthetic inputs, in lamports,
+  apart from the handoff: the core does not import them, and no measure becomes a strategy input
+  (D10, D11, D21). They model the history set as the listed successful pre-subscription signatures,
+  newest first, up to `H`; the V5 contract's 240-second floor and tracker accounting stay with V5
+  (HC5). The deferred rows and the credentialed expectations stay as explicit `todo` entries, with
+  a test that this section still states each expected value.
 - **From slice F**, every report carries the diagnostics, A1 and A2. Strategy inputs appear only on
   `ACCEPTED`, and only synthetic evidence can be accepted: a real bundle refuses at S7 with
   `MARKET_SOURCE_UNDECIDED` until D2 is decided, and its diagnostics are all `NOT_EVALUABLE`.

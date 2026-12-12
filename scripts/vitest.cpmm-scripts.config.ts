@@ -46,6 +46,7 @@ export default defineConfig({
       "src/scripts/cpmm-active-window-v5-paired.test.ts",
       "src/scripts/cpmm-paper-evidence-handoff-core.test.ts",
       "src/scripts/cpmm-paper-evidence-handoff-gates.test.ts",
+      "src/scripts/cpmm-paper-evidence-handoff-measurements.test.ts",
     ],
     setupFiles: [fileURLToPath(new URL("./vitest-offline-guard.setup.mjs", import.meta.url))],
     environment: "node",
