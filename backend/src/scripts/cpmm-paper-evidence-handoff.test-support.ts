@@ -1,0 +1,314 @@
+/**
+ * Synthetic fixtures for the Step 8 paper evidence handoff tests (design
+ * docs/research-planning/cpmm-step8-evidence-handoff-design.md, §5 `SQ`, revision 9).
+ *
+ * Constructed objects only: verified-result shapes injected, no credential, file or request. Every
+ * builder returns a fresh, mutable copy, so a test edits its own case.
+ */
+import { createHash } from "node:crypto";
+import {
+  CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS,
+  type CpmmActiveWindowResultSecurityVerification,
+} from "./cpmm-active-window-result-evidence.js";
+import {
+  CPMM_PAPER_FLOW_NON_CERTIFICATIONS,
+  CPMM_PAPER_FLOW_UNCERTAINTIES,
+} from "./cpmm-paper-flow-policy.js";
+import type { CpmmPaperEvidenceHandoffInput } from "./cpmm-paper-evidence-handoff-core.js";
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type Doc = Record<string, any>;
+
+/** §5 `SQ`: pool `P`, mint `M`, `D`, `W = [c − 60,000, c)`, cutoff retrieved `4,000 ms` before `D`. */
+export const SQ = Object.freeze({
+  P: "SqPoo1111111111111111111111111111111111111",
+  M: "SqMint111111111111111111111111111111111111",
+  D: 1_800_000_000_000,
+  /** The cutoff's on-chain block time `c`, in ms; `W` ends there. */
+  C: 1_799_999_995_000,
+  CUTOFF_SLOT: 400_000_000,
+  CUTOFF_RETRIEVED_AT_MS: 1_800_000_000_000 - 4_000,
+  LP_CONTEXT_SLOT: 400_000_010,
+  MINT_CONTEXT_SLOT: 400_000_012,
+  EPOCH: 1,
+  SECURITY_MANIFEST_SHA256: "5ec0".padEnd(64, "0"),
+});
+
+export const sha256 = (text: string): string =>
+  createHash("sha256").update(text, "utf8").digest("hex");
+
+const part = (status: string) => ({ status, code: null, ok: true, basis: "FULL" });
+
+/** The sealed result manifest of `SQ` (version 4, security present), as a plain document. */
+export function sqManifestDocument(): Doc {
+  return {
+    kind: "CPMM_ACTIVE_WINDOW_RESULT",
+    version: 4,
+    windowSemantics: "CPMM_WINDOW_SCOPED_FAILURES",
+    security: {
+      role: "SECURITY",
+      status: "PRESENT",
+      relativeDir: "data/research/cpmm-security/sq-security",
+      manifestSha256: SQ.SECURITY_MANIFEST_SHA256,
+      bundleId: "sq-security",
+      profileLabel: "PROPOSED_ACTIVE_WINDOW_COMPOSITION_V4",
+      profileSha256: "aa".repeat(32),
+      sessionLanesSha256: "bb".repeat(32),
+    },
+    runId: "sq-run",
+    outcome: "DECIDED_PAPER_FLOW_ELIGIBLE",
+    firstFailure: null,
+    paperOnlyFlowEligible: true,
+    counts: { buys: 3, sells: 1, flowRatio: 3, unit: "SWAP_EVENTS" },
+    sources: [],
+    linkedHistoryRoles: [],
+    nonCertifications: { ...CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS },
+    files: [],
+  };
+}
+
+/** The recomputed paper-flow result of `SQ` (3 buys, 1 sell from 4 swaps, ratio 3). */
+function sqPaperFlow(): Doc {
+  return {
+    status: "PAPER_FLOW_ELIGIBLE",
+    refusals: [],
+    counts: { buys: 3, sells: 1, flowRatio: 3, unit: "SWAP_EVENTS" },
+    paperFlow: {
+      policy: "CPMM_ACTIVE_WINDOW_FLOW_V1",
+      executionContext: "PAPER_SIMULATION",
+      validatedEpoch: SQ.EPOCH,
+      windowStartMs: SQ.C - 60_000,
+      windowEndMs: SQ.C,
+      timeBasis: "ON_CHAIN",
+      decisionTimeMs: SQ.D,
+      decisionAgeMs: 4_000,
+      reason: "ACTIVE_WINDOW_RESOLVED_TARGET_SWAPS",
+    },
+    providerAssumptions: ["SQ synthetic provider assumption"],
+    unresolvedUncertainties: ["SQ synthetic slice uncertainty", ...CPMM_PAPER_FLOW_UNCERTAINTIES],
+    markers: { paperOnlyFlowEligible: true },
+    nonCertifications: { ...CPMM_PAPER_FLOW_NON_CERTIFICATIONS },
+  };
+}
+
+/** `SQ`'s `gate11Inputs` (§5: RugCheck 120 / false / 0.22 / 480; bundler 0.04). */
+export function sqGate11Inputs(): Doc {
+  return {
+    source: "RECOMPUTED_FROM_SEALED_EVIDENCE_AT_D",
+    decisionTimeMs: SQ.D,
+    candidateMint: SQ.M,
+    rugScore: 120,
+    hasDangerRisk: false,
+    top10HolderPct: 0.22,
+    holdersCount: 480,
+    bundlerPct: 0.04,
+    bundlerProvenance: "PROVIDER_REPORTED_UNVERIFIED",
+    bundlerMetric: "INITIAL_LAUNCH_ALLOCATION_PROXY",
+    requireVerifiedHolders: true,
+    thresholdsApplied: false,
+    strategyGateAdmitted: false,
+  };
+}
+
+/** The Q projection of `SQ` (version 4, QUALIFIED; LP `9,500` bps, authorities disabled). */
+function sqProjection(manifestSha256: string): Doc {
+  return {
+    version: 1,
+    result: {
+      manifestVersion: 4,
+      status: "VERIFIED",
+      codes: [],
+      manifestSha256,
+      outcome: "DECIDED_PAPER_FLOW_ELIGIBLE",
+      paperOnlyFlowEligible: true,
+      paperFlowEligibleAsOfDecision: true,
+      refusals: [],
+      target: { poolAddress: SQ.P, candidateMint: SQ.M },
+      decisionTimeMs: SQ.D,
+      enumeration: {
+        decidedAtMs: SQ.D - 1_000,
+        cutoff: { slot: SQ.CUTOFF_SLOT, retrievedAtMs: SQ.CUTOFF_RETRIEVED_AT_MS },
+      },
+    },
+    security: {
+      role: "PRESENT",
+      absenceReason: null,
+      check: "VERIFIED",
+      recordedManifestSha256: SQ.SECURITY_MANIFEST_SHA256,
+      readManifestSha256: SQ.SECURITY_MANIFEST_SHA256,
+      integrity: "VERIFIED",
+      plan: {
+        target: { poolAddress: SQ.P, candidateMint: SQ.M },
+        decisionTimeMs: SQ.D,
+        minimumContextSlot: SQ.CUTOFF_SLOT,
+      },
+      contextAvailable: true,
+      scoped: {
+        status: "ESTABLISHED",
+        reasons: [],
+        lpAndAuthoritiesSatisfied: true,
+        parts: {
+          LP: { status: "QUALIFIED", code: null, ok: true, basis: "FULL" },
+          MINT_AUTHORITY: part("DISABLED"),
+          FREEZE_AUTHORITY: part("DISABLED"),
+          TOKEN_PROGRAM: part("SPL_TOKEN"),
+          RUGCHECK: part("AVAILABLE"),
+          BUNDLER: part("AVAILABLE"),
+        },
+        contextSlots: { lp: SQ.LP_CONTEXT_SLOT, mint: SQ.MINT_CONTEXT_SLOT },
+        securityRequirementsComplete: true,
+        requirementCodes: [],
+      },
+      providerValues: {
+        rugScore: 120,
+        hasDangerRisk: false,
+        top10HolderPct: 0.22,
+        holdersCount: 480,
+        bundlerPct: 0.04,
+      },
+      components: null,
+      ownedTimingUndetermined: false,
+    },
+  };
+}
+
+/** A mutable handoff input whose `verification` is a plain document. */
+export interface SqDraft {
+  evidenceOrigin: CpmmPaperEvidenceHandoffInput["evidenceOrigin"];
+  resultManifestText: string | null;
+  verification: Doc | null;
+  conversion: {
+    executionContext: string;
+    conversionTimeMs: number | null;
+    candidate: { poolId: string; mintAddress: string } | null;
+  };
+}
+
+/** §5 `SQ`: a credentialed, `QUALIFIED` V4 verification, as synthetic evidence. */
+export function sq(): SqDraft {
+  const text = JSON.stringify(sqManifestDocument());
+  const manifestSha256 = sha256(text);
+  return {
+    evidenceOrigin: "SYNTHETIC",
+    resultManifestText: text,
+    verification: {
+      status: "VERIFIED",
+      codes: [],
+      manifestSha256,
+      outcome: "DECIDED_PAPER_FLOW_ELIGIBLE",
+      recomputed: {
+        kind: "CPMM_ACTIVE_WINDOW_VERIFIED_AFTER_CAPTURE",
+        version: 1,
+        roles: [],
+        linkage: { linkedHistoryRoles: [], observation: null },
+        decisionTimeMs: SQ.D,
+        notEvaluated: null,
+        reconciliation: null,
+        paperFlow: sqPaperFlow(),
+        decisionStateChecks: null,
+        refusals: [],
+        paperFlowEligibleAsOfDecision: true,
+        counts: { buys: 3, sells: 1, flowRatio: 3, unit: "SWAP_EVENTS" },
+      },
+      security: { status: "VERIFIED", findings: [], stage4b: null, ledgerAgreement: null },
+      qualification: {
+        kind: "CPMM_COMBINED_PAPER_QUALIFICATION",
+        version: 1,
+        status: "QUALIFIED",
+        primaryClass: null,
+        reasons: [],
+        projection: sqProjection(manifestSha256),
+        gate11Inputs: sqGate11Inputs(),
+        provenance: {
+          eligibilityBasis: "VERIFIED_AFTER_CAPTURE",
+          answerAtDecisionTime: "NOT_AVAILABLE",
+          decisionTimeProvenanceEstablishedAfterSealing: false,
+        },
+        flags: { ...CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS },
+      },
+    },
+    conversion: {
+      executionContext: "PAPER_SIMULATION",
+      conversionTimeMs: SQ.D,
+      candidate: { poolId: SQ.P, mintAddress: SQ.M },
+    },
+  };
+}
+
+/**
+ * Re-seals a draft's manifest after `edit`: the text, the verifier's digest and the projection's
+ * digest move together, as one verifier read of the edited manifest would give.
+ */
+export function withManifest(draft: SqDraft, edit: (manifest: Doc) => void): SqDraft {
+  const manifest = JSON.parse(draft.resultManifestText!) as Doc;
+  edit(manifest);
+  const text = JSON.stringify(manifest);
+  draft.resultManifestText = text;
+  if (draft.verification !== null) {
+    draft.verification.manifestSha256 = sha256(text);
+    const projection = draft.verification.qualification?.projection;
+    if (projection) projection.result.manifestSha256 = sha256(text);
+  }
+  return draft;
+}
+
+/**
+ * AW05's credential-free shape (the tracked S0 golden: version 4, `ANALYSIS_UNAVAILABLE`,
+ * `[ANALYSIS_CREDENTIALS_NOT_SUPPLIED]`, `DECIDED_REFUSED`), rebuilt on `SQ`'s identities: no
+ * recomputation, Q `NOT_EVALUABLE` (`VERIFICATION`, `[ANALYSIS_UNAVAILABLE]`), `gate11Inputs` null,
+ * the security role verified. The values are synthetic; only the shape follows AW05.
+ */
+export function aw05CredentialFree(): SqDraft {
+  const draft = withManifest(sq(), (m) => {
+    m.outcome = "DECIDED_REFUSED";
+    m.paperOnlyFlowEligible = false;
+    m.counts = null;
+  });
+  const v = draft.verification!;
+  v.status = "ANALYSIS_UNAVAILABLE";
+  v.codes = ["ANALYSIS_CREDENTIALS_NOT_SUPPLIED"];
+  v.outcome = "DECIDED_REFUSED";
+  v.recomputed = null;
+  const q = v.qualification;
+  q.status = "NOT_EVALUABLE";
+  q.primaryClass = "VERIFICATION";
+  q.reasons = ["ANALYSIS_UNAVAILABLE"];
+  q.gate11Inputs = null;
+  const r = q.projection.result;
+  r.status = "ANALYSIS_UNAVAILABLE";
+  r.codes = ["ANALYSIS_CREDENTIALS_NOT_SUPPLIED"];
+  r.outcome = "DECIDED_REFUSED";
+  r.paperOnlyFlowEligible = false;
+  r.paperFlowEligibleAsOfDecision = null;
+  r.refusals = null;
+  r.target = null;
+  r.decisionTimeMs = null;
+  r.enumeration = null;
+  q.projection.security.providerValues = null;
+  return draft;
+}
+
+/**
+ * A version 1 or 2 result (HP1, HP2): no security role in the manifest, and the verifier returns
+ * `security` and `qualification` null for these versions.
+ */
+export function legacyVersion(version: 1 | 2): SqDraft {
+  const draft = withManifest(sq(), (m) => {
+    m.version = version;
+    delete m.security;
+    if (version === 1) delete m.windowSemantics;
+  });
+  const v = draft.verification!;
+  v.status = "ANALYSIS_UNAVAILABLE";
+  v.codes = ["ANALYSIS_CREDENTIALS_NOT_SUPPLIED"];
+  v.recomputed = null;
+  v.security = null;
+  v.qualification = null;
+  return draft;
+}
+
+/** The draft as the core's input type (the verification is a plain document). */
+export const asInput = (draft: SqDraft): CpmmPaperEvidenceHandoffInput => ({
+  ...draft,
+  verification: draft.verification as unknown as CpmmActiveWindowResultSecurityVerification | null,
+});

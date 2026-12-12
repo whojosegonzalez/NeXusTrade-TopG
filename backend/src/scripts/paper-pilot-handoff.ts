@@ -229,6 +229,7 @@ export const ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER = Object.freeze([
   // cpmm-step8-evidence-handoff-design.md, revision 9, Option C). Report-only (H6).
   "backend/src/scripts/cpmm-paper-evidence-handoff-core.ts",
   "backend/src/scripts/cpmm-paper-evidence-handoff-core.test.ts",
+  "backend/src/scripts/cpmm-paper-evidence-handoff.test-support.ts",
 ]);
 
 export interface ReviewedTreeEntry {

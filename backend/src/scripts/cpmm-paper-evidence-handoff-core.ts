@@ -10,6 +10,15 @@
  * calls a buy gate, admits a strategy input, places an order or changes a wallet. Every flag is
  * literal `false`.
  */
+import { createHash } from "node:crypto";
+import {
+  CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS,
+  type CpmmActiveWindowResultSecurityVerification,
+} from "./cpmm-active-window-result-evidence.js";
+import {
+  CPMM_PAPER_FLOW_NON_CERTIFICATIONS,
+  cpmmPaperFlowRatio,
+} from "./cpmm-paper-flow-policy.js";
 
 /** §3.8: the report kind and version. */
 export const CPMM_PAPER_EVIDENCE_HANDOFF_REPORT_KIND =
@@ -276,4 +285,550 @@ export function canonicalCpmmHandoffJson(value: unknown): string {
   return `${JSON.stringify(canonical(value, "$"), null, 2)}\n`;
 }
 
-export { deepFreeze as deepFreezeCpmmHandoff };
+// ---------------------------------------------------------------------------------------------
+// The handoff input and stages S1–S5 (§3.8.1)
+// ---------------------------------------------------------------------------------------------
+
+/** D2 (c): synthetic evidence exists only in tests; the CLI can only give `SEALED_BUNDLE`. */
+export type CpmmHandoffEvidenceOrigin = "SEALED_BUNDLE" | "SYNTHETIC";
+
+export interface CpmmHandoffConversion {
+  /** H2: `PAPER_SIMULATION` or `BACKTEST` only; anything else refuses with `PAPER_ONLY`. */
+  readonly executionContext: string;
+  /** H2: the time the inputs would be converted at; must be `D`. */
+  readonly conversionTimeMs: number | null;
+  /** The strategy's candidate the inputs would be converted for (§3.1). */
+  readonly candidate: { readonly poolId: string; readonly mintAddress: string } | null;
+}
+
+export interface CpmmPaperEvidenceHandoffInput {
+  readonly evidenceOrigin: CpmmHandoffEvidenceOrigin;
+  /**
+   * The exact text of `result-manifest.json` as the handoff read it, or `null` when it could not
+   * be read. It establishes the version only when it hashes to the verifier's `manifestSha256`.
+   */
+  readonly resultManifestText: string | null;
+  /** `verifyCpmmActiveWindowResultWithSecurity`'s result, as returned; `null` when it was not run. */
+  readonly verification: CpmmActiveWindowResultSecurityVerification | null;
+  readonly conversion: CpmmHandoffConversion;
+}
+
+export type CpmmHandoffManifestRead = "ESTABLISHED" | "UNREADABLE" | "DIGEST_MISMATCH" | "INVALID";
+
+/** The manifest facts S1 uses: established only from the digest-bound text. */
+export interface CpmmHandoffEstablishedManifest {
+  readonly read: CpmmHandoffManifestRead;
+  readonly version: number | null;
+  readonly runId: string | null;
+  /** The recorded security role: `NONE` when the manifest has no security entry. */
+  readonly security: "PRESENT" | "ABSENT" | "NONE" | "INVALID" | null;
+}
+
+/** Own data properties only: getters and inherited properties are never invoked or read. */
+function own(v: unknown, key: string): unknown {
+  if (v === null || typeof v !== "object") return undefined;
+  const d = Object.getOwnPropertyDescriptor(v, key);
+  return d !== undefined && "value" in d ? d.value : undefined;
+}
+function get(v: unknown, ...keys: string[]): unknown {
+  let at = v;
+  for (const k of keys) at = own(at, k);
+  return at;
+}
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === "object" && !Array.isArray(v);
+const isSafeInt = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v);
+const isCount = (v: unknown): v is number => isSafeInt(v) && v >= 0;
+const isFiniteNumber = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+const isText = (v: unknown): v is string => typeof v === "string" && v.trim() !== "";
+const strings = (v: unknown): string[] | null =>
+  Array.isArray(v) && v.every((x) => typeof x === "string") ? [...(v as string[])] : null;
+const sha256Hex = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
+const SHA256 = /^[0-9a-f]{64}$/;
+/** True when `v` has exactly the keys of `expected`, each with the same primitive value. */
+const sameFlat = (v: unknown, expected: Readonly<Record<string, unknown>>): boolean =>
+  isRecord(v) &&
+  Object.keys(v).length === Object.keys(expected).length &&
+  Object.keys(expected).every((k) => own(v, k) === expected[k]);
+
+/** §3.8.1 S1: the version is established only from text that hashes to the verifier's digest. */
+export function establishCpmmHandoffManifest(
+  text: string | null,
+  verifierManifestSha256: unknown,
+): CpmmHandoffEstablishedManifest {
+  const none = (read: CpmmHandoffManifestRead): CpmmHandoffEstablishedManifest => ({
+    read,
+    version: null,
+    runId: null,
+    security: null,
+  });
+  if (typeof text !== "string") return none("UNREADABLE");
+  if (
+    typeof verifierManifestSha256 !== "string" ||
+    !SHA256.test(verifierManifestSha256) ||
+    sha256Hex(text) !== verifierManifestSha256
+  ) {
+    return none("DIGEST_MISMATCH");
+  }
+  let manifest: unknown;
+  try {
+    manifest = JSON.parse(text);
+  } catch {
+    return none("INVALID");
+  }
+  const version = own(manifest, "version");
+  if (own(manifest, "kind") !== "CPMM_ACTIVE_WINDOW_RESULT" || !isSafeInt(version)) {
+    return none("INVALID");
+  }
+  const runId = own(manifest, "runId");
+  const security = own(manifest, "security");
+  const securityStatus = own(security, "status");
+  return {
+    read: "ESTABLISHED",
+    version,
+    runId: typeof runId === "string" ? runId : null,
+    security:
+      security === undefined
+        ? "NONE"
+        : own(security, "role") === "SECURITY" &&
+            (securityStatus === "PRESENT" || securityStatus === "ABSENT")
+          ? securityStatus
+          : "INVALID",
+  };
+}
+
+/** §3.8.1: the verifier statuses S1 lets through to Q (S2), which judges them. */
+const S1_PASS_THROUGH_STATUSES: ReadonlySet<string> = new Set([
+  "VERIFIED",
+  "ANALYSIS_UNAVAILABLE",
+  "DECISION_STATE_INCONSISTENT",
+  "CLAIMS_INCONSISTENT",
+  "RECOMPUTATION_MISMATCH",
+]);
+/** The statuses S1 classifies; any other (`SECURITY_ROLE_REQUIRES_ASYNC_VERIFICATION` included) refuses. */
+const S1_KNOWN_STATUSES: ReadonlySet<string> = new Set([
+  ...S1_PASS_THROUGH_STATUSES,
+  "INTEGRITY_FAILED",
+  "SOURCE_FAILED",
+]);
+const INTEGRITY_CODE = /^(ROLE_INTEGRITY_FAILED|SOURCE_INTEGRITY_FAILED|SOURCE_DIGEST_MISMATCH):/;
+const MISSING_CODE = /^SOURCE_MISSING:/;
+const BINDING_CODE =
+  /^(SOURCE_BINDING_MISMATCH:|SOURCE_ROLE_UNEXPECTED:|ROLE_ABSENCE_CONTRADICTED:|SOURCE_LINKAGE_MISMATCH$|SOURCE_WINDOW_SEMANTICS_MISMATCH$|ROLE_TABLE_INCONSISTENT$|HISTORY_EVIDENCE_IN_V4_BUNDLE$)/;
+const EXECUTION_CONTEXTS: ReadonlySet<string> = new Set(["PAPER_SIMULATION", "BACKTEST"]);
+
+/** The values S1–S5 read, taken once from the input with own-property reads only. */
+interface HandoffView {
+  readonly manifest: CpmmHandoffEstablishedManifest;
+  readonly status: unknown;
+  readonly codes: readonly string[];
+  /** False when the verifier's `codes` is not a list of strings: S1 then refuses. */
+  readonly codesValid: boolean;
+  readonly security: unknown;
+  readonly q: unknown;
+  readonly projection: unknown;
+  readonly gate11: unknown;
+  readonly recomputed: unknown;
+  readonly target: { readonly poolAddress: string; readonly candidateMint: string } | null;
+  readonly decisionTimeMs: number | null;
+}
+
+const targetOf = (v: unknown): HandoffView["target"] => {
+  const pool = own(v, "poolAddress");
+  const mint = own(v, "candidateMint");
+  return isText(pool) && isText(mint) ? { poolAddress: pool, candidateMint: mint } : null;
+};
+
+function viewOf(input: CpmmPaperEvidenceHandoffInput): HandoffView {
+  const v: unknown = input.verification;
+  const q = own(v, "qualification");
+  const projection = own(q, "projection");
+  const d = get(projection, "result", "decisionTimeMs");
+  const codes = strings(own(v, "codes"));
+  return {
+    manifest: establishCpmmHandoffManifest(input.resultManifestText, own(v, "manifestSha256")),
+    status: own(v, "status"),
+    codes: codes ?? [],
+    codesValid: codes !== null,
+    security: own(v, "security"),
+    q,
+    projection,
+    gate11: own(q, "gate11Inputs"),
+    recomputed: own(v, "recomputed"),
+    target: targetOf(get(projection, "result", "target")),
+    decisionTimeMs: isSafeInt(d) ? d : null,
+  };
+}
+
+/** §3.8.1 S1 Evidence. */
+function checkEvidence(input: CpmmPaperEvidenceHandoffInput, view: HandoffView): string[] {
+  const out: string[] = [];
+  const { manifest: m, status, codes } = view;
+  const check = own(view.security, "status");
+  const sec = own(view.projection, "security");
+  const established = m.read === "ESTABLISHED";
+  if (established && m.version !== 4) out.push("MANIFEST_VERSION_UNSUPPORTED");
+  if ((established && (m.security === "NONE" || m.security === "ABSENT")) || check === "ABSENT") {
+    out.push("SECURITY_ABSENT");
+  }
+  const recognisedVersion = get(view.projection, "result", "manifestVersion");
+  const integrity =
+    !established ||
+    m.security === "INVALID" ||
+    status === "INTEGRITY_FAILED" ||
+    codes.some((c) => INTEGRITY_CODE.test(c)) ||
+    own(sec, "role") === "INVALID" ||
+    own(sec, "integrity") === "FAILED" ||
+    (isSafeInt(recognisedVersion) && recognisedVersion !== m.version);
+  const missing = codes.some((c) => MISSING_CODE.test(c)) || check === "SOURCE_MISSING";
+  const recorded = own(sec, "recordedManifestSha256");
+  const read = own(sec, "readManifestSha256");
+  const binding =
+    codes.some((c) => BINDING_CODE.test(c)) ||
+    (typeof recorded === "string" && typeof read === "string" && recorded !== read);
+  const securityFailed = check === "FAILED";
+  if (integrity) out.push("EVIDENCE_INTEGRITY_FAILED");
+  if (missing) out.push("EVIDENCE_MISSING");
+  if (binding) out.push("EVIDENCE_BINDING_MISMATCH");
+  if (securityFailed) out.push("SECURITY_CHECK_FAILED");
+  // Fail-closed: a source or role code no family above names (for example
+  // `ROLE_REPLAY_MISMATCH:*`), or `SOURCE_FAILED` with no named cause, still refuses.
+  const fired = integrity || missing || binding || securityFailed;
+  const sourceOrRoleCode = codes.some((c) => c.startsWith("SOURCE_") || c.startsWith("ROLE_"));
+  if (
+    !isRecord(input.verification) ||
+    typeof status !== "string" ||
+    !S1_KNOWN_STATUSES.has(status) ||
+    !view.codesValid ||
+    ((status === "SOURCE_FAILED" || sourceOrRoleCode) && !fired)
+  ) {
+    out.push("EVIDENCE_NOT_VERIFIED");
+  }
+  if (!EXECUTION_CONTEXTS.has(input.conversion.executionContext)) out.push("PAPER_ONLY");
+  return out;
+}
+
+const Q_PROVENANCE_LABELS = Object.freeze({
+  eligibilityBasis: "VERIFIED_AFTER_CAPTURE",
+  answerAtDecisionTime: "NOT_AVAILABLE",
+  decisionTimeProvenanceEstablishedAfterSealing: false,
+});
+
+/** §3.8.1 S2 Qualification. */
+function checkQualification(view: HandoffView): string[] {
+  const out: string[] = [];
+  const { q, gate11 } = view;
+  const qualified = own(q, "status") === "QUALIFIED";
+  const reasons = strings(own(q, "reasons"));
+  if (
+    own(q, "kind") !== "CPMM_COMBINED_PAPER_QUALIFICATION" ||
+    !qualified ||
+    reasons === null ||
+    reasons.length > 0
+  ) {
+    out.push("QUALIFICATION_STATUS");
+  }
+  const gate11Present = gate11 !== undefined && gate11 !== null;
+  if (qualified !== gate11Present) out.push("CONTRADICTED_GATE11_INPUTS");
+  const paperFlowFlags = get(view.recomputed, "paperFlow", "nonCertifications");
+  if (
+    (isRecord(q) && !sameFlat(own(q, "flags"), CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS)) ||
+    (gate11Present &&
+      (own(gate11, "thresholdsApplied") !== false ||
+        own(gate11, "strategyGateAdmitted") !== false)) ||
+    (paperFlowFlags !== undefined &&
+      paperFlowFlags !== null &&
+      !sameFlat(paperFlowFlags, CPMM_PAPER_FLOW_NON_CERTIFICATIONS))
+  ) {
+    out.push("CONTRADICTED_FLAGS");
+  }
+  if (
+    (isRecord(q) && !sameFlat(own(q, "provenance"), Q_PROVENANCE_LABELS)) ||
+    (gate11Present &&
+      (own(gate11, "source") !== "RECOMPUTED_FROM_SEALED_EVIDENCE_AT_D" ||
+        own(gate11, "bundlerProvenance") !== "PROVIDER_REPORTED_UNVERIFIED" ||
+        own(gate11, "bundlerMetric") !== "INITIAL_LAUNCH_ALLOCATION_PROXY" ||
+        own(gate11, "requireVerifiedHolders") !== true))
+  ) {
+    out.push("PROVENANCE_MISMATCH");
+  }
+  return out;
+}
+
+/** H2: the evidence-age limit from the verified cutoff retrieval to `D`. */
+export const CPMM_HANDOFF_MAX_CUTOFF_AGE_MS = 15_000;
+/** H5, §2: `W` is exactly sixty seconds. */
+export const CPMM_HANDOFF_WINDOW_MS = 60_000;
+
+/** §3.8.1 S3 Identity and time. */
+function checkIdentityAndTime(input: CpmmPaperEvidenceHandoffInput, view: HandoffView): string[] {
+  const out: string[] = [];
+  const { target, decisionTimeMs: D, gate11 } = view;
+  const plan = get(view.projection, "security", "plan");
+  const planTarget = targetOf(own(plan, "target"));
+  const candidate = input.conversion.candidate;
+  if (
+    target === null ||
+    planTarget === null ||
+    planTarget.poolAddress !== target.poolAddress ||
+    planTarget.candidateMint !== target.candidateMint ||
+    candidate === null ||
+    candidate.poolId !== target.poolAddress ||
+    candidate.mintAddress !== target.candidateMint
+  ) {
+    out.push("IDENTITY_MISMATCH");
+  }
+  if (
+    target === null ||
+    D === null ||
+    own(gate11, "candidateMint") !== target.candidateMint ||
+    own(gate11, "decisionTimeMs") !== D
+  ) {
+    out.push("GATE11_BINDING_MISMATCH");
+  }
+  const retrievedAtMs = get(view.projection, "result", "enumeration", "cutoff", "retrievedAtMs");
+  if (
+    D === null ||
+    !isSafeInt(retrievedAtMs) ||
+    D - retrievedAtMs < 0 ||
+    D - retrievedAtMs > CPMM_HANDOFF_MAX_CUTOFF_AGE_MS
+  ) {
+    out.push("STALE_AT_D");
+  }
+  if (
+    D === null ||
+    input.conversion.conversionTimeMs !== D ||
+    own(plan, "decisionTimeMs") !== D ||
+    own(view.recomputed, "decisionTimeMs") !== D
+  ) {
+    out.push("NOT_AS_OF_D");
+  }
+  return out;
+}
+
+/** The §2 flow fields as S4 reads them; `undefined` marks a missing value. */
+interface FlowFields {
+  readonly "window.startMs"?: number | undefined;
+  readonly "window.endMs"?: number | undefined;
+  readonly epoch?: number | undefined;
+  readonly buys?: number | undefined;
+  readonly sells?: number | undefined;
+  readonly flowRatio?: number | undefined;
+  readonly unit?: string | undefined;
+  readonly outcome?: string | undefined;
+  readonly paperOnlyFlowEligible?: boolean | undefined;
+  readonly paperFlowEligibleAsOfDecision?: boolean | undefined;
+  readonly qualificationReason?: string | undefined;
+  readonly providerAssumptions?: readonly string[] | undefined;
+  readonly uncertainties?: readonly string[] | undefined;
+}
+
+function flowFieldsOf(view: HandoffView): FlowFields {
+  const counts = own(view.recomputed, "counts");
+  const flow = own(view.recomputed, "paperFlow");
+  const pf = own(flow, "paperFlow");
+  const result = own(view.projection, "result");
+  const pick = <T>(v: unknown, ok: (x: unknown) => x is T): T | undefined =>
+    ok(v) ? v : undefined;
+  const isBool = (x: unknown): x is boolean => typeof x === "boolean";
+  const isString = (x: unknown): x is string => typeof x === "string";
+  const isRatio = (x: unknown): x is number => isFiniteNumber(x) && x >= 0;
+  const list = (v: unknown) => strings(v) ?? undefined;
+  return {
+    "window.startMs": pick(own(pf, "windowStartMs"), isSafeInt),
+    "window.endMs": pick(own(pf, "windowEndMs"), isSafeInt),
+    epoch: pick(own(pf, "validatedEpoch"), isCount),
+    buys: pick(own(counts, "buys"), isCount),
+    sells: pick(own(counts, "sells"), isCount),
+    flowRatio: pick(own(counts, "flowRatio"), isRatio),
+    unit: pick(own(counts, "unit"), isString),
+    outcome: pick(own(result, "outcome"), isString),
+    paperOnlyFlowEligible: pick(own(result, "paperOnlyFlowEligible"), isBool),
+    paperFlowEligibleAsOfDecision: pick(own(result, "paperFlowEligibleAsOfDecision"), isBool),
+    qualificationReason: pick(own(pf, "reason"), isText),
+    providerAssumptions: list(own(flow, "providerAssumptions")),
+    uncertainties: list(own(flow, "unresolvedUncertainties")),
+  };
+}
+
+/** §3.8.1 S4 Flow. */
+function checkFlow(view: HandoffView): string[] {
+  const out: string[] = [];
+  const f = flowFieldsOf(view);
+  for (const [field, code] of CPMM_HANDOFF_FLOW_FIELD_CODES) {
+    if (f[field] === undefined) out.push(code);
+  }
+  const start = f["window.startMs"];
+  const end = f["window.endMs"];
+  const flow = own(view.recomputed, "paperFlow");
+  if (
+    (start !== undefined && end !== undefined && end - start !== CPMM_HANDOFF_WINDOW_MS) ||
+    get(flow, "paperFlow", "decisionTimeMs") !== view.decisionTimeMs
+  ) {
+    out.push("FLOW_WINDOW_MISMATCH");
+  }
+  if (
+    (f.outcome !== undefined && f.outcome !== "DECIDED_PAPER_FLOW_ELIGIBLE") ||
+    (isRecord(flow) && own(flow, "status") !== "PAPER_FLOW_ELIGIBLE") ||
+    f.paperOnlyFlowEligible === false ||
+    f.paperFlowEligibleAsOfDecision === false ||
+    (f.unit !== undefined && f.unit !== "SWAP_EVENTS")
+  ) {
+    out.push("CONTRADICTED_FLOW_OUTCOME");
+  }
+  if (f.buys !== undefined && f.sells !== undefined && f.buys + f.sells === 0) {
+    out.push("CONTRADICTED_EMPTY_WINDOW");
+  }
+  if (
+    f.buys !== undefined &&
+    f.sells !== undefined &&
+    f.flowRatio !== undefined &&
+    f.flowRatio !== cpmmPaperFlowRatio(f.buys, f.sells)
+  ) {
+    out.push("FLOW_RATIO_MISMATCH");
+  }
+  return out;
+}
+
+/** The §2 and §3.2 security values as S5 reads them; `undefined` marks a missing value. */
+interface SecurityFields {
+  readonly mintAuthorityDisabled?: true | undefined;
+  readonly freezeAuthorityDisabled?: true | undefined;
+  readonly splTokenProgram?: true | undefined;
+  readonly rugScore?: number | undefined;
+  readonly hasDangerRisk?: boolean | undefined;
+  readonly top10HolderPct?: number | undefined;
+  readonly holdersCount?: number | undefined;
+  readonly bundlerPct?: number | undefined;
+}
+
+function securityFieldsOf(view: HandoffView): SecurityFields {
+  const parts = get(view.projection, "security", "scoped", "parts");
+  const passes = (name: string): true | undefined =>
+    get(parts, name, "ok") === true && get(parts, name, "basis") === "FULL" ? true : undefined;
+  const g = view.gate11;
+  const num = (k: string) => {
+    const v = own(g, k);
+    return isFiniteNumber(v) ? v : undefined;
+  };
+  const holders = own(g, "holdersCount");
+  const danger = own(g, "hasDangerRisk");
+  return {
+    mintAuthorityDisabled: passes("MINT_AUTHORITY"),
+    freezeAuthorityDisabled: passes("FREEZE_AUTHORITY"),
+    splTokenProgram: passes("TOKEN_PROGRAM"),
+    rugScore: num("rugScore"),
+    hasDangerRisk: typeof danger === "boolean" ? danger : undefined,
+    top10HolderPct: num("top10HolderPct"),
+    holdersCount: isSafeInt(holders) ? holders : undefined,
+    bundlerPct: num("bundlerPct"),
+  };
+}
+
+const inUnitInterval = (v: number) => v >= 0 && v <= 1;
+
+/** §3.8.1 S5 Security values. */
+function checkSecurityValues(view: HandoffView): string[] {
+  const out: string[] = [];
+  const s = securityFieldsOf(view);
+  for (const [field, code] of CPMM_HANDOFF_SECURITY_FIELD_CODES) {
+    if (s[field] === undefined) out.push(code);
+  }
+  if (
+    (s.rugScore !== undefined && s.rugScore < 0) ||
+    (s.holdersCount !== undefined && s.holdersCount < 0) ||
+    (s.top10HolderPct !== undefined && !inUnitInterval(s.top10HolderPct)) ||
+    (s.bundlerPct !== undefined && !inUnitInterval(s.bundlerPct))
+  ) {
+    out.push("UNIT_OUT_OF_RANGE");
+  }
+  return out;
+}
+
+/** S6 before the LP path is supplied (slice D): no P1 read, so no binding. */
+function checkLp(): string[] {
+  return ["LP_BINDING_MISMATCH"];
+}
+
+/**
+ * S7 with no market evidence (slice E adds the MB rules for supplied evidence): a real bundle has
+ * no admitted market source while D2 is undecided (MB1), and every gate input is missing (MB8).
+ * The one-hour change is listed too: the established branch cannot be shown not to apply.
+ */
+function checkMarket(input: CpmmPaperEvidenceHandoffInput): string[] {
+  const out: string[] = input.evidenceOrigin === "SYNTHETIC" ? [] : ["MARKET_SOURCE_UNDECIDED"];
+  for (const f of CPMM_HANDOFF_MARKET_FIELDS) if (f.code !== null) out.push(f.code);
+  return out;
+}
+
+export interface CpmmPaperEvidenceHandoffReport {
+  readonly kind: typeof CPMM_PAPER_EVIDENCE_HANDOFF_REPORT_KIND;
+  readonly version: 1;
+  readonly binding: {
+    /** True only when S1 passed. */
+    readonly verified: boolean;
+    readonly evidenceOrigin: CpmmHandoffEvidenceOrigin;
+    readonly runId: string | null;
+    readonly resultManifestSha256: string | null;
+    readonly securityManifestSha256: string | null;
+    readonly target: { readonly poolAddress: string; readonly candidateMint: string } | null;
+    readonly decisionTimeMs: number | null;
+    readonly manifest: { readonly read: CpmmHandoffManifestRead; readonly version: number | null };
+    /** What the result verifier reported, copied: the facts S1 was decided on. */
+    readonly verifier: {
+      readonly status: string | null;
+      readonly codes: readonly string[];
+      readonly securityCheck: string | null;
+      readonly securityFindings: readonly string[];
+    };
+  };
+  readonly outcome: CpmmHandoffOutcome;
+  readonly flags: typeof CPMM_HANDOFF_FLAGS;
+  readonly limitations: readonly string[];
+}
+
+/**
+ * §3.8: checks one bundle's verified outputs in the fixed stage order and writes its report.
+ * Pure and deterministic: the same input gives a byte-identical canonical text (HQ17).
+ */
+export function buildCpmmPaperEvidenceHandoffReport(
+  input: CpmmPaperEvidenceHandoffInput,
+): CpmmPaperEvidenceHandoffReport {
+  const view = viewOf(input);
+  const outcome = runCpmmHandoffStages({
+    S1: () => checkEvidence(input, view),
+    S2: () => checkQualification(view),
+    S3: () => checkIdentityAndTime(input, view),
+    S4: () => checkFlow(view),
+    S5: () => checkSecurityValues(view),
+    S6: () => checkLp(),
+    S7: () => checkMarket(input),
+  });
+  const resultSha = own(input.verification, "manifestSha256");
+  const securitySha = get(view.projection, "security", "readManifestSha256");
+  const status = view.status;
+  const check = own(view.security, "status");
+  return deepFreeze({
+    kind: CPMM_PAPER_EVIDENCE_HANDOFF_REPORT_KIND,
+    version: 1 as const,
+    binding: {
+      verified: cpmmHandoffStagePassed(outcome, "S1"),
+      evidenceOrigin: input.evidenceOrigin,
+      runId: view.manifest.runId,
+      resultManifestSha256: typeof resultSha === "string" ? resultSha : null,
+      securityManifestSha256: typeof securitySha === "string" ? securitySha : null,
+      target: view.target,
+      decisionTimeMs: view.decisionTimeMs,
+      manifest: { read: view.manifest.read, version: view.manifest.version },
+      verifier: {
+        status: typeof status === "string" ? status : null,
+        codes: [...view.codes],
+        securityCheck: typeof check === "string" ? check : null,
+        securityFindings: strings(own(view.security, "findings")) ?? [],
+      },
+    },
+    outcome,
+    flags: { ...CPMM_HANDOFF_FLAGS },
+    limitations: [...CPMM_HANDOFF_LIMITATIONS],
+  });
+}
