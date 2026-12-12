@@ -8,7 +8,8 @@ import { defineConfig } from "vitest/config";
  * and credential-sanitizer script suites, and the Stage 4a CPMM LP evidence and CPMM paper security
  * context suites, and the shared request-session dispatch deadline guard suite, and the V5 offline
  * foundation's synthetic suites (the request-session V4 baseline and dispatch window, the history
- * retrieval scheduler, bundle and verifier, and the V5 paired harness). No glob widens the selection, no environment file is loaded
+ * retrieval scheduler, bundle and verifier, and the V5 paired harness), and the Step 8 paper evidence
+ * handoff's synthetic suites. No glob widens the selection, no environment file is loaded
  * (envDir: false), and the offline guard refuses external requests and real credential-file reads
  * (loopback only).
  */
@@ -43,6 +44,7 @@ export default defineConfig({
       "src/scripts/cpmm-history-retrieval-evidence.test.ts",
       "src/scripts/cpmm-history-retrieval-verification.test.ts",
       "src/scripts/cpmm-active-window-v5-paired.test.ts",
+      "src/scripts/cpmm-paper-evidence-handoff-core.test.ts",
     ],
     setupFiles: [fileURLToPath(new URL("./vitest-offline-guard.setup.mjs", import.meta.url))],
     environment: "node",

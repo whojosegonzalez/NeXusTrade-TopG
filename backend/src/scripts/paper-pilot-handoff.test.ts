@@ -1285,6 +1285,8 @@ describe("Watched-evidence handoff (offline integration)", () => {
       "backend/src/scripts/cpmm-history-retrieval-verification.ts",
       "backend/src/scripts/cpmm-history-retrieval-verification.test.ts",
       "backend/src/scripts/cpmm-active-window-v5-paired.test.ts",
+      "backend/src/scripts/cpmm-paper-evidence-handoff-core.ts",
+      "backend/src/scripts/cpmm-paper-evidence-handoff-core.test.ts",
     ];
     // The wrapper and its sequence core are pinned (compared with the pinned commit, clean).
     expect(PIN_PATHS).toContain("scripts/paper-pilot-sequence.ps1");

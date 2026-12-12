@@ -225,6 +225,10 @@ export const ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER = Object.freeze([
   "backend/src/scripts/cpmm-history-retrieval-verification.ts",
   "backend/src/scripts/cpmm-history-retrieval-verification.test.ts",
   "backend/src/scripts/cpmm-active-window-v5-paired.test.ts",
+  // The offline Step 8 paper evidence handoff and its synthetic tests (docs/research-planning/
+  // cpmm-step8-evidence-handoff-design.md, revision 9, Option C). Report-only (H6).
+  "backend/src/scripts/cpmm-paper-evidence-handoff-core.ts",
+  "backend/src/scripts/cpmm-paper-evidence-handoff-core.test.ts",
 ]);
 
 export interface ReviewedTreeEntry {
