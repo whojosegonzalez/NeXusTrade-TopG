@@ -14,7 +14,10 @@ import {
   CPMM_PAPER_FLOW_NON_CERTIFICATIONS,
   CPMM_PAPER_FLOW_UNCERTAINTIES,
 } from "./cpmm-paper-flow-policy.js";
-import type { CpmmPaperEvidenceHandoffInput } from "./cpmm-paper-evidence-handoff-core.js";
+import type {
+  CpmmHandoffLpBinding,
+  CpmmPaperEvidenceHandoffInput,
+} from "./cpmm-paper-evidence-handoff-core.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type Doc = Record<string, any>;
@@ -110,6 +113,96 @@ export function sqGate11Inputs(): Doc {
   };
 }
 
+/** HL1: `SQ`'s LP facts (`9,500` bps holder burn). */
+export function sqLpFacts(): Doc {
+  return {
+    poolLpSupply: "1000000100",
+    lpMintSupply: "50000000",
+    initialUnmintedLp: "100",
+    issued: "1000000000",
+    burned: "950000000",
+    lpMintDecimals: 9,
+    lpMintAuthority: "SqLpAuth11111111111111111111111111111111111",
+    lpMintFreezeAuthority: null,
+  };
+}
+
+const component = () => ({ status: "REPRODUCED", basis: "FULL", findings: [], limitedFields: [] });
+const scopedPart = (status: string, okKey: string) => ({
+  status,
+  code: null,
+  basis: "FULL",
+  [okKey]: true,
+});
+
+/**
+ * §3.3 P1 for `SQ`: what `verifyCpmmSecurityEvidenceForBinding` returns for its security bundle,
+ * the parts S6 reads (manifest, integrity, recomputation and scoped result).
+ */
+export function sqLpBinding(): Doc {
+  return {
+    manifestSha256: SQ.SECURITY_MANIFEST_SHA256,
+    verification: {
+      integrity: { status: "VERIFIED", problems: [] },
+      recomputation: {
+        status: "REPRODUCED",
+        findings: [],
+        components: {
+          LP_BATCH: component(),
+          MINT_ACCOUNT: component(),
+          RUGCHECK: component(),
+          BUNDLER: component(),
+        },
+        recomputed: {
+          status: "SQ_SYNTHETIC",
+          target: { poolAddress: SQ.P, candidateMint: SQ.M },
+          decisionTimeMs: SQ.D,
+          minimumContextSlot: SQ.CUTOFF_SLOT,
+          lp: {
+            status: "QUALIFIED",
+            code: null,
+            satisfied: true,
+            bindingCodes: [],
+            facts: sqLpFacts(),
+            provenance: {
+              contextSlot: SQ.LP_CONTEXT_SLOT,
+              requestId: 1,
+              dispatchedAtMs: SQ.D - 3_000,
+              completedAtMs: SQ.D - 2_900,
+              retrievalAgeMs: 2_900,
+              httpStatus: 200,
+            },
+          },
+        },
+      },
+      scoped: {
+        status: "ESTABLISHED",
+        reasons: [],
+        scope: "SQ_SYNTHETIC_SCOPE",
+        lp: scopedPart("QUALIFIED", "satisfied"),
+        mintAuthority: scopedPart("DISABLED", "passed"),
+        freezeAuthority: scopedPart("DISABLED", "passed"),
+        tokenProgram: scopedPart("SPL_TOKEN", "passed"),
+        slots: {
+          lpContextSlot: SQ.LP_CONTEXT_SLOT,
+          mintContextSlot: SQ.MINT_CONTEXT_SLOT,
+          slotCoherence: "NOT_CLAIMED",
+        },
+        lpAndAuthoritiesSatisfied: true,
+        rugCheckRequirement: "REQUIRED",
+        bundlerRequirement: "REQUIRED",
+        securityRequirementsComplete: true,
+        outstanding: [],
+        rugCheck: scopedPart("AVAILABLE", "available"),
+        bundler: scopedPart("AVAILABLE", "available"),
+        requirementCodes: [],
+      },
+      sealedClaims: null,
+      manifestSha256: SQ.SECURITY_MANIFEST_SHA256,
+    },
+  };
+}
+
 /** The Q projection of `SQ` (version 4, QUALIFIED; LP `9,500` bps, authorities disabled). */
 function sqProjection(manifestSha256: string): Doc {
   return {
@@ -177,6 +270,7 @@ export interface SqDraft {
   evidenceOrigin: CpmmPaperEvidenceHandoffInput["evidenceOrigin"];
   resultManifestText: string | null;
   verification: Doc | null;
+  lpBinding: Doc | null;
   conversion: {
     executionContext: string;
     conversionTimeMs: number | null;
@@ -227,6 +321,7 @@ export function sq(): SqDraft {
         flags: { ...CPMM_ACTIVE_WINDOW_NON_CERTIFICATIONS },
       },
     },
+    lpBinding: sqLpBinding(),
     conversion: {
       executionContext: "PAPER_SIMULATION",
       conversionTimeMs: SQ.D,
@@ -304,6 +399,7 @@ export function legacyVersion(version: 1 | 2): SqDraft {
   v.recomputed = null;
   v.security = null;
   v.qualification = null;
+  draft.lpBinding = null;
   return draft;
 }
 
@@ -311,4 +407,5 @@ export function legacyVersion(version: 1 | 2): SqDraft {
 export const asInput = (draft: SqDraft): CpmmPaperEvidenceHandoffInput => ({
   ...draft,
   verification: draft.verification as unknown as CpmmActiveWindowResultSecurityVerification | null,
+  lpBinding: draft.lpBinding as unknown as CpmmHandoffLpBinding | null,
 });

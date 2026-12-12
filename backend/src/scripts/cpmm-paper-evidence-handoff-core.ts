@@ -19,6 +19,7 @@ import {
   CPMM_PAPER_FLOW_NON_CERTIFICATIONS,
   cpmmPaperFlowRatio,
 } from "./cpmm-paper-flow-policy.js";
+import type { CpmmSecurityVerification } from "./cpmm-security-evidence.js";
 
 /** §3.8: the report kind and version. */
 export const CPMM_PAPER_EVIDENCE_HANDOFF_REPORT_KIND =
@@ -310,7 +311,18 @@ export interface CpmmPaperEvidenceHandoffInput {
   readonly resultManifestText: string | null;
   /** `verifyCpmmActiveWindowResultWithSecurity`'s result, as returned; `null` when it was not run. */
   readonly verification: CpmmActiveWindowResultSecurityVerification | null;
+  /**
+   * §3.3 P1: `verifyCpmmSecurityEvidenceForBinding` read on the security directory the result
+   * verification used; `null` when it was not read.
+   */
+  readonly lpBinding: CpmmHandoffLpBinding | null;
   readonly conversion: CpmmHandoffConversion;
+}
+
+/** §3.3 P1: the parts of `verifyCpmmSecurityEvidenceForBinding`'s result S6 reads. */
+export interface CpmmHandoffLpBinding {
+  readonly manifestSha256: string | null;
+  readonly verification: CpmmSecurityVerification;
 }
 
 export type CpmmHandoffManifestRead = "ESTABLISHED" | "UNREADABLE" | "DIGEST_MISMATCH" | "INVALID";
@@ -745,9 +757,162 @@ function checkSecurityValues(view: HandoffView): string[] {
   return out;
 }
 
-/** S6 before the LP path is supplied (slice D): no P1 read, so no binding. */
-function checkLp(): string[] {
-  return ["LP_BINDING_MISMATCH"];
+/** §3.3 P1: the handed-over LP amounts, exact, from the same verified security bundle. */
+export interface CpmmHandoffLpAmounts {
+  readonly poolLpSupply: string;
+  readonly lpMintSupply: string;
+  readonly initialUnmintedLp: string;
+  readonly issued: string;
+  readonly burned: string;
+  /** `floor(10000 * burned / issued)`, exact. */
+  readonly bps: number;
+  /** `bps / 100`; `lpBurnPctText` is the same value with two decimals. */
+  readonly lpBurnPct: number;
+  readonly lpBurnPctText: string;
+  readonly metricProvenance: "SEALED_LP_BATCH_AT_D";
+}
+
+interface LpPath {
+  readonly codes: readonly string[];
+  readonly amounts: CpmmHandoffLpAmounts | null;
+}
+
+const CANONICAL_DECIMAL = /^(0|[1-9]\d*)$/;
+/** §3.3: Raydium CPMM's initial unminted LP. */
+const INITIAL_UNMINTED_LP = 100n;
+
+/** The projection's view of a scoped part, as the result verifier builds it. */
+const SCOPED_PARTS: ReadonlyArray<readonly [string, string, string]> = [
+  ["LP", "lp", "satisfied"],
+  ["MINT_AUTHORITY", "mintAuthority", "passed"],
+  ["FREEZE_AUTHORITY", "freezeAuthority", "passed"],
+  ["TOKEN_PROGRAM", "tokenProgram", "passed"],
+  ["RUGCHECK", "rugCheck", "available"],
+  ["BUNDLER", "bundler", "available"],
+];
+const orNull = (v: unknown): unknown => (v === undefined ? null : v);
+const partView = (p: unknown, okKey: string | null) =>
+  isRecord(p)
+    ? {
+        status: orNull(own(p, "status")),
+        code: orNull(own(p, "code")),
+        ok: okKey === null ? orNull(own(p, "ok")) : own(p, okKey) === true,
+        basis: orNull(own(p, "basis")),
+      }
+    : null;
+/** §3.3 rule 6: the fields the bundle's scoped result and the projection's both carry. */
+function scopedFields(scoped: unknown, fromBundle: boolean): string {
+  const slots = own(scoped, fromBundle ? "slots" : "contextSlots");
+  const parts = own(scoped, "parts");
+  const codes = own(scoped, "requirementCodes");
+  return JSON.stringify([
+    orNull(own(scoped, "status")),
+    strings(own(scoped, "reasons")),
+    orNull(own(scoped, "lpAndAuthoritiesSatisfied")),
+    SCOPED_PARTS.map(([name, key, okKey]) =>
+      fromBundle ? partView(own(scoped, key), okKey) : partView(own(parts, name), null),
+    ),
+    orNull(own(slots, fromBundle ? "lpContextSlot" : "lp")),
+    orNull(own(slots, fromBundle ? "mintContextSlot" : "mint")),
+    orNull(own(scoped, "securityRequirementsComplete")),
+    codes === undefined || codes === null ? null : strings(codes),
+  ]);
+}
+
+/** §3.3 exact re-check, `BigInt` only; `null` when any rule fails. */
+function lpAmountsOf(facts: unknown, satisfied: boolean): CpmmHandoffLpAmounts | null {
+  const text = (k: string): string | null => {
+    const v = own(facts, k);
+    return typeof v === "string" && CANONICAL_DECIMAL.test(v) ? v : null;
+  };
+  const poolLpSupply = text("poolLpSupply");
+  const lpMintSupply = text("lpMintSupply");
+  const initialUnmintedLp = text("initialUnmintedLp");
+  const issued = text("issued");
+  const burned = text("burned");
+  if (
+    poolLpSupply === null ||
+    lpMintSupply === null ||
+    initialUnmintedLp === null ||
+    issued === null ||
+    burned === null ||
+    BigInt(initialUnmintedLp) !== INITIAL_UNMINTED_LP
+  ) {
+    return null;
+  }
+  const i = BigInt(poolLpSupply) - BigInt(initialUnmintedLp);
+  const b = i - BigInt(lpMintSupply);
+  if (BigInt(issued) !== i || BigInt(burned) !== b || i <= 0n) return null;
+  if (100n * b >= 90n * i !== satisfied) return null;
+  const bps = (10_000n * b) / i;
+  return {
+    poolLpSupply,
+    lpMintSupply,
+    initialUnmintedLp,
+    issued,
+    burned,
+    bps: Number(bps),
+    lpBurnPct: Number(bps) / 100,
+    lpBurnPctText: `${bps / 100n}.${(bps % 100n).toString().padStart(2, "0")}`,
+    metricProvenance: "SEALED_LP_BATCH_AT_D",
+  };
+}
+
+/** §3.8.1 S6 LP: the §3.3 P1 read bound to the same bundle (rules 1–6), then the exact re-check. */
+function lpPathOf(input: CpmmPaperEvidenceHandoffInput, view: HandoffView): LpPath {
+  const mismatch: LpPath = { codes: ["LP_BINDING_MISMATCH"], amounts: null };
+  const bound: unknown = input.lpBinding;
+  if (!isRecord(bound)) return mismatch;
+  const v = own(bound, "verification");
+  const sec = own(view.projection, "security");
+  const scoped = own(sec, "scoped");
+  const lpPart = get(scoped, "parts", "LP");
+  const claim = get(v, "recomputation", "recomputed");
+  const lp = own(claim, "lp");
+  const facts = own(lp, "facts");
+  const satisfied = own(lp, "satisfied");
+  const boundSha = own(bound, "manifestSha256");
+  const component = get(v, "recomputation", "components", "LP_BATCH");
+  const target = view.target;
+  const D = view.decisionTimeMs;
+  const cutoffSlot = get(view.projection, "result", "enumeration", "cutoff", "slot");
+  const lpSlot = get(scoped, "contextSlots", "lp");
+  const rules = [
+    // 1. The same manifest as the one the result verification read and the result recorded.
+    isText(boundSha) &&
+      boundSha === own(sec, "readManifestSha256") &&
+      boundSha === own(sec, "recordedManifestSha256"),
+    // 2. Integrity.
+    get(v, "integrity", "status") === "VERIFIED",
+    // 3. The LP component reproduced on the full basis; the recomputation is not a mismatch.
+    own(component, "status") === "REPRODUCED" &&
+      own(component, "basis") === "FULL" &&
+      get(v, "recomputation", "status") !== "MISMATCH",
+    // 4. Target, D and the slot floor.
+    target !== null &&
+      D !== null &&
+      get(claim, "target", "poolAddress") === target.poolAddress &&
+      get(claim, "target", "candidateMint") === target.candidateMint &&
+      own(claim, "decisionTimeMs") === D &&
+      isSafeInt(cutoffSlot) &&
+      own(claim, "minimumContextSlot") === cutoffSlot,
+    // 5. The LP outcome equals the projection's LP part, on the full basis, at its context slot.
+    isRecord(lpPart) &&
+      typeof satisfied === "boolean" &&
+      own(lp, "status") === own(lpPart, "status") &&
+      orNull(own(lp, "code")) === own(lpPart, "code") &&
+      satisfied === own(lpPart, "ok") &&
+      own(lpPart, "basis") === "FULL" &&
+      isSafeInt(lpSlot) &&
+      get(lp, "provenance", "contextSlot") === lpSlot,
+    // 6. The bundle's scoped result equals the projection's on the fields both carry.
+    isRecord(scoped) && scopedFields(own(v, "scoped"), true) === scopedFields(scoped, false),
+    // The recomputed claim and its LP facts are present.
+    isRecord(claim) && isRecord(facts),
+  ];
+  if (!rules.every(Boolean)) return mismatch;
+  const amounts = lpAmountsOf(facts, satisfied === true);
+  return amounts === null ? { codes: ["LP_ARITHMETIC"], amounts: null } : { codes: [], amounts };
 }
 
 /**
@@ -783,6 +948,12 @@ export interface CpmmPaperEvidenceHandoffReport {
     };
   };
   readonly outcome: CpmmHandoffOutcome;
+  /** Non-null only when S6 ran; `amounts` only when it passed. */
+  readonly lp: {
+    readonly status: CpmmHandoffStageStatus;
+    readonly securityManifestSha256: string | null;
+    readonly amounts: CpmmHandoffLpAmounts | null;
+  } | null;
   readonly flags: typeof CPMM_HANDOFF_FLAGS;
   readonly limitations: readonly string[];
 }
@@ -795,13 +966,15 @@ export function buildCpmmPaperEvidenceHandoffReport(
   input: CpmmPaperEvidenceHandoffInput,
 ): CpmmPaperEvidenceHandoffReport {
   const view = viewOf(input);
+  let lp: LpPath | undefined;
+  const lpPath = (): LpPath => (lp ??= lpPathOf(input, view));
   const outcome = runCpmmHandoffStages({
     S1: () => checkEvidence(input, view),
     S2: () => checkQualification(view),
     S3: () => checkIdentityAndTime(input, view),
     S4: () => checkFlow(view),
     S5: () => checkSecurityValues(view),
-    S6: () => checkLp(),
+    S6: () => lpPath().codes,
     S7: () => checkMarket(input),
   });
   const resultSha = own(input.verification, "manifestSha256");
@@ -828,6 +1001,16 @@ export function buildCpmmPaperEvidenceHandoffReport(
       },
     },
     outcome,
+    lp:
+      lp === undefined
+        ? null
+        : {
+            status: outcome.stages[5]!.status,
+            securityManifestSha256: isText(own(input.lpBinding, "manifestSha256"))
+              ? (own(input.lpBinding, "manifestSha256") as string)
+              : null,
+            amounts: lp.amounts,
+          },
     flags: { ...CPMM_HANDOFF_FLAGS },
     limitations: [...CPMM_HANDOFF_LIMITATIONS],
   });

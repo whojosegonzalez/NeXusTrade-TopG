@@ -413,7 +413,7 @@ const flow = (v: Doc): Doc => v.recomputed.paperFlow;
 const OTHER = "Other111111111111111111111111111111111111";
 
 describe("Step 8 handoff, slice C: HQ1 and the report's binding", () => {
-  it("HQ1 (to S5): SQ passes S1–S5; S6 refuses until the LP path is supplied (slice D)", () => {
+  it("HQ1 (to S6): SQ passes S1–S6; S7 refuses until the market inputs are supplied (slice E)", () => {
     const r = build(sq());
     expect(stageStatuses(r)).toEqual([
       "S1:PASSED",
@@ -421,13 +421,12 @@ describe("Step 8 handoff, slice C: HQ1 and the report's binding", () => {
       "S3:PASSED",
       "S4:PASSED",
       "S5:PASSED",
-      "S6:REFUSED",
-      "S7:NOT_CHECKED",
+      "S6:PASSED",
+      "S7:REFUSED",
     ]);
-    expect(r.outcome.refusal).toEqual({
-      primary: "LP_BINDING_MISMATCH",
-      all: ["LP_BINDING_MISMATCH"],
-    });
+    // Synthetic evidence has no MB1 refusal; every gate input is missing (MB8).
+    const missing = CPMM_HANDOFF_MARKET_FIELDS.flatMap((f) => (f.code === null ? [] : [f.code]));
+    expect(r.outcome.refusal).toEqual({ primary: "MISSING_LIQUIDITY", all: missing });
     const text = sq().resultManifestText!;
     expect(r.binding).toEqual({
       verified: true,
@@ -1084,5 +1083,235 @@ describe("Step 8 handoff, slice C: S5 Security values", () => {
       q(v).gate11Inputs.top10HolderPct = 0.31;
     });
     expect(build(hq3).outcome.stages[4]!.status).toBe("PASSED");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Slice D: S6, the §3.3 P1 LP path (synthetic; HL1–HL7)
+// ---------------------------------------------------------------------------------------------
+
+const lpBound = (d: SqDraft): Doc => d.lpBinding!;
+const lpClaim = (d: SqDraft): Doc => lpBound(d).verification.recomputation.recomputed;
+const lpFacts = (d: SqDraft): Doc => lpClaim(d).lp.facts;
+/** Sets the LP facts and keeps `issued` and `burned` consistent with them. */
+function setLp(d: SqDraft, poolLpSupply: string, lpMintSupply: string): void {
+  const issued = BigInt(poolLpSupply) - 100n;
+  Object.assign(lpFacts(d), {
+    poolLpSupply,
+    lpMintSupply,
+    initialUnmintedLp: "100",
+    issued: issued.toString(),
+    burned: (issued - BigInt(lpMintSupply)).toString(),
+  });
+}
+/** Marks the LP part not satisfied in the claim, the bundle's scoped result and the projection. */
+function markBelowThreshold(d: SqDraft): void {
+  Object.assign(lpClaim(d).lp, { status: "BELOW_THRESHOLD", satisfied: false });
+  Object.assign(lpBound(d).verification.scoped.lp, { status: "BELOW_THRESHOLD", satisfied: false });
+  Object.assign(sec(d.verification!).scoped.parts.LP, { status: "BELOW_THRESHOLD", ok: false });
+}
+const lpEdit = (f: (d: SqDraft) => void): SqDraft => {
+  const d = sq();
+  f(d);
+  return d;
+};
+
+describe("Step 8 handoff, slice D: S6 LP (§3.3)", () => {
+  it("HL1: the amounts are re-checked exactly and handed over unchanged: 9,500 bps, lpBurnPct 95.00", () => {
+    const r = build(sq());
+    expect(r.outcome.stages[5]).toEqual({ stage: "S6", name: "LP", status: "PASSED", codes: [] });
+    expect(r.lp).toEqual({
+      status: "PASSED",
+      securityManifestSha256: SQ.SECURITY_MANIFEST_SHA256,
+      amounts: {
+        poolLpSupply: "1000000100",
+        lpMintSupply: "50000000",
+        initialUnmintedLp: "100",
+        issued: "1000000000",
+        burned: "950000000",
+        bps: 9500,
+        lpBurnPct: 95,
+        lpBurnPctText: "95.00",
+        metricProvenance: "SEALED_LP_BATCH_AT_D",
+      },
+    });
+  });
+
+  it("HL2: no P1 read, or a read of another bundle, gives LP_BINDING_MISMATCH and no amounts", () => {
+    const cases: Array<[string, (d: SqDraft) => void]> = [
+      ["no read", (d) => (d.lpBinding = null)],
+      ["another bundle", (d) => (lpBound(d).manifestSha256 = "0".repeat(64))],
+      ["no digest", (d) => (lpBound(d).manifestSha256 = null)],
+    ];
+    for (const [label, f] of cases) {
+      const d = lpEdit(f);
+      expect(refusal(d, "S6"), label).toEqual(["LP_BINDING_MISMATCH"]);
+      expect(build(d).lp, label).toEqual({
+        status: "REFUSED",
+        securityManifestSha256: d.lpBinding === null ? null : lpBound(d).manifestSha256,
+        amounts: null,
+      });
+    }
+    // A read digest that differs from the recorded one never reaches S6: S1 refuses it.
+    const unrecorded = lpEdit((d) => (sec(d.verification!).readManifestSha256 = "1".repeat(64)));
+    expect(refusal(unrecorded, "S1")).toEqual(["EVIDENCE_BINDING_MISMATCH"]);
+  });
+
+  it("HL3: an LP batch not reproduced on the full basis, a failed integrity, or no recomputed facts gives LP_BINDING_MISMATCH", () => {
+    const cases: Array<[string, (d: SqDraft) => void]> = [
+      [
+        "LIMITED_BY_REDACTION",
+        (d) =>
+          (lpBound(d).verification.recomputation.components.LP_BATCH.status =
+            "LIMITED_BY_REDACTION"),
+      ],
+      [
+        "MISSING_EVIDENCE",
+        (d) =>
+          (lpBound(d).verification.recomputation.components.LP_BATCH.status = "MISSING_EVIDENCE"),
+      ],
+      [
+        "basis METADATA",
+        (d) => (lpBound(d).verification.recomputation.components.LP_BATCH.basis = "METADATA"),
+      ],
+      [
+        "recomputation MISMATCH",
+        (d) => (lpBound(d).verification.recomputation.status = "MISMATCH"),
+      ],
+      ["integrity FAILED", (d) => (lpBound(d).verification.integrity.status = "FAILED")],
+      ["no claim", (d) => (lpBound(d).verification.recomputation.recomputed = null)],
+      ["no facts", (d) => (lpClaim(d).lp.facts = null)],
+      ["no components", (d) => (lpBound(d).verification.recomputation.components = null)],
+    ];
+    for (const [label, f] of cases) {
+      const d = lpEdit(f);
+      expect(refusal(d, "S6"), label).toEqual(["LP_BINDING_MISMATCH"]);
+      expect(build(d).lp!.amounts, label).toBeNull();
+    }
+  });
+
+  it("HL4: another D, target, slot floor, LP outcome or LP context slot gives LP_BINDING_MISMATCH", () => {
+    const cases: Array<[string, (d: SqDraft) => void]> = [
+      ["claim D", (d) => (lpClaim(d).decisionTimeMs = SQ.D - 1)],
+      ["claim pool", (d) => (lpClaim(d).target.poolAddress = OTHER)],
+      ["claim mint", (d) => (lpClaim(d).target.candidateMint = OTHER)],
+      ["slot floor", (d) => (lpClaim(d).minimumContextSlot = SQ.CUTOFF_SLOT + 1)],
+      ["LP context slot", (d) => (lpClaim(d).lp.provenance.contextSlot = SQ.LP_CONTEXT_SLOT + 1)],
+      ["no provenance", (d) => (lpClaim(d).lp.provenance = null)],
+      ["LP status", (d) => (lpClaim(d).lp.status = "BELOW_THRESHOLD")],
+      ["LP code", (d) => (lpClaim(d).lp.code = "LP_CODE")],
+      ["LP satisfied", (d) => (lpClaim(d).lp.satisfied = false)],
+      ["projection LP basis", (d) => (sec(d.verification!).scoped.parts.LP.basis = "METADATA")],
+      ["projection LP slot", (d) => (sec(d.verification!).scoped.contextSlots.lp = null)],
+    ];
+    for (const [label, f] of cases) {
+      expect(refusal(lpEdit(f), "S6"), label).toEqual(["LP_BINDING_MISMATCH"]);
+    }
+  });
+
+  it("rule 6: the bundle's scoped result differing from the projection's on a shared field gives LP_BINDING_MISMATCH", () => {
+    const cases: Array<[string, (s: Doc) => void]> = [
+      ["status", (s) => (s.status = "NOT_ESTABLISHED")],
+      ["reasons", (s) => (s.reasons = ["SQ_REASON"])],
+      ["lpAndAuthoritiesSatisfied", (s) => (s.lpAndAuthoritiesSatisfied = false)],
+      ["mint authority passed", (s) => (s.mintAuthority.passed = false)],
+      ["token program status", (s) => (s.tokenProgram.status = "TOKEN_2022")],
+      ["bundler part", (s) => (s.bundler = null)],
+      ["mint slot", (s) => (s.slots.mintContextSlot = SQ.MINT_CONTEXT_SLOT + 1)],
+      ["requirements", (s) => (s.securityRequirementsComplete = false)],
+      ["requirement codes", (s) => (s.requirementCodes = ["SQ_CODE"])],
+    ];
+    for (const [label, f] of cases) {
+      const d = lpEdit((d) => f(lpBound(d).verification.scoped));
+      expect(refusal(d, "S6"), label).toEqual(["LP_BINDING_MISMATCH"]);
+    }
+  });
+
+  it("HL5: inconsistent or non-canonical amounts, an issued supply of 0, or another initial unminted LP gives LP_ARITHMETIC", () => {
+    const cases: Array<[string, (f: Doc) => void]> = [
+      ["burned inconsistent", (f) => (f.burned = "950000001")],
+      ["issued inconsistent", (f) => (f.issued = "999999999")],
+      ["leading zero", (f) => (f.lpMintSupply = "050000000")],
+      ["exponent", (f) => (f.poolLpSupply = "1e9")],
+      ["negative", (f) => (f.burned = "-5")],
+      ["number, not text", (f) => (f.issued = 1_000_000_000)],
+      ["issued null", (f) => (f.issued = null)],
+      ["initial unminted LP", (f) => (f.initialUnmintedLp = "101")],
+    ];
+    for (const [label, f] of cases) {
+      expect(
+        refusal(
+          lpEdit((d) => f(lpFacts(d))),
+          "S6",
+        ),
+        label,
+      ).toEqual(["LP_ARITHMETIC"]);
+    }
+    const zero = lpEdit((d) => setLp(d, "100", "0"));
+    expect(refusal(zero, "S6")).toEqual(["LP_ARITHMETIC"]);
+    // A mint supply above the issued supply gives a negative burn, which is not canonical.
+    const negative = lpEdit((d) => {
+      setLp(d, "1000000100", "1000000001");
+      lpFacts(d).burned = "-1";
+    });
+    expect(refusal(negative, "S6")).toEqual(["LP_ARITHMETIC"]);
+  });
+
+  it("HL6: the 90% rule disagreeing with `satisfied`, either way, gives LP_ARITHMETIC; the boundary agrees", () => {
+    // satisfied: true with 89.99999990% burned.
+    const below = lpEdit((d) => setLp(d, "1000000100", "100000001"));
+    expect(refusal(below, "S6")).toEqual(["LP_ARITHMETIC"]);
+    // satisfied: false with 95% burned.
+    const reverse = lpEdit(markBelowThreshold);
+    expect(refusal(reverse, "S6")).toEqual(["LP_ARITHMETIC"]);
+    // Exactly 90%: satisfied, 9,000 bps.
+    const at = build(lpEdit((d) => setLp(d, "1000000100", "100000000")));
+    expect(at.outcome.stages[5]!.status).toBe("PASSED");
+    expect(at.lp!.amounts).toMatchObject({ bps: 9000, lpBurnPct: 90, lpBurnPctText: "90.00" });
+    // Just below 90% and not satisfied: agrees, 8,999 bps.
+    const under = build(
+      lpEdit((d) => {
+        setLp(d, "1000000100", "100000001");
+        markBelowThreshold(d);
+      }),
+    );
+    expect(under.outcome.stages[5]!.status).toBe("PASSED");
+    expect(under.lp!.amounts).toMatchObject({
+      bps: 8999,
+      lpBurnPct: 89.99,
+      lpBurnPctText: "89.99",
+    });
+  });
+
+  it("HL7: amounts above 2^53 are exact BigInt results, handed over as the same strings", () => {
+    const d = lpEdit((d) => setLp(d, "18446744073709551615", "1844674407370955151"));
+    const r = build(d);
+    expect(r.outcome.stages[5]!.status).toBe("PASSED");
+    expect(r.lp!.amounts).toEqual({
+      poolLpSupply: "18446744073709551615",
+      lpMintSupply: "1844674407370955151",
+      initialUnmintedLp: "100",
+      issued: "18446744073709551515",
+      burned: "16602069666338596364",
+      bps: 9000,
+      lpBurnPct: 90,
+      lpBurnPctText: "90.00",
+      metricProvenance: "SEALED_LP_BATCH_AT_D",
+    });
+    // The same amounts as floats would have rounded: the strings are not rebuilt from numbers.
+    expect(String(Number("18446744073709551515"))).not.toBe("18446744073709551515");
+    // A burn off by one unit above 2^53 is still caught.
+    const off = lpEdit((d) => {
+      setLp(d, "18446744073709551615", "1844674407370955151");
+      lpFacts(d).burned = "16602069666338596365";
+    });
+    expect(refusal(off, "S6")).toEqual(["LP_ARITHMETIC"]);
+  });
+
+  it("S6 not checked: the report has no LP section", () => {
+    const d = sq();
+    d.conversion.executionContext = "PRODUCTION";
+    expect(build(d).lp).toBeNull();
+    expect(build(aw05CredentialFree()).lp).toBeNull();
   });
 });
