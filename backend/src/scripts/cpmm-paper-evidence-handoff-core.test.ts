@@ -137,7 +137,7 @@ describe("Step 8 handoff core: the stage table (§3.8, §3.8.1)", () => {
         "MISSING_BUNDLER_PCT",
         "UNIT_OUT_OF_RANGE",
       ],
-      S6: ["LP_BINDING_MISMATCH", "LP_ARITHMETIC"],
+      S6: ["LP_BINDING_MISMATCH", "LP_ARITHMETIC", "LP_BELOW_THRESHOLD"],
       S7: [
         "MARKET_SOURCE_UNDECIDED",
         "MARKET_IDENTITY_MISMATCH",
@@ -1271,7 +1271,7 @@ describe("Step 8 handoff, slice D: S6 LP (§3.3)", () => {
     expect(refusal(negative, "S6")).toEqual(["LP_ARITHMETIC"]);
   });
 
-  it("HL6: the 90% rule disagreeing with `satisfied`, either way, gives LP_ARITHMETIC; the boundary agrees", () => {
+  it("HL6: the 90% rule disagreeing with `satisfied`, either way, gives LP_ARITHMETIC; agreeing below 90% gives LP_BELOW_THRESHOLD", () => {
     // satisfied: true with 89.99999990% burned.
     const below = lpEdit((d) => setLp(d, "1000000100", "100000001"));
     expect(refusal(below, "S6")).toEqual(["LP_ARITHMETIC"]);
@@ -1282,14 +1282,17 @@ describe("Step 8 handoff, slice D: S6 LP (§3.3)", () => {
     const at = build(lpEdit((d) => setLp(d, "1000000100", "100000000")));
     expect(at.outcome.stages[5]!.status).toBe("PASSED");
     expect(at.lp!.amounts).toMatchObject({ bps: 9000, lpBurnPct: 90, lpBurnPctText: "90.00" });
-    // Just below 90% and not satisfied: agrees, 8,999 bps.
+    // Just below 90% and not satisfied: the sources agree, and the policy refuses; 8,999 bps.
     const under = build(
       lpEdit((d) => {
         setLp(d, "1000000100", "100000001");
         markBelowThreshold(d);
       }),
     );
-    expect(under.outcome.stages[5]!.status).toBe("PASSED");
+    expect(under.outcome.stages[5]).toMatchObject({
+      status: "REFUSED",
+      codes: ["LP_BELOW_THRESHOLD"],
+    });
     expect(under.lp!.amounts).toMatchObject({
       bps: 8999,
       lpBurnPct: 89.99,
@@ -2058,5 +2061,172 @@ describe("Step 8 handoff, slice E: the §2 LP context-slot rule", () => {
     lpBound(d).verification.scoped.slots.lpContextSlot = slot;
     sec(d.verification!).scoped.contextSlots.lp = slot;
     expect(refusal(d, "S6")).toEqual(["LP_BINDING_MISMATCH"]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Fix-up after the A–E review: S1 security role, S2 verifier status, S6 policy, S7 ledger
+// ---------------------------------------------------------------------------------------------
+
+describe("Step 8 handoff, A–E fix-up: S1 requires a VERIFIED security role for a V4 bundle that records one", () => {
+  it("a missing, null, status-less, unconverted or unknown security check refuses at S1 and leaves binding.verified false", () => {
+    const cases: Array<[string, (v: Doc) => void]> = [
+      ["no security check", (v) => delete v.security],
+      ["null security check", (v) => (v.security = null)],
+      ["no status", (v) => delete v.security.status],
+      [
+        "unconverted async status",
+        (v) => (v.security.status = "SECURITY_ROLE_REQUIRES_ASYNC_VERIFICATION"),
+      ],
+      ["unknown status", (v) => (v.security.status = "PENDING")],
+    ];
+    for (const [label, f] of cases) {
+      const d = edit((_, v) => f(v));
+      // `refusal` also asserts S2–S7 NOT_CHECKED and `binding.verified` false.
+      expect(refusal(d, "S1"), label).toEqual(["SECURITY_CHECK_FAILED"]);
+      const r = build(d);
+      expect(r.binding.verified, label).toBe(false);
+      expect("record" in r, label).toBe(false);
+    }
+  });
+
+  it("VERIFIED passes; FAILED, ABSENT and SOURCE_MISSING keep their own codes; intact AW05 still passes S1", () => {
+    expect(build(sq()).binding.verified).toBe(true);
+    const failed = edit((_, v) => (v.security.status = "FAILED"));
+    expect(refusal(failed, "S1")).toEqual(["SECURITY_CHECK_FAILED"]);
+    const absent = edit((_, v) => (v.security.status = "ABSENT"));
+    expect(refusal(absent, "S1")).toEqual(["SECURITY_ABSENT"]);
+    const missing = edit((_, v) => (v.security.status = "SOURCE_MISSING"));
+    expect(refusal(missing, "S1")).toEqual(["EVIDENCE_MISSING"]);
+    const aw05 = build(aw05CredentialFree());
+    expect(aw05.outcome.stages[0]!.status).toBe("PASSED");
+    expect(aw05.binding.verified).toBe(true);
+  });
+});
+
+describe("Step 8 handoff, A–E fix-up: S2 counts QUALIFIED only when the result verifier returned VERIFIED", () => {
+  it("a QUALIFIED projection with any other pass-through verifier status refuses at S2 with QUALIFICATION_STATUS", () => {
+    for (const status of [
+      "ANALYSIS_UNAVAILABLE",
+      "DECISION_STATE_INCONSISTENT",
+      "CLAIMS_INCONSISTENT",
+      "RECOMPUTATION_MISMATCH",
+    ]) {
+      const d = edit((_, v) => (v.status = status));
+      expect(q(d.verification!).status, status).toBe("QUALIFIED");
+      // `refusal` asserts S1 PASSED, S3–S7 NOT_CHECKED and `binding.verified` true.
+      expect(refusal(d, "S2"), status).toEqual(["QUALIFICATION_STATUS"]);
+    }
+  });
+
+  it("intact credential-free AW05 keeps its S2 refusal exactly", () => {
+    const r = build(aw05CredentialFree());
+    expect(r.outcome.refusal).toEqual({
+      primary: "QUALIFICATION_STATUS",
+      all: ["QUALIFICATION_STATUS"],
+    });
+    expect(stageStatuses(r)).toEqual([
+      "S1:PASSED",
+      "S2:REFUSED",
+      "S3:NOT_CHECKED",
+      "S4:NOT_CHECKED",
+      "S5:NOT_CHECKED",
+      "S6:NOT_CHECKED",
+      "S7:NOT_CHECKED",
+    ]);
+  });
+});
+
+describe("Step 8 handoff, A–E fix-up: S6 refuses an exact burn below 90% whatever the sources agree", () => {
+  /** Below 90%, with the claim, the bundle's scoped result and the projection all agreeing. */
+  const agreeBelow = (poolLpSupply: string, lpMintSupply: string): SqDraft =>
+    lpEdit((d) => {
+      setLp(d, poolLpSupply, lpMintSupply);
+      markBelowThreshold(d);
+      lpBound(d).verification.scoped.lpAndAuthoritiesSatisfied = false;
+      sec(d.verification!).scoped.lpAndAuthoritiesSatisfied = false;
+    });
+
+  it("an otherwise QUALIFIED handoff at 89.99% refuses with LP_BELOW_THRESHOLD; the verified amounts are reported, nothing is handed over", () => {
+    const d = agreeBelow("1000000100", "100000001");
+    expect(q(d.verification!).status).toBe("QUALIFIED");
+    expect(refusal(d, "S6")).toEqual(["LP_BELOW_THRESHOLD"]);
+    const r = build(d);
+    expect(r.lp).toEqual({
+      status: "REFUSED",
+      securityManifestSha256: SQ.SECURITY_MANIFEST_SHA256,
+      amounts: {
+        poolLpSupply: "1000000100",
+        lpMintSupply: "100000001",
+        initialUnmintedLp: "100",
+        issued: "1000000000",
+        burned: "899999999",
+        bps: 8999,
+        lpBurnPct: 89.99,
+        lpBurnPctText: "89.99",
+        metricProvenance: "SEALED_LP_BATCH_AT_D",
+      },
+    });
+    expect("record" in r).toBe(false);
+    expect("strategyInputs" in r).toBe(false);
+    expect(r.market).toBeNull();
+  });
+
+  it("a 0% burn (every issued LP token still held) refuses the same way", () => {
+    const d = agreeBelow("1000000100", "1000000000");
+    expect(refusal(d, "S6")).toEqual(["LP_BELOW_THRESHOLD"]);
+    expect(build(d).lp!.amounts).toMatchObject({ burned: "0", bps: 0, lpBurnPctText: "0.00" });
+  });
+
+  it("exactly 90% still passes S6 and the handoff is ACCEPTED", () => {
+    const r = build(lpEdit((d) => setLp(d, "1000000100", "100000000")));
+    expect(r.outcome.handoff).toBe("ACCEPTED");
+    expect(r.lp).toMatchObject({
+      status: "PASSED",
+      amounts: { bps: 9000, lpBurnPctText: "90.00" },
+    });
+    expect(r.record!.security.lp).toMatchObject({ bps: 9000, lpBurnPct: 90 });
+  });
+});
+
+describe("Step 8 handoff, A–E fix-up: S7 refuses provider evidence with an unsuccessful status or completion before dispatch", () => {
+  const providerFields = (): CpmmHandoffMarketField[] =>
+    (Object.keys(values(provider())) as CpmmHandoffMarketField[]).filter(
+      (f) => values(provider())[f].source.kind === "PROVIDER_READ",
+    );
+
+  it("HTTP 404, 500, 302, 199 or 300, or completion 1 ms before dispatch, gives MARKET_EVIDENCE_MISSING and admits none of the read's values", () => {
+    const fields = providerFields();
+    expect(fields).toHaveLength(13);
+    const cases: Array<[string, (ledger: Doc) => void]> = [
+      ...[404, 500, 302, 199, 300].map((status): [string, (ledger: Doc) => void] => [
+        `HTTP ${status}`,
+        (ledger) => (ledger.httpStatus = status),
+      ]),
+      ["completed before dispatch", (ledger) => (ledger.completedAtMs = ledger.dispatchedAtMs - 1)],
+    ];
+    for (const [label, f] of cases) {
+      const d = provider();
+      f(read0(d).ledger);
+      expect(refusal(d, "S7"), label).toEqual(["MARKET_EVIDENCE_MISSING"]);
+      const r = build(d);
+      for (const field of fields) {
+        expect(r.market!.values[field], `${label}: ${field}`).toBeUndefined();
+      }
+      // The synthetic disposal is not from the read, and is still admitted.
+      expect(r.market!.values.maxSingleDisposalUsd!.source, label).toBe("SYNTHETIC");
+      expect(r.market!.reads[0]!.parse, label).toBe("NOT_PARSED");
+    }
+  });
+
+  it("HTTP 200 and 299, and completion at the dispatch instant, still pass", () => {
+    for (const status of [200, 299]) {
+      const d = provider();
+      read0(d).ledger.httpStatus = status;
+      expect(build(d).outcome.handoff, String(status)).toBe("ACCEPTED");
+    }
+    const instant = provider();
+    read0(instant).ledger.completedAtMs = read0(instant).ledger.dispatchedAtMs;
+    expect(build(instant).outcome.handoff).toBe("ACCEPTED");
   });
 });

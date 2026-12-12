@@ -172,7 +172,7 @@ export const CPMM_HANDOFF_STAGES: readonly CpmmHandoffStageSpec[] = deepFreeze([
     name: "SECURITY_VALUES",
     codes: [...CPMM_HANDOFF_SECURITY_FIELD_CODES.map(([, code]) => code), "UNIT_OUT_OF_RANGE"],
   },
-  { id: "S6", name: "LP", codes: ["LP_BINDING_MISMATCH", "LP_ARITHMETIC"] },
+  { id: "S6", name: "LP", codes: ["LP_BINDING_MISMATCH", "LP_ARITHMETIC", "LP_BELOW_THRESHOLD"] },
   {
     id: "S7",
     name: "MARKET_INPUTS",
@@ -506,7 +506,13 @@ function checkEvidence(input: CpmmPaperEvidenceHandoffInput, view: HandoffView):
   const binding =
     codes.some((c) => BINDING_CODE.test(c)) ||
     (typeof recorded === "string" && typeof read === "string" && recorded !== read);
-  const securityFailed = check === "FAILED";
+  // A V4 manifest that records the security role needs the role check itself `VERIFIED`: a
+  // missing or unrecognised check refuses here, so `binding.verified` stays false. `ABSENT` and
+  // `SOURCE_MISSING` already refuse above with their own codes.
+  const roleRequired = established && m.version === 4 && m.security === "PRESENT";
+  const securityFailed =
+    check === "FAILED" ||
+    (roleRequired && check !== "VERIFIED" && check !== "ABSENT" && check !== "SOURCE_MISSING");
   if (integrity) out.push("EVIDENCE_INTEGRITY_FAILED");
   if (missing) out.push("EVIDENCE_MISSING");
   if (binding) out.push("EVIDENCE_BINDING_MISMATCH");
@@ -544,7 +550,9 @@ function checkQualification(view: HandoffView): string[] {
     own(q, "kind") !== "CPMM_COMBINED_PAPER_QUALIFICATION" ||
     !qualified ||
     reasons === null ||
-    reasons.length > 0
+    reasons.length > 0 ||
+    // A QUALIFIED projection counts only when the result verifier itself returned VERIFIED.
+    view.status !== "VERIFIED"
   ) {
     out.push("QUALIFICATION_STATUS");
   }
@@ -925,9 +933,12 @@ function lpPathOf(input: CpmmPaperEvidenceHandoffInput, view: HandoffView): LpPa
   ];
   if (!rules.every(Boolean)) return mismatch;
   const amounts = lpAmountsOf(facts, satisfied === true);
-  return amounts === null
-    ? { codes: ["LP_ARITHMETIC"], amounts: null, contextSlot: null }
-    : { codes: [], amounts, contextSlot: lpSlot as number };
+  if (amounts === null) return { codes: ["LP_ARITHMETIC"], amounts: null, contextSlot: null };
+  // The policy itself: an exact burn below 90% refuses even when the claim, the bundle's scoped
+  // result and the projection all agree it is below. The verified amounts are still reported.
+  return 100n * BigInt(amounts.burned) >= 90n * BigInt(amounts.issued)
+    ? { codes: [], amounts, contextSlot: lpSlot as number }
+    : { codes: ["LP_BELOW_THRESHOLD"], amounts, contextSlot: null };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1284,12 +1295,17 @@ function marketPathOf(input: CpmmPaperEvidenceHandoffInput, view: HandoffView): 
     const request = own(read, "request");
     const body = own(read, "body");
     const sealedSha = own(read, "sealedBodySha256");
+    const httpStatus = own(ledger, "httpStatus");
+    // MB5: a successful response (HTTP 2xx) whose completion is not before its dispatch.
     const complete =
       request !== undefined &&
       request !== null &&
       isSafeInt(dispatched) &&
       isSafeInt(completed) &&
-      isSafeInt(own(ledger, "httpStatus")) &&
+      completed >= dispatched &&
+      isSafeInt(httpStatus) &&
+      httpStatus >= 200 &&
+      httpStatus <= 299 &&
       own(ledger, "bodyComplete") === true &&
       typeof body === "string" &&
       typeof sealedSha === "string" &&
