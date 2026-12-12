@@ -230,6 +230,8 @@ export const ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER = Object.freeze([
   "backend/src/scripts/cpmm-paper-evidence-handoff-core.ts",
   "backend/src/scripts/cpmm-paper-evidence-handoff-core.test.ts",
   "backend/src/scripts/cpmm-paper-evidence-handoff.test-support.ts",
+  "backend/src/scripts/cpmm-paper-evidence-handoff-gates.ts",
+  "backend/src/scripts/cpmm-paper-evidence-handoff-gates.test.ts",
 ]);
 
 export interface ReviewedTreeEntry {

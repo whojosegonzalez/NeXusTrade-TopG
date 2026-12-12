@@ -71,6 +71,7 @@ test("the CPMM script suites are an explicit, guarded offline selection with env
     "src/scripts/cpmm-history-retrieval-verification.test.ts",
     "src/scripts/cpmm-active-window-v5-paired.test.ts",
     "src/scripts/cpmm-paper-evidence-handoff-core.test.ts",
+    "src/scripts/cpmm-paper-evidence-handoff-gates.test.ts",
   ]);
   assert.ok(config.test.include.every((p) => !/[*?{}[\]]/.test(p)));
   assert.equal(config.test.setupFiles.length, 1);

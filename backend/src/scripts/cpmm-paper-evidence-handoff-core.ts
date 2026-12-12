@@ -23,6 +23,14 @@ import {
   CPMM_PAPER_FLOW_NON_CERTIFICATIONS,
   cpmmPaperFlowRatio,
 } from "./cpmm-paper-flow-policy.js";
+import {
+  CPMM_HANDOFF_ASSUMPTIONS,
+  cpmmHandoffEstablishedBranch,
+  cpmmHandoffGateDiagnostics,
+  type CpmmHandoffDiagnostics,
+  type CpmmHandoffGateInput,
+  type CpmmHandoffGateInputName,
+} from "./cpmm-paper-evidence-handoff-gates.js";
 import type { CpmmSecurityVerification } from "./cpmm-security-evidence.js";
 
 /** §3.8: the report kind and version. */
@@ -1061,40 +1069,10 @@ function marketValueInRange(field: CpmmHandoffMarketField, v: unknown): boolean 
   }
 }
 
-/** §3.5: the strategy's established branch (macro-trend gate 12), as `evaluateCandidate` decides it. */
-export interface CpmmHandoffEstablishedBranchInputs {
-  readonly liquidityUsd: number;
-  readonly assetAgeSeconds: number;
-  readonly marketCapUsd: number;
-  readonly volume5mUsd: number;
-  readonly buyToSellRatio: number;
-  readonly holdersCount: number;
-  readonly minEstablishedHolders: number;
-}
-/**
- * The predicate under which `evaluateCandidate` adds `ESTABLISHED_MACRO_TREND_GATE`, with
- * `requireVerifiedHolders: true` and a supplied holder count. A test keeps it in step with the
- * strategy (the gate is present exactly when this is `true`).
- */
-export function cpmmHandoffEstablishedBranch(i: CpmmHandoffEstablishedBranchInputs): boolean {
-  const established =
-    i.liquidityUsd >= 50000 && i.assetAgeSeconds >= 1800 && i.assetAgeSeconds <= 7200;
-  const viral =
-    i.liquidityUsd >= 30000 &&
-    i.liquidityUsd < 50000 &&
-    i.marketCapUsd >= 150000 &&
-    i.assetAgeSeconds >= 900 &&
-    i.assetAgeSeconds <= 3600 &&
-    i.volume5mUsd >= 15000 &&
-    i.buyToSellRatio >= 1.5;
-  const minHolders = viral ? 1000 : i.minEstablishedHolders;
-  return (
-    (established || viral) &&
-    Number.isSafeInteger(i.holdersCount) &&
-    i.holdersCount >= 0 &&
-    i.holdersCount >= minHolders
-  );
-}
+export {
+  cpmmHandoffEstablishedBranch,
+  type CpmmHandoffEstablishedBranchInputs,
+} from "./cpmm-paper-evidence-handoff-gates.js";
 /** The strategy's default `minEstablishedHolders` (thresholds stay in Z; the default is read). */
 export const CPMM_HANDOFF_MIN_ESTABLISHED_HOLDERS = 250;
 
@@ -1198,6 +1176,8 @@ interface MarketPath {
   readonly reads: readonly CpmmHandoffMarketRead[];
   /** D9: whether the one-hour change was excused because the established branch does not apply. */
   readonly priceChange1hNotRequired: boolean;
+  /** Each supplied value kept out, with the first code that kept it out. */
+  readonly refused: ReadonlyMap<CpmmHandoffMarketField, string>;
 }
 
 interface SuppliedValue {
@@ -1213,6 +1193,8 @@ interface SuppliedValue {
 const listOf = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
 
 /** §3.8.1 S7: MB1–MB7 in order, then `MISSING_<FIELD>` in §3.5 order. */
+const s7Index = (code: string): number => CPMM_HANDOFF_STAGES[6]!.codes.indexOf(code);
+
 function marketPathOf(input: CpmmPaperEvidenceHandoffInput, view: HandoffView): MarketPath {
   const codes = new Set<string>();
   const target = view.target;
@@ -1222,7 +1204,11 @@ function marketPathOf(input: CpmmPaperEvidenceHandoffInput, view: HandoffView): 
   if (sealed) codes.add("MARKET_SOURCE_UNDECIDED");
   const market: unknown = sealed ? null : input.market;
   const values = own(market, "values");
-  const failed = new Set<CpmmHandoffMarketField>();
+  /** Each supplied value kept out, with the first code that kept it out. */
+  const failed = new Map<CpmmHandoffMarketField, string>();
+  const fail = (f: CpmmHandoffMarketField, code: string): void => {
+    if (!failed.has(f)) failed.set(f, code);
+  };
   const fromRefusedRead = new Set<CpmmHandoffMarketField>();
   const supplied = new Map<CpmmHandoffMarketField, SuppliedValue>();
 
@@ -1250,7 +1236,7 @@ function marketPathOf(input: CpmmPaperEvidenceHandoffInput, view: HandoffView): 
     // MB1: exactly one provider read, one account read, or a synthetic value.
     if (s.kind === null) {
       codes.add("MARKET_SOURCE_UNDECIDED");
-      failed.add(spec.field);
+      fail(spec.field, "MARKET_SOURCE_UNDECIDED");
     }
     // MB7: unit, window and label; a derived value names its inputs.
     const derived = s.kind !== "SYNTHETIC" && DERIVED_INPUTS[spec.field] !== undefined;
@@ -1264,7 +1250,7 @@ function marketPathOf(input: CpmmPaperEvidenceHandoffInput, view: HandoffView): 
           JSON.stringify(s.derivedFrom) !== JSON.stringify(DERIVED_INPUTS[spec.field])))
     ) {
       codes.add("MARKET_UNIT_UNLABELLED");
-      failed.add(spec.field);
+      fail(spec.field, "MARKET_UNIT_UNLABELLED");
     }
   }
   const sourcedBy = (kind: "PROVIDER_READ" | "ACCOUNT_READ") => {
@@ -1282,13 +1268,18 @@ function marketPathOf(input: CpmmPaperEvidenceHandoffInput, view: HandoffView): 
   if (providerSourced.size > 0 && accountSourced.size > 0) {
     codes.add("MARKET_SOURCE_UNDECIDED");
     for (const fields of [...providerSourced.values(), ...accountSourced.values()]) {
-      for (const f of fields) failed.add(f);
+      for (const f of fields) fail(f, "MARKET_SOURCE_UNDECIDED");
     }
   }
 
   const reads: CpmmHandoffMarketRead[] = [];
   /** MB3 and MB5 for one read; true when its evidence is complete enough to recompute from. */
   const readEvidence = (read: unknown, fields: readonly CpmmHandoffMarketField[]): boolean => {
+    const own_: string[] = [];
+    const note = (code: string) => {
+      codes.add(code);
+      own_.push(code);
+    };
     const ledger = own(read, "ledger");
     const dispatched = own(ledger, "dispatchedAtMs");
     const completed = own(ledger, "completedAtMs");
@@ -1313,23 +1304,26 @@ function marketPathOf(input: CpmmPaperEvidenceHandoffInput, view: HandoffView): 
     let timely = D !== null && isSafeInt(dispatched);
     if (D !== null && isSafeInt(dispatched)) {
       if (dispatched > D) {
-        codes.add("MARKET_FUTURE_DATED");
+        note("MARKET_FUTURE_DATED");
         timely = false;
       }
       if (D - dispatched > CPMM_HANDOFF_MAX_MARKET_READ_AGE_MS) {
-        codes.add("MARKET_STALE_AT_D");
+        note("MARKET_STALE_AT_D");
         timely = false;
       }
     }
     if (D === null || !isSafeInt(completed) || completed > D) {
-      codes.add("MARKET_COMPLETED_AFTER_D");
+      note("MARKET_COMPLETED_AFTER_D");
       timely = false;
     }
-    if (!complete) codes.add("MARKET_EVIDENCE_MISSING");
-    if (!complete || !timely) for (const f of fields) failed.add(f);
+    if (!complete) note("MARKET_EVIDENCE_MISSING");
+    if (!complete || !timely) {
+      const first = [...own_].sort((a, b) => s7Index(a) - s7Index(b))[0]!;
+      for (const f of fields) fail(f, first);
+    }
     if (complete && sha256Hex(body) !== sealedSha) {
       codes.add("MARKET_NOT_RECOMPUTED");
-      for (const f of fields) failed.add(f);
+      for (const f of fields) fail(f, "MARKET_NOT_RECOMPUTED");
       return false;
     }
     return complete;
@@ -1351,7 +1345,7 @@ function marketPathOf(input: CpmmPaperEvidenceHandoffInput, view: HandoffView): 
     const read = one(own(market, "providerReads"), readId);
     if (read === undefined) {
       codes.add("MARKET_EVIDENCE_MISSING");
-      for (const f of fields) failed.add(f);
+      for (const f of fields) fail(f, "MARKET_EVIDENCE_MISSING");
       continue;
     }
     const usable = readEvidence(read, fields);
@@ -1376,13 +1370,15 @@ function marketPathOf(input: CpmmPaperEvidenceHandoffInput, view: HandoffView): 
         parse = parsed.reason;
         // A refused read is reported once; the values it sourced are not listed again.
         const unavailable = PARSER_UNAVAILABLE_FIELD[parsed.reason];
-        if (PARSER_IDENTITY_REASONS.has(parsed.reason)) codes.add("MARKET_IDENTITY_MISMATCH");
-        else if (unavailable !== undefined) {
-          codes.add(CPMM_HANDOFF_MARKET_FIELDS.find((f) => f.field === unavailable)!.code!);
-        } else codes.add("MARKET_NOT_RECOMPUTED");
+        const code = PARSER_IDENTITY_REASONS.has(parsed.reason)
+          ? "MARKET_IDENTITY_MISMATCH"
+          : unavailable !== undefined
+            ? CPMM_HANDOFF_MARKET_FIELDS.find((f) => f.field === unavailable)!.code!
+            : "MARKET_NOT_RECOMPUTED";
+        codes.add(code);
         for (const f of fields) {
           fromRefusedRead.add(f);
-          failed.add(f);
+          fail(f, code);
         }
       } else {
         parse = "OK";
@@ -1406,7 +1402,7 @@ function marketPathOf(input: CpmmPaperEvidenceHandoffInput, view: HandoffView): 
           const expected = recomputed[f];
           if (expected === undefined || supplied.get(f)!.value !== expected) {
             codes.add("MARKET_NOT_RECOMPUTED");
-            failed.add(f);
+            fail(f, "MARKET_NOT_RECOMPUTED");
           }
         }
       }
@@ -1426,7 +1422,8 @@ function marketPathOf(input: CpmmPaperEvidenceHandoffInput, view: HandoffView): 
   const allSlots = new Set<number>();
   for (const [readId, fields] of [...accountSourced].sort(([a], [b]) => (a < b ? -1 : 1))) {
     const read = one(own(market, "accountReads"), readId);
-    for (const f of fields) failed.add(f);
+    // F5: an account read's values cannot be recomputed in the first pass.
+    for (const f of fields) fail(f, "MARKET_NOT_RECOMPUTED");
     if (read === undefined) {
       codes.add("MARKET_EVIDENCE_MISSING");
       continue;
@@ -1516,7 +1513,7 @@ function marketPathOf(input: CpmmPaperEvidenceHandoffInput, view: HandoffView): 
     if (spec.field === "priceChange1hPct" && priceChange1hNotRequired) continue;
     codes.add(spec.code);
   }
-  return { codes: [...codes], values: admitted, reads, priceChange1hNotRequired };
+  return { codes: [...codes], values: admitted, reads, priceChange1hNotRequired, refused: failed };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1657,6 +1654,10 @@ export interface CpmmPaperEvidenceHandoffReport {
   } | null;
   /** §3.9.2: report-only; `NOT_CHECKED` when S7 did not run. */
   readonly reportFields: CpmmHandoffReportFields;
+  /** §3.8 D15: one entry per buy gate, report-only (H6). */
+  readonly diagnostics: CpmmHandoffDiagnostics;
+  /** §3.7 A1 and A2, verbatim, beside the diagnostics' comparison with V4's retrievals (D13). */
+  readonly assumptions: typeof CPMM_HANDOFF_ASSUMPTIONS;
   readonly flags: typeof CPMM_HANDOFF_FLAGS;
   readonly limitations: readonly string[];
 }
@@ -1835,7 +1836,128 @@ export function buildCpmmPaperEvidenceHandoffReport(
       market === undefined
         ? ({ status: "NOT_CHECKED" } as const)
         : reportFieldsOf(input.rugCheckReport, view.target),
+    diagnostics: cpmmHandoffGateDiagnostics(gateInputsOf(input, view, outcome, market)),
+    assumptions: CPMM_HANDOFF_ASSUMPTIONS,
     flags: { ...CPMM_HANDOFF_FLAGS },
     limitations: [...CPMM_HANDOFF_LIMITATIONS],
   });
+}
+
+// ---------------------------------------------------------------------------------------------
+// The diagnostics' inputs (§3.8 D15): each value's own status, from the stage that checks it
+// ---------------------------------------------------------------------------------------------
+
+const passed = (value: number | string | boolean): CpmmHandoffGateInput => ({ ok: true, value });
+const notPassed = (reason: string): CpmmHandoffGateInput => ({ ok: false, reason });
+
+/** S4: the 60 s counts and the coverage the strategy reads (`CandidateFlowResult`). */
+function flowInputsOf(view: HandoffView, codes: readonly string[]) {
+  const f = flowFieldsOf(view);
+  const firstOf = (list: readonly string[]) => list.find((c) => codes.includes(c));
+  const count = (field: "buys" | "sells"): CpmmHandoffGateInput => {
+    const v = f[field];
+    if (v === undefined) return notPassed(`INPUT_MISSING:${field}`);
+    const refused = firstOf(["CONTRADICTED_EMPTY_WINDOW", "FLOW_RATIO_MISMATCH"]);
+    return refused === undefined ? passed(v) : notPassed(`INPUT_REFUSED:${refused}`);
+  };
+  const coverageFields = [
+    "window.startMs",
+    "window.endMs",
+    "epoch",
+    "outcome",
+    "paperOnlyFlowEligible",
+    "paperFlowEligibleAsOfDecision",
+    "unit",
+  ] as const;
+  const missing = coverageFields.find((k) => f[k] === undefined);
+  const refused = firstOf(["FLOW_WINDOW_MISMATCH", "CONTRADICTED_FLOW_OUTCOME"]);
+  return {
+    recentBuys60s: count("buys"),
+    recentSells60s: count("sells"),
+    flowCoverage:
+      missing !== undefined
+        ? notPassed(`INPUT_MISSING:${missing}`)
+        : refused !== undefined
+          ? notPassed(`INPUT_REFUSED:${refused}`)
+          : passed("SUFFICIENT"),
+  };
+}
+
+/** S5: the five gate 11 values. */
+function securityInputsOf(view: HandoffView) {
+  const s = securityFieldsOf(view);
+  const outOfRange: Record<string, boolean> = {
+    rugScore: s.rugScore !== undefined && s.rugScore < 0,
+    holdersCount: s.holdersCount !== undefined && s.holdersCount < 0,
+    top10HolderPct: s.top10HolderPct !== undefined && !inUnitInterval(s.top10HolderPct),
+    bundlerPct: s.bundlerPct !== undefined && !inUnitInterval(s.bundlerPct),
+  };
+  const one = (
+    k: "rugScore" | "hasDangerRisk" | "holdersCount" | "top10HolderPct" | "bundlerPct",
+  ) => {
+    const v = s[k];
+    if (v === undefined) return notPassed(`INPUT_MISSING:${k}`);
+    return outOfRange[k] === true ? notPassed("INPUT_REFUSED:UNIT_OUT_OF_RANGE") : passed(v);
+  };
+  return {
+    rugScore: one("rugScore"),
+    hasDangerRisk: one("hasDangerRisk"),
+    holdersCount: one("holdersCount"),
+    top10HolderPct: one("top10HolderPct"),
+    bundlerPct: one("bundlerPct"),
+  };
+}
+
+const MARKET_GATE_INPUTS = [
+  "symbol",
+  "assetAgeSeconds",
+  "liquidityUsd",
+  "marketCapUsd",
+  "lmcRatio",
+  "volume5mUsd",
+  "buys5m",
+  "sells5m",
+  "buyToSellRatio",
+  "momentum5mBps",
+  "maxSingleDisposalUsd",
+  "priceChange1hPct",
+] as const satisfies readonly (CpmmHandoffGateInputName & CpmmHandoffMarketField)[];
+
+function gateInputsOf(
+  input: CpmmPaperEvidenceHandoffInput,
+  view: HandoffView,
+  outcome: CpmmHandoffOutcome,
+  market: MarketPath | undefined,
+): Record<CpmmHandoffGateInputName, CpmmHandoffGateInput> {
+  const ran = (i: number) => outcome.stages[i]!.status !== "NOT_CHECKED";
+  const allOf = <K extends string>(keys: readonly K[], reason: string) =>
+    Object.fromEntries(keys.map((k) => [k, notPassed(reason)])) as Record<K, CpmmHandoffGateInput>;
+  const flowKeys = ["recentBuys60s", "recentSells60s", "flowCoverage"] as const;
+  const securityKeys = [
+    "rugScore",
+    "hasDangerRisk",
+    "holdersCount",
+    "top10HolderPct",
+    "bundlerPct",
+  ] as const;
+  const flow = ran(3)
+    ? flowInputsOf(view, outcome.stages[3]!.codes)
+    : allOf(flowKeys, "STAGE_NOT_CHECKED:S4");
+  const security = ran(4) ? securityInputsOf(view) : allOf(securityKeys, "STAGE_NOT_CHECKED:S5");
+  const marketInputs = {} as Record<(typeof MARKET_GATE_INPUTS)[number], CpmmHandoffGateInput>;
+  for (const field of MARKET_GATE_INPUTS) {
+    const admitted = market?.values[field];
+    const refused = market?.refused.get(field);
+    marketInputs[field] =
+      !ran(6) || market === undefined
+        ? notPassed("STAGE_NOT_CHECKED:S7")
+        : input.evidenceOrigin !== "SYNTHETIC"
+          ? notPassed("INPUT_REFUSED:MARKET_SOURCE_UNDECIDED")
+          : admitted !== undefined
+            ? passed(admitted.value)
+            : refused !== undefined
+              ? notPassed(`INPUT_REFUSED:${refused}`)
+              : notPassed(`INPUT_MISSING:${field}`);
+  }
+  return { ...marketInputs, ...flow, ...security };
 }
