@@ -9,9 +9,11 @@ import { defineConfig } from "vitest/config";
  * context suites, and the shared request-session dispatch deadline guard suite, and the V5 offline
  * foundation's synthetic suites (the request-session V4 baseline and dispatch window, the history
  * retrieval scheduler, bundle and verifier, and the V5 paired harness), and the Step 8 paper evidence
- * handoff's synthetic suites. No glob widens the selection, no environment file is loaded
- * (envDir: false), and the offline guard refuses external requests and real credential-file reads
- * (loopback only).
+ * handoff's suites (core, gates, measurements and the credential-free CLI, synthetic; and its
+ * sealed-bundle suite), and the V4-R4 sealed-results golden (O10). The sealed-bundle suite and the
+ * golden read retained evidence read-only and are skipped unless V4_SEALED_RESULTS_PROJECT_ROOT is
+ * set. No glob widens the selection, no environment file is loaded (envDir: false), and the offline
+ * guard refuses external requests and real credential-file reads (loopback only).
  */
 export default defineConfig({
   root: fileURLToPath(new URL("../backend/", import.meta.url)),
@@ -47,6 +49,9 @@ export default defineConfig({
       "src/scripts/cpmm-paper-evidence-handoff-core.test.ts",
       "src/scripts/cpmm-paper-evidence-handoff-gates.test.ts",
       "src/scripts/cpmm-paper-evidence-handoff-measurements.test.ts",
+      "src/scripts/cpmm-paper-evidence-handoff.test.ts",
+      "src/scripts/cpmm-paper-evidence-handoff-sealed.test.ts",
+      "src/scripts/cpmm-active-window-v4-sealed-goldens.test.ts",
     ],
     setupFiles: [fileURLToPath(new URL("./vitest-offline-guard.setup.mjs", import.meta.url))],
     environment: "node",

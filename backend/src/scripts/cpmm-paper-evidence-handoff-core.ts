@@ -884,6 +884,18 @@ function lpAmountsOf(facts: unknown, satisfied: boolean): CpmmHandoffLpAmounts |
   };
 }
 
+/**
+ * §3.3 exact re-check on a security bundle's recomputed LP facts, for HL8, which checks the LP
+ * arithmetic on its own: a handoff that refuses before S6 reports no amounts. `null` when any rule
+ * fails, including a `satisfied` flag that disagrees with the exact 90% comparison.
+ */
+export function cpmmHandoffLpExactRecheck(
+  facts: unknown,
+  satisfied: boolean,
+): CpmmHandoffLpAmounts | null {
+  return lpAmountsOf(facts, satisfied);
+}
+
 /** §3.8.1 S6 LP: the §3.3 P1 read bound to the same bundle (rules 1–6), then the exact re-check. */
 function lpPathOf(input: CpmmPaperEvidenceHandoffInput, view: HandoffView): LpPath {
   const mismatch: LpPath = { codes: ["LP_BINDING_MISMATCH"], amounts: null, contextSlot: null };

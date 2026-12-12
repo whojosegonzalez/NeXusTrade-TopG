@@ -617,12 +617,20 @@ S2. `binding.verified` is `true` only when S1 passed.
 **The cases kept apart** (AW05 is V4, `DECIDED_REFUSED`; the independent reviewer reproduced the
 verifier results of the second and third rows):
 
-| Bundle                                                            | Verifier result                                                  | S1                                             | S2                     | S3–S7         |
-| ----------------------------------------------------------------- | ---------------------------------------------------------------- | ---------------------------------------------- | ---------------------- | ------------- |
-| AW05, complete, without credentials                               | `ANALYSIS_UNAVAILABLE`, `[ANALYSIS_CREDENTIALS_NOT_SUPPLIED]`    | `PASSED`                                       | `QUALIFICATION_STATUS` | `NOT_CHECKED` |
-| AW05 without its enumeration directory                            | `SOURCE_FAILED`, `SOURCE_MISSING:ENUMERATION`, security `FAILED` | `[EVIDENCE_MISSING, SECURITY_CHECK_FAILED]`    | `NOT_CHECKED`          | `NOT_CHECKED` |
-| AW05 with a different enumeration bundle                          | `SOURCE_FAILED`, `SOURCE_BINDING_MISMATCH:ENUMERATION`           | `EVIDENCE_BINDING_MISMATCH` first              | `NOT_CHECKED`          | `NOT_CHECKED` |
-| A manifest that is unreadable, or does not hash to the verifier's | `INTEGRITY_FAILED`                                               | `[EVIDENCE_INTEGRITY_FAILED]`, no version code | `NOT_CHECKED`          | `NOT_CHECKED` |
+| Bundle                                                            | Verifier result                                                                                                                             | S1                                                                              | S2                     | S3–S7         |
+| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ---------------------- | ------------- |
+| AW05, complete, without credentials                               | `ANALYSIS_UNAVAILABLE`, `[ANALYSIS_CREDENTIALS_NOT_SUPPLIED]`                                                                               | `PASSED`                                                                        | `QUALIFICATION_STATUS` | `NOT_CHECKED` |
+| AW05 without its enumeration directory                            | `SOURCE_FAILED`, `SOURCE_MISSING:ENUMERATION`, security `FAILED`                                                                            | `[EVIDENCE_MISSING, SECURITY_CHECK_FAILED]`                                     | `NOT_CHECKED`          | `NOT_CHECKED` |
+| AW05 with a different enumeration bundle (runs 01, 03 or 04)      | `SOURCE_FAILED`, `ROLE_INTEGRITY_FAILED:ENUMERATION`, `SOURCE_BINDING_MISMATCH:ENUMERATION`, `SOURCE_LINKAGE_MISMATCH`; security `VERIFIED` | `[EVIDENCE_INTEGRITY_FAILED, EVIDENCE_BINDING_MISMATCH]` (corrected in slice H) | `NOT_CHECKED`          | `NOT_CHECKED` |
+| AW05 with its enumeration directory named but absent              | `SOURCE_FAILED`, `ROLE_INTEGRITY_FAILED:ENUMERATION`, `SOURCE_LINKAGE_MISMATCH`, `SOURCE_MISSING:ENUMERATION`; security `VERIFIED`          | `[EVIDENCE_INTEGRITY_FAILED, EVIDENCE_MISSING, EVIDENCE_BINDING_MISMATCH]`      | `NOT_CHECKED`          | `NOT_CHECKED` |
+| A manifest that is unreadable, or does not hash to the verifier's | `INTEGRITY_FAILED`                                                                                                                          | `[EVIDENCE_INTEGRITY_FAILED]`, no version code                                  | `NOT_CHECKED`          | `NOT_CHECKED` |
+
+**Corrected in slice H (2026-12-11), for review.** Run on the retained bundles, the verifier
+reports `ROLE_INTEGRITY_FAILED:ENUMERATION` and `SOURCE_LINKAGE_MISMATCH` beside
+`SOURCE_BINDING_MISMATCH:ENUMERATION` for each other run's enumeration, so by the S1 code table above
+`EVIDENCE_INTEGRITY_FAILED` comes first. The row read "`EVIDENCE_BINDING_MISMATCH` first" before;
+the S1 rule is unchanged. "Without its enumeration directory" is the role not supplied at all, and
+reproduces as written. A directory named but absent is a third case, also kept apart.
 
 **S2 Qualification:**
 
@@ -1227,6 +1235,16 @@ each commit passes the pilot handoff's pin check:
 - **For slice F:** a blacklisted or unresolved symbol stops the gate diagnostics downstream (gates
   1–12 `NOT_EVALUABLE`). **For slice H:** HL8 checks the LP arithmetic separately from the handoff,
   which refuses early.
+- **From slice H**, the credential-free CLI (`cpmm-paper-evidence-handoff.ts`) loads one sealed
+  result read-only: `--result-dir`, `--pool`, `--mint`, `--out`, and optionally `--context` and
+  `--project-root`. It has no `--analysis-credentials` flag (an unknown flag is a usage error),
+  loads no configuration, makes no request, and writes only `--out`: a new file (`wx`) outside
+  `data/research` and every evidence directory read. It exits `0` whenever a report is written. The
+  loader supplies no market evidence and no RugCheck report (`rugCheckReport` null), and converts
+  as of the verified `D`. HL8 runs the binding read and the exact re-check on their own; the sealed
+  suite hashes the wallet and every `data/research` manifest before and after (HX2). The V4-R4
+  golden runs in the guarded selection (O10), skipped there unless
+  `V4_SEALED_RESULTS_PROJECT_ROOT` is set.
 - **From slice G**, the §3.9 measurements exist as pure functions over synthetic inputs, in lamports,
   apart from the handoff: the core does not import them, and no measure becomes a strategy input
   (D10, D11, D21). They model the history set as the listed successful pre-subscription signatures,
