@@ -1,6 +1,7 @@
-# Step 8 CPMM Evidence Handoff and Acceptance-Test Matrix (Design Only, Revision 8, For Review)
+# Step 8 CPMM Evidence Handoff and Acceptance-Test Matrix (Revision 9, For Review)
 
-**Status**: design review only. Nothing here is implemented, approved or authorized. The handoff is
+**Status**: design review, with an offline first-pass implementation in progress (revision 9,
+Option C). Nothing here is approved for strategy use, wired or authorized beyond that. The handoff is
 report-only (H6).
 
 **Review (2026-12-08):** the operator accepted the §3.3 LP extraction design (path P1) to carry
@@ -147,6 +148,26 @@ including D8 (path P2) and the market-input decisions D2–D4.
     - **V4 gate after S1 holds:** the S0 goldens are reproduced, no existing assertion was modified, and the full suite fails only on the same worktree-environment failures as at `9cc5078`, plus two timeouts that pass alone (plan §10).
     - A commit would need the session pins refreshed, and a new independent review of the pilot handoff's reviewed-blob exception (plan §11). V5 live mode stays disabled.
 - **V4 stays the path for the first qualifying capture.**
+
+**Revision 9 (2026-12-11): Option C, the offline handoff implemented before the first capture.**
+
+- **Order.** §7 now puts the offline implementation and its review before the first qualifying V4
+  capture. Nothing from the implementation reaches strategy, and strategy wiring still follows a
+  reviewed capture.
+- **S1 contract corrected** (§3.8). Missing required evidence, a mismatched binding and a failed
+  security-role check refuse at S1, so the report never labels such a binding verified. An
+  unreadable or digest-mismatched manifest is an integrity failure. `MANIFEST_VERSION_UNSUPPORTED`
+  is used only when the version is established. A complete credential-free verification (AW05)
+  still passes S1 and refuses at S2 with `QUALIFICATION_STATUS`.
+- **Code table** (§3.8.1): every code of the seven stages, with its trigger, including the
+  field-to-code names of `MISSING_<FIELD>` and four new codes (`EVIDENCE_INTEGRITY_FAILED`,
+  `EVIDENCE_MISSING`, `EVIDENCE_BINDING_MISMATCH`, `SECURITY_CHECK_FAILED`) plus a fail-closed
+  `EVIDENCE_NOT_VERIFIED` at S1, and `FLOW_WINDOW_MISMATCH` and `CONTRADICTED_FLOW_OUTCOME` at S4.
+- **HQ16 aligned with MB8**: a missing `momentum5mBps` refuses at S7 with `MISSING_MOMENTUM5M`. No
+  strategy-side refusal is needed, and nothing reaches strategy.
+- **First-pass scope** (§5.1): what slices A–H cover, and the rows deferred.
+- **Unchanged:** every threshold, every refusal default (D10's included), D1–D23, the report-only
+  scope, the live-search pause, and V4 as the path for the first qualifying capture.
 
 This document contains:
 
@@ -487,15 +508,15 @@ order, two implementations could report different reasons for the same bundle, a
 - The first failure listed is `refusal.primary`.
 - A handoff is `ACCEPTED` only when all seven stages pass.
 
-| Stage                    | Checks                                                                                                                                                                                                | Codes, in order                                                                                                                                                                                                                                                                                                                               |
-| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **S1 Evidence**          | manifest version `4`; result and security roles both `VERIFIED`; the security bundle present; paper or backtest context only                                                                          | `MANIFEST_VERSION_UNSUPPORTED`, `SECURITY_ABSENT`, `PAPER_ONLY`                                                                                                                                                                                                                                                                               |
-| **S2 Qualification**     | Q status `QUALIFIED` with no reasons (a credential-free verification gives `NOT_EVALUABLE` and stops here, H1); `gate11Inputs` only with `QUALIFIED`; every flag `false`; provenance labels unchanged | `QUALIFICATION_STATUS`, `CONTRADICTED_GATE11_INPUTS`, `CONTRADICTED_FLAGS`, `PROVENANCE_MISMATCH`                                                                                                                                                                                                                                             |
-| **S3 Identity and time** | target equals the candidate's pool and mint; `gate11Inputs` bound to `M` and `D`; cutoff age at most `15,000 ms`; conversion at `D`                                                                   | `IDENTITY_MISMATCH`, `GATE11_BINDING_MISMATCH`, `STALE_AT_D`, `NOT_AS_OF_D`                                                                                                                                                                                                                                                                   |
-| **S4 Flow**              | §2 flow fields present and exact; not an empty eligible window; ratio consistent                                                                                                                      | `MISSING_<FIELD>` (in §2 field order), `CONTRADICTED_EMPTY_WINDOW`, `FLOW_RATIO_MISMATCH`                                                                                                                                                                                                                                                     |
-| **S5 Security values**   | §2 and §3.2 security fields present, typed and in range                                                                                                                                               | `MISSING_<FIELD>` (in §2 field order), `UNIT_OUT_OF_RANGE`                                                                                                                                                                                                                                                                                    |
-| **S6 LP**                | the §3.3 binding, then the exact re-check                                                                                                                                                             | `LP_BINDING_MISMATCH`, `LP_ARITHMETIC`                                                                                                                                                                                                                                                                                                        |
-| **S7 Market inputs**     | MB1–MB8 in their order, then presence of every input the gates need (§3.5 order)                                                                                                                      | `MARKET_SOURCE_UNDECIDED`, `MARKET_IDENTITY_MISMATCH`, `MARKET_FUTURE_DATED`, `MARKET_COMPLETED_AFTER_D`, `MARKET_STALE_AT_D`, `MARKET_SLOT_MISMATCH`, `MARKET_EVIDENCE_MISSING`, `MARKET_NOT_RECOMPUTED`, `MARKET_UNIT_UNLABELLED`, then `MISSING_<FIELD>`, including `MISSING_PRICE_CHANGE_1H` (D9) and `MISSING_MAX_SINGLE_DISPOSAL` (D10) |
+| Stage                    | Checks                                                                                                                                                                                                                                           | Codes, in order                                                                                                                                                                                                                                                                                                                               |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **S1 Evidence**          | manifest version `4`, established from the digest-bound manifest; the security bundle present; the result and security evidence present, intact and bound, and the security role `VERIFIED` (revision 9: §3.8.1); paper or backtest context only | `MANIFEST_VERSION_UNSUPPORTED`, `SECURITY_ABSENT`, `EVIDENCE_INTEGRITY_FAILED`, `EVIDENCE_MISSING`, `EVIDENCE_BINDING_MISMATCH`, `SECURITY_CHECK_FAILED`, `EVIDENCE_NOT_VERIFIED`, `PAPER_ONLY`                                                                                                                                               |
+| **S2 Qualification**     | Q status `QUALIFIED` with no reasons (a credential-free verification gives `NOT_EVALUABLE` and stops here, H1); `gate11Inputs` only with `QUALIFIED`; every flag `false`; provenance labels unchanged                                            | `QUALIFICATION_STATUS`, `CONTRADICTED_GATE11_INPUTS`, `CONTRADICTED_FLAGS`, `PROVENANCE_MISMATCH`                                                                                                                                                                                                                                             |
+| **S3 Identity and time** | target equals the candidate's pool and mint; `gate11Inputs` bound to `M` and `D`; cutoff age at most `15,000 ms`; conversion at `D`                                                                                                              | `IDENTITY_MISMATCH`, `GATE11_BINDING_MISMATCH`, `STALE_AT_D`, `NOT_AS_OF_D`                                                                                                                                                                                                                                                                   |
+| **S4 Flow**              | §2 flow fields present and exact; the window `60 s` at `D`; an eligible outcome; not an empty eligible window; ratio consistent                                                                                                                  | `MISSING_<FIELD>` (in §2 field order), `FLOW_WINDOW_MISMATCH`, `CONTRADICTED_FLOW_OUTCOME`, `CONTRADICTED_EMPTY_WINDOW`, `FLOW_RATIO_MISMATCH`                                                                                                                                                                                                |
+| **S5 Security values**   | §2 and §3.2 security fields present, typed and in range                                                                                                                                                                                          | `MISSING_<FIELD>` (in §2 field order), `UNIT_OUT_OF_RANGE`                                                                                                                                                                                                                                                                                    |
+| **S6 LP**                | the §3.3 binding, then the exact re-check                                                                                                                                                                                                        | `LP_BINDING_MISMATCH`, `LP_ARITHMETIC`                                                                                                                                                                                                                                                                                                        |
+| **S7 Market inputs**     | MB1–MB8 in their order, then presence of every input the gates need (§3.5 order)                                                                                                                                                                 | `MARKET_SOURCE_UNDECIDED`, `MARKET_IDENTITY_MISMATCH`, `MARKET_FUTURE_DATED`, `MARKET_COMPLETED_AFTER_D`, `MARKET_STALE_AT_D`, `MARKET_SLOT_MISMATCH`, `MARKET_EVIDENCE_MISSING`, `MARKET_NOT_RECOMPUTED`, `MARKET_UNIT_UNLABELLED`, then `MISSING_<FIELD>`, including `MISSING_PRICE_CHANGE_1H` (D9) and `MISSING_MAX_SINGLE_DISPOSAL` (D10) |
 
 **What this means today.** Until D2 is decided, a real bundle that reaches S7 refuses there with
 primary `MARKET_SOURCE_UNDECIDED`. `MISSING_MAX_SINGLE_DISPOSAL` is still listed in
@@ -523,6 +544,153 @@ bundle, whether the handoff is accepted or refused.
 
 **Determinism.** The report has no wall-clock field. Every time in it is `D`-based or on-chain
 (H2), so two runs over one bundle with one code version are byte-identical (HQ17).
+
+#### 3.8.1 Codes and triggers (revision 9)
+
+Each stage's codes come from one frozen, ordered list in the implementation, and a test checks that
+list against this table. A code is listed at most once in a stage. Every check in a refusing stage
+runs (D14). "Missing" means absent, `null`, of the wrong type or not finite; nothing is substituted
+(H4).
+
+**S1 facts.** S1 uses only facts that exist without credentials:
+
+| Fact                                | Source                                                                                                                                                                                                                                   |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The established manifest            | The handoff reads `result-manifest.json` itself. Its SHA-256 must equal the verifier's `manifestSha256`; only then are `kind`, `version`, `runId` and the `security` role parsed. The version is established only when all of that holds |
+| The result's status and codes       | `verifyCpmmActiveWindowResultWithSecurity`. Its source checks (presence, digests, integrity, linkage) and the security role check run without credentials                                                                                |
+| The security role                   | the security check (`status`, `findings`) and the Q projection's `security` (`role`, `integrity`, `recordedManifestSha256`, `readManifestSha256`)                                                                                        |
+| The version the verifier recognised | `projection.result.manifestVersion`, for versions `3`–`5`                                                                                                                                                                                |
+
+**S1 codes:**
+
+| Code                           | Fires when                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MANIFEST_VERSION_UNSUPPORTED` | the version is established and is not `4`. An unestablished version never gives this code                                                                                                                                                                                                                                                                                                                   |
+| `SECURITY_ABSENT`              | the established manifest records no security role (versions `1`–`2`) or records it `ABSENT`, or the security check reports `ABSENT`                                                                                                                                                                                                                                                                         |
+| `EVIDENCE_INTEGRITY_FAILED`    | the manifest is unreadable, does not hash to the verifier's digest, or does not parse with its kind and an integer version; the result status is `INTEGRITY_FAILED`; any `ROLE_INTEGRITY_FAILED:*`, `SOURCE_INTEGRITY_FAILED:*` or `SOURCE_DIGEST_MISMATCH:*` code; the security role is `INVALID` or its bundle's integrity `FAILED`; the established version differs from the one the verifier recognised |
+| `EVIDENCE_MISSING`             | any `SOURCE_MISSING:<role>` code (`SOURCE_MISSING:SECURITY` included), or the security check reports `SOURCE_MISSING`                                                                                                                                                                                                                                                                                       |
+| `EVIDENCE_BINDING_MISMATCH`    | any `SOURCE_BINDING_MISMATCH:*`, `SOURCE_LINKAGE_MISMATCH`, `SOURCE_WINDOW_SEMANTICS_MISMATCH`, `SOURCE_ROLE_UNEXPECTED:*`, `ROLE_ABSENCE_CONTRADICTED:*`, `ROLE_TABLE_INCONSISTENT` or `HISTORY_EVIDENCE_IN_V4_BUNDLE` code, or a security digest recorded in the result that differs from the one read                                                                                                    |
+| `SECURITY_CHECK_FAILED`        | the security role check reports `FAILED`, whatever its findings                                                                                                                                                                                                                                                                                                                                             |
+| `EVIDENCE_NOT_VERIFIED`        | fail-closed: the status is `SOURCE_FAILED`, or a `SOURCE_*` or `ROLE_*` code is present (for example `ROLE_REPLAY_MISMATCH:*`), and none of the four codes above fired; or the status is `SECURITY_ROLE_REQUIRES_ASYNC_VERIFICATION` or one the handoff does not recognise                                                                                                                                  |
+| `PAPER_ONLY`                   | the execution context is not `PAPER_SIMULATION` or `BACKTEST`                                                                                                                                                                                                                                                                                                                                               |
+
+The statuses `VERIFIED`, `ANALYSIS_UNAVAILABLE`, `DECISION_STATE_INCONSISTENT`,
+`CLAIMS_INCONSISTENT` and `RECOMPUTATION_MISMATCH` raise no S1 code by themselves: Q judges them at
+S2. `binding.verified` is `true` only when S1 passed.
+
+**The cases kept apart** (AW05 is V4, `DECIDED_REFUSED`; the independent reviewer reproduced the
+verifier results of the second and third rows):
+
+| Bundle                                                            | Verifier result                                                  | S1                                             | S2                     | S3–S7         |
+| ----------------------------------------------------------------- | ---------------------------------------------------------------- | ---------------------------------------------- | ---------------------- | ------------- |
+| AW05, complete, without credentials                               | `ANALYSIS_UNAVAILABLE`, `[ANALYSIS_CREDENTIALS_NOT_SUPPLIED]`    | `PASSED`                                       | `QUALIFICATION_STATUS` | `NOT_CHECKED` |
+| AW05 without its enumeration directory                            | `SOURCE_FAILED`, `SOURCE_MISSING:ENUMERATION`, security `FAILED` | `[EVIDENCE_MISSING, SECURITY_CHECK_FAILED]`    | `NOT_CHECKED`          | `NOT_CHECKED` |
+| AW05 with a different enumeration bundle                          | `SOURCE_FAILED`, `SOURCE_BINDING_MISMATCH:ENUMERATION`           | `EVIDENCE_BINDING_MISMATCH` first              | `NOT_CHECKED`          | `NOT_CHECKED` |
+| A manifest that is unreadable, or does not hash to the verifier's | `INTEGRITY_FAILED`                                               | `[EVIDENCE_INTEGRITY_FAILED]`, no version code | `NOT_CHECKED`          | `NOT_CHECKED` |
+
+**S2 Qualification:**
+
+| Code                         | Fires when                                                                                                                                                                                                     |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `QUALIFICATION_STATUS`       | Q is absent, its status is not `QUALIFIED`, or its reasons are not empty                                                                                                                                       |
+| `CONTRADICTED_GATE11_INPUTS` | `gate11Inputs` is present without `QUALIFIED`, or absent with it                                                                                                                                               |
+| `CONTRADICTED_FLAGS`         | any Q flag, any paper-flow non-certification, or `gate11Inputs.thresholdsApplied` or `strategyGateAdmitted` is not literal `false`, or a Q flag is missing                                                     |
+| `PROVENANCE_MISMATCH`        | Q's `provenance` is not exactly `VERIFIED_AFTER_CAPTURE`, `NOT_AVAILABLE`, `false`; or `gate11Inputs`' `source`, `bundlerProvenance`, `bundlerMetric` or `requireVerifiedHolders` differs from its fixed label |
+
+**S3 Identity and time:**
+
+| Code                      | Fires when                                                                                                               |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `IDENTITY_MISMATCH`       | the target is missing; the security plan's target differs from it; the candidate's pool or mint differs from it          |
+| `GATE11_BINDING_MISMATCH` | `gate11Inputs.candidateMint` is not `M`, or `gate11Inputs.decisionTimeMs` is not `D`                                     |
+| `STALE_AT_D`              | the cutoff is missing, or `D − cutoff.retrievedAtMs` is outside `[0, 15,000]`                                            |
+| `NOT_AS_OF_D`             | `D` is missing; the conversion time is not `D`; the security plan's or the recomputed section's decision time is not `D` |
+
+**S4 Flow.** `MISSING_<FIELD>` in §2 order: `MISSING_WINDOW_START`, `MISSING_WINDOW_END`,
+`MISSING_EPOCH`, `MISSING_BUYS`, `MISSING_SELLS`, `MISSING_FLOW_RATIO`, `MISSING_UNIT`,
+`MISSING_OUTCOME`, `MISSING_PAPER_ONLY_FLOW_ELIGIBLE`, `MISSING_PAPER_FLOW_ELIGIBLE_AS_OF_DECISION`,
+`MISSING_QUALIFICATION_REASON`, `MISSING_PROVIDER_ASSUMPTIONS`, `MISSING_UNCERTAINTIES`. Then:
+
+| Code                        | Fires when                                                                                                                                                                |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `FLOW_WINDOW_MISMATCH`      | `window.endMs − window.startMs` is not `60,000`, or the paper flow's decision time is not `D`                                                                             |
+| `CONTRADICTED_FLOW_OUTCOME` | the outcome is not `DECIDED_PAPER_FLOW_ELIGIBLE`, the flow status is not `PAPER_FLOW_ELIGIBLE`, either eligibility marker is not `true`, or the unit is not `SWAP_EVENTS` |
+| `CONTRADICTED_EMPTY_WINDOW` | an eligible window with `buys + sells = 0`                                                                                                                                |
+| `FLOW_RATIO_MISMATCH`       | `flowRatio` is not `cpmmPaperFlowRatio(buys, sells)`                                                                                                                      |
+
+**S5 Security values.** `MISSING_<FIELD>` in §2 order: `MISSING_MINT_AUTHORITY_DISABLED`,
+`MISSING_FREEZE_AUTHORITY_DISABLED`, `MISSING_SPL_TOKEN_PROGRAM` (each when the scoped part is absent
+or does not pass on a `FULL` basis), then `MISSING_RUG_SCORE`, `MISSING_HAS_DANGER_RISK`,
+`MISSING_TOP10_HOLDER_PCT`, `MISSING_HOLDERS_COUNT` (also when not an integer) and
+`MISSING_BUNDLER_PCT`. Then `UNIT_OUT_OF_RANGE`: `rugScore` or `holdersCount` below `0`, or
+`top10HolderPct` or `bundlerPct` outside `[0, 1]`. A percentage such as `22` is refused, never
+rescaled.
+
+**S6 LP.** `LP_BINDING_MISMATCH`: the P1 read is absent, or any §3.3 binding rule fails, or the
+recomputed claim or its LP facts are absent. `LP_ARITHMETIC`: any §3.3 re-check fails.
+
+**S7 Market inputs.** MB1–MB7, then `MISSING_<FIELD>` in §3.5 order:
+
+| Field                  | Code                          | Unit            | Window              |
+| ---------------------- | ----------------------------- | --------------- | ------------------- |
+| `liquidityUsd`         | `MISSING_LIQUIDITY`           | `USD`           | `AT_READ`           |
+| `marketCapUsd`         | `MISSING_MARKET_CAP`          | `USD`           | `AT_READ`           |
+| `lmcRatio`             | `MISSING_LMC_RATIO`           | `RATIO`         | `AT_READ`           |
+| `assetAgeSeconds`      | `MISSING_ASSET_AGE`           | `SECONDS`       | `AT_D`              |
+| `volume5mUsd`          | `MISSING_VOLUME5M`            | `USD`           | `m5`                |
+| `buys5m`               | `MISSING_BUYS5M`              | `TXNS`          | `m5`                |
+| `sells5m`              | `MISSING_SELLS5M`             | `TXNS`          | `m5`                |
+| `buyToSellRatio`       | `MISSING_BUY_TO_SELL_RATIO`   | `RATIO`         | `m5`                |
+| `symbol`               | `MISSING_SYMBOL`              | `TEXT`          | `NONE`              |
+| `momentum5mBps`        | `MISSING_MOMENTUM5M`          | `BPS`           | `m5`                |
+| `priceChange1hPct`     | `MISSING_PRICE_CHANGE_1H`     | `PERCENT`       | `h1`                |
+| `maxSingleDisposalUsd` | `MISSING_MAX_SINGLE_DISPOSAL` | `USD`           | `CUTOFF_MINUS_180S` |
+| `spotPriceSol`         | none (not a gate input)       | `SOL_PER_TOKEN` | `AT_READ`           |
+| `spotPriceUsd`         | none (not a gate input)       | `USD_PER_TOKEN` | `AT_READ`           |
+
+- **Presence and range (MB8).** Counts and the age must be non-negative integers, the market cap
+  above `0`, other numbers finite and not negative (momentum and the one-hour change may be
+  negative), and the symbol a non-empty string. `spotPriceSol`, `spotPriceUsd` and the SOL/USD rate
+  are not in the list: they feed only the retest (D7) and USD conversion (D11).
+- **The one-hour change (D9).** `MISSING_PRICE_CHANGE_1H` is listed unless the established branch
+  is shown not to apply. That needs every input of the branch (`liquidityUsd`, `assetAgeSeconds`,
+  `marketCapUsd`, `volume5mUsd`, `buyToSellRatio`, and `holdersCount` from S5) to have passed its own
+  check, and the branch predicate to be false. Otherwise the code is listed.
+- **MB1, `MARKET_SOURCE_UNDECIDED`:** the handoff's evidence is a real bundle (D2 undecided: no
+  market source is admitted for one); a value's source is not exactly one provider read, one account
+  read, or, for synthetic evidence only (D2 (c)), a `SYNTHETIC` value; or provider and account
+  reads are combined in one handoff (D2 and D3 undecided, HM8).
+- **MB2, `MARKET_IDENTITY_MISMATCH`:** the CPMM parser refuses a provider read for an identity
+  reason (`POOL_NOT_FOUND`, `AMBIGUOUS_POOL`, `CHAIN_NOT_SOLANA`, `DEX_NOT_RAYDIUM`,
+  `DEX_LABEL_NOT_CPMM`, `UNSUPPORTED_RAYDIUM_POOL_TYPE`, `UNSUPPORTED_ORIENTATION`,
+  `BASE_MINT_MISMATCH`, `QUOTE_NOT_WSOL`, `POOL_STATE_BINDING_MISMATCH`), always against `P` and `M`;
+  or an account read's pool or mint account is not `P` or `M`.
+- **MB3:** `MARKET_FUTURE_DATED` when dispatched after `D`; `MARKET_COMPLETED_AFTER_D` when not
+  complete in the capture ledger at `D`, or completed after it; `MARKET_STALE_AT_D` when
+  `D − dispatchedAtMs > 15,000`.
+- **MB4, `MARKET_SLOT_MISMATCH`:** an account read's accounts at more than one context slot, account
+  reads at different slots, or a slot below the cutoff slot. A provider read is recorded as
+  `PROVIDER_WINDOW_END_UNKNOWN`.
+- **MB5, `MARKET_EVIDENCE_MISSING`:** a value names a read that was not supplied, or a read lacks its
+  request, its ledger entry (dispatch, completion, HTTP status, `bodyComplete: true`), its complete
+  body or the body's sealed SHA-256.
+- **MB6, `MARKET_NOT_RECOMPUTED`:** the body does not hash to its sealed digest; the parser refuses
+  for a reason that is neither identity nor an unavailable field; a supplied value differs from the
+  one recomputed from its source (`DERIVED` values from their named inputs: `lmcRatio` as liquidity
+  over market cap, `assetAgeSeconds` as `floor((D − pairCreatedAt) / 1,000)`, `buyToSellRatio` as
+  `buys5m / sells5m`, or `buys5m` when `sells5m` is `0`); or the value comes from an account read,
+  which the first pass cannot recompute (F5 is not exposed).
+- **MB7, `MARKET_UNIT_UNLABELLED`:** a value without the unit and window above, without the label
+  `OBSERVED` or `DERIVED` (for a read) or `SYNTHETIC` (for a synthetic value), or a `DERIVED` value
+  without its named inputs.
+- **A read the parser refuses** is reported once: identity reasons by MB2, an unavailable field by
+  that field's `MISSING_<FIELD>`, anything else by MB6. The parser stops at its first unavailable
+  field (symbol, prices, liquidity, market cap, creation time, `m5` counts, `m5` volume), so a body
+  missing several lists only the first. No value from a refused read is used, and the values it
+  sourced are not listed again.
+- **Report fields at S7** (§3.9.2, accepted as report-only): `reportedSymbol` and
+  `indicativeSolUsd`, from a supplied RugCheck report whose `mint` is `M`. They never fill the
+  `symbol` input or convert a USD input. When S7 does not run they are `NOT_CHECKED`.
 
 ### 3.9 Sealed market fields, the disposal measure and extended-window coverage (revision 8; report-only rules accepted 2026-12-09; V5 open)
 
@@ -864,7 +1032,7 @@ request.
 - **D22–D23:** new in revision 8, each with its default. Revision 8 proposes an answer for D3, D11, D12 and D16–D23 and leaves D4 and D9 open. Nothing is adopted.
 - **Until they are decided:** market inputs exist only as `SYNTHETIC` test fixtures, and no handoff output is used with them outside tests.
 
-## 5. Acceptance-test matrix (proposed; offline; none written yet)
+## 5. Acceptance-test matrix (proposed; offline; first pass in implementation, §5.1)
 
 **Synthetic qualifying case `SQ`** (constructed fixtures, verified-result objects injected, no
 credentials):
@@ -879,26 +1047,26 @@ credentials):
 - **Market**: inputs that pass the non-V4 gates are supplied as `SYNTHETIC` (D2 (c)) with an explicit momentum of `0`.
 - **Dev disposal**: `maxSingleDisposalUsd` is supplied as `SYNTHETIC` (D2 (c)), within `5%` of the synthetic liquidity (for example `$500` against `$20,000`, as the existing gate tests use). It is a fixture value only: no real bundle has one (D10).
 
-| Id        | Case                                      | Input                                                                                          | Expected handoff                                         | Expected strategy input or outcome                                                                                                                                                                                                                                                                                                                                                                                      |
-| --------- | ----------------------------------------- | ---------------------------------------------------------------------------------------------- | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **HQ1**   | Synthetic qualifying                      | `SQ`                                                                                           | `ACCEPTED`; record as §2                                 | `CandidateFlowResult`: `3`/`1`, `SUFFICIENT`, `evaluationTimestampMs = D`, window, epoch `1`, `isPaperQualified: false` (D1). `rugMetrics` as `SQ`; `requireVerifiedHolders: true`; `lpBurnPct` `95.00`. Gate 9 passes (`3 >= 1`). Gate 11 passes under the defaults. `DEV_DISPOSAL_GATE` passes on the synthetic value. Report: `WOULD_PASS_GATES_9_AND_11`, `strategyGateAdmitted: false`, no order, wallet unchanged |
-| **HQ2**   | Sell-heavy window                         | `SQ` with `1` buy, `3` sells                                                                   | `ACCEPTED`                                               | Gate 9 `SHORT_HORIZON_FLOW_GATE_FAILED` (shows the counts are not swapped)                                                                                                                                                                                                                                                                                                                                              |
-| **HQ3**   | Concentration above default               | `SQ` with `top10HolderPct` `0.31`                                                              | `ACCEPTED`                                               | Gate 11 `TOP_10_CONCENTRATION_FAILED`                                                                                                                                                                                                                                                                                                                                                                                   |
-| **HQ4**   | Percentage instead of fraction            | `top10HolderPct` `22` or `bundlerPct` `4.4`                                                    | `REFUSED: UNIT_OUT_OF_RANGE`                             | nothing handed over                                                                                                                                                                                                                                                                                                                                                                                                     |
-| **HQ5**   | Empty "eligible" window                   | eligible outcome with `0`/`0`                                                                  | `REFUSED: CONTRADICTED_EMPTY_WINDOW`                     | nothing                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| **HQ6**   | Stale at `D`                              | cutoff retrieved `15,001 ms` before `D`                                                        | `REFUSED: STALE_AT_D`                                    | nothing                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| **HQ7**   | Converted after `D`                       | conversion time `D + 1` ms, or wall clock                                                      | `REFUSED: NOT_AS_OF_D`                                   | nothing                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| **HQ8**   | Production context                        | `executionContext: "PRODUCTION"`                                                               | `REFUSED: PAPER_ONLY`                                    | nothing                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| **HQ9**   | Identity                                  | `candidate.poolId ≠ P`; `gate11Inputs.candidateMint ≠ M`; `gate11Inputs.decisionTimeMs ≠ D`    | `REFUSED: IDENTITY_MISMATCH` / `GATE11_BINDING_MISMATCH` | nothing                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| **HQ10**  | Ratio inconsistent                        | `flowRatio` `2.5` with `3`/`1`                                                                 | `REFUSED: FLOW_RATIO_MISMATCH`                           | nothing                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| **HQ11**  | A flag set                                | any flag `true`, or `strategyGateAdmitted: true`                                               | `REFUSED: CONTRADICTED_FLAGS`                            | nothing                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| **HQ12**  | Provenance relabelled                     | `bundlerProvenance` other than `PROVIDER_REPORTED_UNVERIFIED`                                  | `REFUSED: PROVENANCE_MISMATCH`                           | nothing                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| **HQ13**  | Not qualified                             | V3 result (`REQUIREMENTS_UNDECIDED`); `NOT_QUALIFIED`; `CONTRADICTED`; `NOT_EVALUABLE`         | `REFUSED: QUALIFICATION_STATUS`                          | nothing                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| **HQ14**  | `gate11Inputs` without `QUALIFIED`        | status `REQUIREMENTS_UNDECIDED` with `gate11Inputs` present                                    | `REFUSED: CONTRADICTED_GATE11_INPUTS`                    | nothing                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| **HQ15**  | Missing value                             | any §2 field `null` or absent (for example `holdersCount`)                                     | `REFUSED: MISSING_<FIELD>`                               | nothing; never a default                                                                                                                                                                                                                                                                                                                                                                                                |
-| **HQ16**  | Missing momentum (D4)                     | `SQ` with `momentum5mBps` absent                                                               | `ACCEPTED`                                               | `REFUSED_MOMENTUM_UNAVAILABLE` before the gates; never `0`                                                                                                                                                                                                                                                                                                                                                              |
-| **HQ16a** | Missing developer-disposal evidence (D10) | `SQ` with `maxSingleDisposalUsd` absent, `null` or not finite; also any real bundle today (F1) | `REFUSED: MISSING_MAX_SINGLE_DISPOSAL`                   | nothing handed over; no gate runs and nothing is evaluated on `0`. The report carries the diagnostic `DEV_DISPOSAL_GATE: NOT_EVALUABLE` (reason: no developer-disposal evidence), which is not a gate outcome and not a pass                                                                                                                                                                                            |
-| **HQ17**  | Determinism                               | `SQ` twice                                                                                     | byte-identical records                                   | identical inputs                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Id        | Case                                      | Input                                                                                          | Expected handoff                                                   | Expected strategy input or outcome                                                                                                                                                                                                                                                                                                                                                                                      |
+| --------- | ----------------------------------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **HQ1**   | Synthetic qualifying                      | `SQ`                                                                                           | `ACCEPTED`; record as §2                                           | `CandidateFlowResult`: `3`/`1`, `SUFFICIENT`, `evaluationTimestampMs = D`, window, epoch `1`, `isPaperQualified: false` (D1). `rugMetrics` as `SQ`; `requireVerifiedHolders: true`; `lpBurnPct` `95.00`. Gate 9 passes (`3 >= 1`). Gate 11 passes under the defaults. `DEV_DISPOSAL_GATE` passes on the synthetic value. Report: `WOULD_PASS_GATES_9_AND_11`, `strategyGateAdmitted: false`, no order, wallet unchanged |
+| **HQ2**   | Sell-heavy window                         | `SQ` with `1` buy, `3` sells                                                                   | `ACCEPTED`                                                         | Gate 9 `SHORT_HORIZON_FLOW_GATE_FAILED` (shows the counts are not swapped)                                                                                                                                                                                                                                                                                                                                              |
+| **HQ3**   | Concentration above default               | `SQ` with `top10HolderPct` `0.31`                                                              | `ACCEPTED`                                                         | Gate 11 `TOP_10_CONCENTRATION_FAILED`                                                                                                                                                                                                                                                                                                                                                                                   |
+| **HQ4**   | Percentage instead of fraction            | `top10HolderPct` `22` or `bundlerPct` `4.4`                                                    | `REFUSED: UNIT_OUT_OF_RANGE`                                       | nothing handed over                                                                                                                                                                                                                                                                                                                                                                                                     |
+| **HQ5**   | Empty "eligible" window                   | eligible outcome with `0`/`0`                                                                  | `REFUSED: CONTRADICTED_EMPTY_WINDOW`                               | nothing                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| **HQ6**   | Stale at `D`                              | cutoff retrieved `15,001 ms` before `D`                                                        | `REFUSED: STALE_AT_D`                                              | nothing                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| **HQ7**   | Converted after `D`                       | conversion time `D + 1` ms, or wall clock                                                      | `REFUSED: NOT_AS_OF_D`                                             | nothing                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| **HQ8**   | Production context                        | `executionContext: "PRODUCTION"`                                                               | `REFUSED: PAPER_ONLY`                                              | nothing                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| **HQ9**   | Identity                                  | `candidate.poolId ≠ P`; `gate11Inputs.candidateMint ≠ M`; `gate11Inputs.decisionTimeMs ≠ D`    | `REFUSED: IDENTITY_MISMATCH` / `GATE11_BINDING_MISMATCH`           | nothing                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| **HQ10**  | Ratio inconsistent                        | `flowRatio` `2.5` with `3`/`1`                                                                 | `REFUSED: FLOW_RATIO_MISMATCH`                                     | nothing                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| **HQ11**  | A flag set                                | any flag `true`, or `strategyGateAdmitted: true`                                               | `REFUSED: CONTRADICTED_FLAGS`                                      | nothing                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| **HQ12**  | Provenance relabelled                     | `bundlerProvenance` other than `PROVIDER_REPORTED_UNVERIFIED`                                  | `REFUSED: PROVENANCE_MISMATCH`                                     | nothing                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| **HQ13**  | Not qualified                             | V3 result (`REQUIREMENTS_UNDECIDED`); `NOT_QUALIFIED`; `CONTRADICTED`; `NOT_EVALUABLE`         | `REFUSED: QUALIFICATION_STATUS`                                    | nothing                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| **HQ14**  | `gate11Inputs` without `QUALIFIED`        | status `REQUIREMENTS_UNDECIDED` with `gate11Inputs` present                                    | `REFUSED: CONTRADICTED_GATE11_INPUTS`                              | nothing                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| **HQ15**  | Missing value                             | any §2 field `null` or absent (for example `holdersCount`)                                     | `REFUSED: MISSING_<FIELD>`                                         | nothing; never a default                                                                                                                                                                                                                                                                                                                                                                                                |
+| **HQ16**  | Missing momentum (D4)                     | `SQ` with `momentum5mBps` absent                                                               | `REFUSED: MISSING_MOMENTUM5M` (revision 9: S1–S6 pass, S7 refuses) | nothing handed over; never `0`. Gate 9 is `NOT_EVALUABLE` (`INPUT_MISSING:momentum5mBps`). Revision 9 replaces "`ACCEPTED`, then `REFUSED_MOMENTUM_UNAVAILABLE`", which needed a strategy-side refusal                                                                                                                                                                                                                  |
+| **HQ16a** | Missing developer-disposal evidence (D10) | `SQ` with `maxSingleDisposalUsd` absent, `null` or not finite; also any real bundle today (F1) | `REFUSED: MISSING_MAX_SINGLE_DISPOSAL`                             | nothing handed over; no gate runs and nothing is evaluated on `0`. The report carries the diagnostic `DEV_DISPOSAL_GATE: NOT_EVALUABLE` (reason: no developer-disposal evidence), which is not a gate outcome and not a pass                                                                                                                                                                                            |
+| **HQ17**  | Determinism                               | `SQ` twice                                                                                     | byte-identical records                                             | identical inputs                                                                                                                                                                                                                                                                                                                                                                                                        |
 
 **LP path cases** (§3.3; synthetic security-verification objects injected, plus the sealed capture 05 bundle read credential-free):
 
@@ -998,6 +1166,29 @@ _Five-minute counts and the V5 retrieval split_ (§3.9.4, §3.9.6):
 - **HX2**: the wallet (`7f2c2353…ed9`) and every sealed manifest are unchanged after the suite runs.
 - **HX3**: no handoff output contains a `true` admission or qualification flag.
 
+### 5.1 First-pass scope (revision 9)
+
+The first pass is offline, credential-free and local. It is built in slices, one commit each, and
+each commit passes the pilot handoff's pin check:
+
+| Slice | Content                                                                                        | Rows                                                     |
+| ----- | ---------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| A     | this revision: §7, the S1 contract, the code table, HQ16, this scope                           | —                                                        |
+| B     | the stage table, the refusal engine, the report and its canonical JSON                         | HP1–HP3, HP6 (order only); table and code-table drift    |
+| C     | S1–S5 from the verifier outputs, with the S1 sources of §3.8.1                                 | HQ1–HQ15, HQ17; the S1 distinctions; version `5` refused |
+| D     | S6, the LP path P1                                                                             | HL1–HL7                                                  |
+| E     | S7, the market binding and presence                                                            | HM1–HM9, HQ16, HQ16a, HS3–HS5; a real bundle at S7       |
+| F     | gate diagnostics, A1/A2 and limitations                                                        | HM10, HP4, HP5, HP7                                      |
+| G     | the §3.9 measurements as pure functions                                                        | HD2–HD7, HC4, HC6, HC7                                   |
+| H     | the credential-free CLI and loader, the sealed-bundle tests, HX1–HX3 and the guarded V4 golden | HL8, HR1–HR5                                             |
+
+- **Deferred** (each its own later approval): HS1 and HS2 (F5 exposure); HD1, HD8, HC1–HC3 (a reader
+  for the bootstrap page's records); HC5 (V5 integration). The credentialed results of HR5, HD8 and
+  HC2 stay documented expectations until a local credential load is approved.
+- **Before slice F**, diagnostics are not in the report. Strategy inputs appear only on `ACCEPTED`,
+  and only synthetic evidence can be accepted: a real bundle refuses at S7 with
+  `MARKET_SOURCE_UNDECIDED` until D2 is decided.
+
 ## 6. What stays out
 
 The following stay out of this design:
@@ -1016,8 +1207,10 @@ The following stay out of this design:
 
 ## 7. Order
 
+Revision 9 (Option C) puts the offline implementation before the first capture:
+
 1. Review this design, the evidence-source review and the V5 contract, and decide D1–D23, or leave them at their defaults. **Done for revision 8's report-only rules (2026-12-09).** The V5 design was accepted at contract revision 5 (2026-12-09). D22's adoption and the V5 profile in code stay open. Any V5 profile needs its reviewed contract and its own packet before any use, and V4 stays the path for the first qualifying capture.
-2. A reviewed V4 evidence capture: a separately approved packet on a pool with a plausible fit, a live capture, and a review of its credentialed verification.
-3. Implement the handoff and the matrix offline.
-4. Review.
-5. A separate decision on strategy wiring.
+2. Implement the handoff and the matrix offline (§5.1). One local commit per slice; a push, a pull request and a merge are separate approvals.
+3. An independent review of the implementation.
+4. A reviewed V4 evidence capture: a separately approved packet on a pool with a plausible fit (the live-search pause is lifted separately), a live capture, a review of its credentialed verification, and then the handoff run on it and its report reviewed.
+5. A separate decision on strategy wiring, only after step 4.
