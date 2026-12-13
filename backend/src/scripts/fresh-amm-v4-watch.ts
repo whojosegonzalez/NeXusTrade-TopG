@@ -6,10 +6,13 @@
  *
  * 1. `BoundedAmmV4CreationWatch`: one WebSocket connection, one logsSubscribe on the pinned fee
  *    destination, no reconnect or retry, at most one qualifying notification, 900 s ceiling and the
- *    reviewed message, keepalive and cleanup limits.
+ *    reviewed message, keepalive and cleanup limits. The explicit `--policy 4h` selects the
+ *    reviewed four-hour policy instead (14,400 s ceiling, 720 pings, 2,048 control frames); the
+ *    sealed evidence records the policy and is verified under it.
  * 2. `executeWatchCandidateValidation`: only after a captured notification and settled cleanup; at
  *    most one transaction retrieval and one market request (10 s timeouts, 1 MiB responses, the
- *    reviewed pacing), bounded by min(notification receipt + 30 s, watch start + 930 s).
+ *    reviewed pacing), bounded by min(notification receipt + 30 s, watch start + 930 s), or
+ *    watch start + 14,430 s under the four-hour policy.
  * 3. `sealWatchEvidence`: every terminal path is sealed with its original cause; credentials are
  *    passed explicitly for redaction. A write failure is reported and never triggers reacquisition.
  * 4. `verifyWatchEvidence`: integrity, completeness and confirmed selection reported separately.
@@ -38,7 +41,10 @@ import {
 import {
   DEFAULT_WATCH_VALIDATION_LIMITS,
   OVERALL_SESSION_DEADLINE_MS,
+  WATCH_RUN_POLICY_15M,
+  WATCH_RUN_POLICY_4H,
   executeWatchCandidateValidation,
+  type ReviewedWatchRunPolicy,
   type WatchCandidateValidationResult,
 } from "../candidate-scanner/AmmV4WatchCandidateValidation.js";
 import {
@@ -86,6 +92,36 @@ export const WATCH_RUN_POLICY = Object.freeze({
   }),
 });
 
+/**
+ * The reviewed four-hour plan policy (AMM_V4_WATCH_4H_V1, selected only by `--policy 4h`): the
+ * same one-connection, one-subscription, first-notification and two-read rules; only the duration,
+ * keepalive and control-frame ceilings and the validation backstop differ.
+ */
+export const WATCH_RUN_POLICY_FOUR_HOUR = Object.freeze({
+  id: WATCH_RUN_POLICY_4H.id,
+  webSocket: Object.freeze({
+    ...WATCH_RUN_POLICY.webSocket,
+    limits: WATCH_RUN_POLICY_4H.collectorLimits,
+  }),
+  validation: Object.freeze({
+    ...WATCH_RUN_POLICY.validation,
+    deadline: "min(notification receipt + 30 s, watch start + 14,430 s)",
+    overallSessionDeadlineMs: WATCH_RUN_POLICY_4H.overallSessionDeadlineMs,
+  }),
+});
+
+/** `--policy` values: the original 15-minute policy (default) and the four-hour policy. */
+export const WATCH_POLICY_NAMES = Object.freeze(["15m", "4h"] as const);
+export type WatchPolicyName = (typeof WATCH_POLICY_NAMES)[number];
+const RUN_POLICIES: Readonly<Record<WatchPolicyName, ReviewedWatchRunPolicy>> = Object.freeze({
+  "15m": WATCH_RUN_POLICY_15M,
+  "4h": WATCH_RUN_POLICY_4H,
+});
+const PLAN_POLICIES = Object.freeze({
+  "15m": WATCH_RUN_POLICY,
+  "4h": WATCH_RUN_POLICY_FOUR_HOUR,
+});
+
 /** Same pattern as the sealer's run names: the output is one new directory in the precheck root. */
 const RUN_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
@@ -98,11 +134,12 @@ export const WATCH_EXIT_CODES = Object.freeze({
 });
 
 export const WATCH_USAGE = [
-  "Usage: fresh-amm-v4-watch [--help] | --out-dir <dir> [--live] | --verify <dir>",
+  "Usage: fresh-amm-v4-watch [--help] | --out-dir <dir> [--policy 15m|4h] [--live] | --verify <dir>",
   "  --help            Print this usage and the proposed plan (nothing loaded, opened or written).",
   "  --out-dir <dir>   A new directory directly inside data/research/prechecks/ (default: dry run).",
+  "  --policy 15m|4h   The reviewed watch policy (default 15m; 4h = 14,400 s watch, 720 pings).",
   "  --live            Acquire: one bounded watch, validation and sealing (separate approval required).",
-  "  --verify <dir>    Verify a sealed watch run offline (no configuration, no network).",
+  "  --verify <dir>    Verify a sealed watch run offline under the policy it recorded (no network).",
   "Exit codes: 0 confirmed or informational, 1 invalid input or error, 3 not confirmed,",
   "            4 integrity failure, 5 sealing failed.",
 ].join("\n");
@@ -185,7 +222,11 @@ function cliError(message: string): Error {
   return new Error(`[CLI_INVALID_ARG] ${message}`);
 }
 
-export function buildWatchPlan(outDirRelative: string, mode: "DRY_RUN" | "LIVE") {
+export function buildWatchPlan(
+  outDirRelative: string,
+  mode: "DRY_RUN" | "LIVE",
+  policy: WatchPolicyName = "15m",
+) {
   return {
     kind: "PAPER_FRESH_AMM_V4_WATCH_RUN_PLAN",
     executionContext: "PAPER_SIMULATION",
@@ -199,7 +240,7 @@ export function buildWatchPlan(outDirRelative: string, mode: "DRY_RUN" | "LIVE")
       market:
         "https://api.dexscreener.com/latest/dex/tokens/<decoded candidate mint> (the runner's endpoint)",
     },
-    policy: WATCH_RUN_POLICY,
+    policy: PLAN_POLICIES[policy],
     startWindow: PLANNING_START_WINDOW,
     sequence: [
       "Validate the new output directory (refuse an existing one) before any transport",
@@ -220,7 +261,11 @@ export function buildWatchPlan(outDirRelative: string, mode: "DRY_RUN" | "LIVE")
 type Parsed =
   | { readonly mode: "HELP" }
   | { readonly mode: "VERIFY"; readonly dir: string }
-  | { readonly mode: "DRY_RUN" | "LIVE"; readonly outDir: string };
+  | {
+      readonly mode: "DRY_RUN" | "LIVE";
+      readonly outDir: string;
+      readonly policy: WatchPolicyName;
+    };
 
 function parseCli(rawArgs: readonly string[]): Parsed {
   let values: Record<string, string | boolean | undefined>;
@@ -232,6 +277,7 @@ function parseCli(rawArgs: readonly string[]): Parsed {
         help: { type: "boolean" },
         live: { type: "boolean" },
         "out-dir": { type: "string" },
+        policy: { type: "string" },
         verify: { type: "string" },
       },
       strict: true,
@@ -252,8 +298,10 @@ function parseCli(rawArgs: readonly string[]): Parsed {
     return { mode: "HELP" };
   }
   if (values.verify !== undefined) {
-    if (values.live === true || values["out-dir"] !== undefined) {
-      throw cliError("--verify cannot be combined with --live or --out-dir");
+    if (values.live === true || values["out-dir"] !== undefined || values.policy !== undefined) {
+      throw cliError(
+        "--verify cannot be combined with --live, --out-dir or --policy (the sealed run names its policy)",
+      );
     }
     if (typeof values.verify !== "string" || values.verify === "") {
       throw cliError("--verify needs a sealed run directory");
@@ -262,7 +310,15 @@ function parseCli(rawArgs: readonly string[]): Parsed {
   }
   const rawOut = typeof values["out-dir"] === "string" ? values["out-dir"] : "";
   if (rawOut === "") throw cliError("--out-dir is required (a new directory)");
-  return { mode: values.live === true ? "LIVE" : "DRY_RUN", outDir: rawOut };
+  const policy = values.policy ?? "15m";
+  if (!(WATCH_POLICY_NAMES as readonly unknown[]).includes(policy)) {
+    throw cliError("--policy must be 15m or 4h");
+  }
+  return {
+    mode: values.live === true ? "LIVE" : "DRY_RUN",
+    outDir: rawOut,
+    policy: policy as WatchPolicyName,
+  };
 }
 
 /** A new run directory directly inside the precheck root (checked before anything is opened). */
@@ -375,14 +431,16 @@ export async function runFreshAmmV4Watch(
   }
 
   const target = resolveNewRunDir(projectRoot, parsed.outDir);
-  const plan = buildWatchPlan(target.rel, parsed.mode);
+  const plan = buildWatchPlan(target.rel, parsed.mode, parsed.policy);
   const planJson = serializeJsonPreservingBigInts(plan);
   const planDigestSha256 = sha256(planJson);
+  const runPolicy = RUN_POLICIES[parsed.policy];
   if (parsed.mode === "DRY_RUN") {
     log(
       "[DRY_RUN] No configuration loaded, no transport opened, no request sent, nothing written.",
     );
     log(`[DRY_RUN] Live execution: ${PRECHECK_APPROVAL_STATUS}`);
+    if (runPolicy !== WATCH_RUN_POLICY_15M) log(`[DRY_RUN] Watch policy: ${runPolicy.id}`);
     log(`[DRY_RUN] Plan digest (sha256): ${planDigestSha256}`);
     log(planJson);
     return { mode: "DRY_RUN", exitCode: WATCH_EXIT_CODES.OK, planDigestSha256 };
@@ -398,7 +456,17 @@ export async function runFreshAmmV4Watch(
   const endpoints = resolveSolanaEndpoints(env);
   if (!endpoints.ok) throw new Error(endpoints.error);
   const { rpcUrl, wsUrl: wssUrl } = endpoints;
-  return runLive({ deps, log, projectRoot, target, plan, planDigestSha256, rpcUrl, wssUrl });
+  return runLive({
+    deps,
+    log,
+    projectRoot,
+    target,
+    plan,
+    planDigestSha256,
+    rpcUrl,
+    wssUrl,
+    runPolicy,
+  });
 }
 
 async function runLive(a: {
@@ -410,6 +478,8 @@ async function runLive(a: {
   planDigestSha256: string;
   rpcUrl: string;
   wssUrl: string;
+  /** The reviewed policy this run is bound to (collector limits, validation backstop, seal). */
+  runPolicy: ReviewedWatchRunPolicy;
 }): Promise<FreshAmmV4WatchResult> {
   const { deps, log, target } = a;
   const clock = deps.clock ?? (() => Date.now());
@@ -417,6 +487,7 @@ async function runLive(a: {
   const stage = (s: WatchRunStageBoundary) => deps.onStage?.(s);
   log(`[LIVE] ${PRECHECK_APPROVAL_STATUS}`);
   log(`[LIVE] Plan digest (sha256): ${a.planDigestSha256}`);
+  if (a.runPolicy !== WATCH_RUN_POLICY_15M) log(`[LIVE] Watch policy: ${a.runPolicy.id}`);
 
   // The output location is re-checked immediately before the transport can open.
   if (existsSync(target.outDir)) {
@@ -446,7 +517,7 @@ async function runLive(a: {
     }
   };
 
-  // 1. The bounded watch (reviewed limits; nothing overridden).
+  // 1. The bounded watch (the bound policy's reviewed limits; nothing else overridden).
   stage("BEFORE_WATCH");
   let watchResult: BoundedAmmV4CreationWatchResult;
   try {
@@ -456,6 +527,7 @@ async function runLive(a: {
       clock,
       timers: deps.timers,
       abortSignal: signal,
+      limits: a.runPolicy.collectorLimits,
     });
     watchResult = await watch.start();
   } catch (err) {
@@ -496,6 +568,7 @@ async function runLive(a: {
         clock,
         timers: deps.timers,
         abortSignal: signal,
+        watchPolicy: a.runPolicy.sealed,
       });
       cause =
         validation.outcome === "OPERATOR_CANCELLED"
@@ -534,6 +607,7 @@ async function runLive(a: {
     watchResult,
     validation,
     terminalCause: cause,
+    policyContext: { watchPolicy: a.runPolicy.sealed },
     credentials: { rpcUrl: a.rpcUrl, wssUrl: a.wssUrl },
     clock,
     writeEvidenceFile: deps.writeEvidenceFile,

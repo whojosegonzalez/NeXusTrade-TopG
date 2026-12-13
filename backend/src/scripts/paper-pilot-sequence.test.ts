@@ -6,6 +6,8 @@
  * The driver is passed as an encoded command (no script file is executed) and loads the core from
  * its text.
  * The entry script is only parsed (its parameter sets), never run.
+ * Clock checks (four-hour policy) are stubbed too: no time server is ever queried; each scripted
+ * answer is a synthetic w32tm result judged by the core's pure parser.
  */
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -53,7 +55,13 @@ interface Scenario {
   children?: Partial<Record<Step, ChildAnswer>>;
   waitStops?: boolean;
   cancelAfter?: string;
+  /** Four-hour policy: the watch policy, the clock server and the scripted clock answers in order. */
+  watchPolicy?: string;
+  clockServer?: string | null;
+  clock?: ClockAnswer[];
+  noClockHook?: boolean;
 }
+type ClockAnswer = { code: number; output: string } | { none: true };
 
 interface Outcome {
   name: string;
@@ -124,6 +132,43 @@ const withChildren = (over: Partial<Record<Step, ChildAnswer>>, mode?: "WATCH" |
   ...over,
 });
 
+// Synthetic w32tm /stripchart /samples:1 results (the shape the clock-check README records).
+const W32TM_HEAD =
+  "Tracking time.example.invalid [192.0.2.1:123].\nCollecting 1 samples.\nThe current time is 12/12/2026 10:00:00.";
+const sample = (delay: string, offset: string, code = 0): ClockAnswer => ({
+  code,
+  output: `${W32TM_HEAD}\n10:00:00, d:${delay}s o:${offset}s  [                 *                 ]`,
+});
+const CLOCK_PASS = sample("+00.0400000", "+00.1200000");
+const CLOCK_FAIL = sample("+00.0400000", "+02.5000000");
+const CLOCK_BAND = sample("+00.1000000", "-00.9800000");
+const CLOCK_ERROR: ClockAnswer = {
+  code: 0,
+  output: `${W32TM_HEAD}\n10:00:00, error: 0x800705B4`,
+};
+/** Parser cases: [label, answer, expected status]. */
+const CLOCK_CASES: [string, ClockAnswer, "PASS" | "FAIL" | "INCONCLUSIVE"][] = [
+  ["small offset", CLOCK_PASS, "PASS"],
+  ["negative offset inside the tolerance", sample("+00.0400000", "-00.9000000"), "PASS"],
+  ["exactly at the tolerance", sample("+01.0000000", "+00.5000000"), "PASS"],
+  ["offset beyond the tolerance", CLOCK_FAIL, "FAIL"],
+  ["negative offset beyond the tolerance", sample("+00.0400000", "-01.2000000"), "FAIL"],
+  ["delay straddles the tolerance", CLOCK_BAND, "INCONCLUSIVE"],
+  ["error line", CLOCK_ERROR, "INCONCLUSIVE"],
+  ["non-zero exit with a sample", sample("+00.0400000", "+00.1200000", 1), "INCONCLUSIVE"],
+  [
+    "two samples",
+    {
+      code: 0,
+      output: `${(CLOCK_PASS as { output: string }).output}\n10:00:02, d:+00.0400000s o:+00.1200000s`,
+    },
+    "INCONCLUSIVE",
+  ],
+  ["no sample", { code: 0, output: W32TM_HEAD }, "INCONCLUSIVE"],
+  ["comma decimals", sample("+00,0400000", "+00,1200000"), "INCONCLUSIVE"],
+  ["empty output", { code: 0, output: "" }, "INCONCLUSIVE"],
+];
+
 // ---------------------------------------------------------------------------------------------
 // The PowerShell driver (stubs only)
 // ---------------------------------------------------------------------------------------------
@@ -168,11 +213,26 @@ foreach ($sc in $scenarios) {
     }
     Log = { param($Line) [void]$logs.Add([string]$Line) }
   }
+  $clockIndex = @{ i = 0 }
+  if (-not $sc.noClockHook) {
+    $hooks.ClockCheck = {
+      param([string]$Server)
+      [void]$calls.Add(@{ step = 'CLOCK'; args = @($Server) })
+      $answers = @($sc.clock)
+      if ($clockIndex.i -ge $answers.Count) { return @{ Code = 99; Output = 'UNSCRIPTED' } }
+      $a = $answers[$clockIndex.i]
+      $clockIndex.i++
+      if ($null -ne (& $prop $a 'none')) { return $null }
+      return @{ Code = [int]$a.code; Output = [string]$a.output }
+    }
+  }
   $config = @{
     Mode = $sc.mode; PinnedCommit = $sc.pinned; EvidenceOutDir = $sc.evidence; PilotOutDir = $sc.pilot
     Execute = [bool]$sc.execute; WalletSha256 = $sc.expectedWallet
     Scripts = @{ Handoff = $sc.scripts.Handoff; Precheck = $sc.scripts.Precheck; Watch = $sc.scripts.Watch; Runner = $sc.scripts.Runner }
   }
+  if ($null -ne (& $prop $sc 'watchPolicy')) { $config.WatchPolicy = [string]$sc.watchPolicy }
+  if ($null -ne (& $prop $sc 'clockServer')) { $config.ClockServer = [string]$sc.clockServer }
   try { $r = Invoke-PilotSequence -Config $config -Hooks $hooks } catch { $r = @{ Outcome = 'DRIVER_ERROR'; Failure = ($_.Exception.Message + ' ' + $_.InvocationInfo.PositionMessage); CheckFailures = @(); Steps = @() } }
   [void]$out.Add(@{ name = $sc.name; result = $r; calls = @($calls); waits = @($waits); logs = @($logs) })
 }
@@ -186,12 +246,23 @@ $params = @($ast.ParamBlock.Parameters | ForEach-Object {
     name = $p.Name.VariablePath.UserPath
     sets = @($attrs | ForEach-Object { @($_.NamedArguments | Where-Object { $_.ArgumentName -eq 'ParameterSetName' } | ForEach-Object { $_.Argument.Value }) })
     mandatory = @($attrs | ForEach-Object { @($_.NamedArguments | Where-Object { $_.ArgumentName -eq 'Mandatory' }) }).Count -gt 0
+    validateSet = @($p.Attributes | Where-Object { $_.TypeName.Name -eq 'ValidateSet' } | ForEach-Object { @($_.PositionalArguments | ForEach-Object { $_.Value }) })
+    default = $(if ($null -ne $p.DefaultValue) { $p.DefaultValue.Extent.Text } else { $null })
   }
 })
+# The clock-sample parser on synthetic w32tm results (pure; nothing is queried).
+$clockParse = @()
+if ($env:PILOT_CLOCK_CASES) {
+  $clockParse = @(([IO.File]::ReadAllText($env:PILOT_CLOCK_CASES) | ConvertFrom-Json) | ForEach-Object {
+    $c = ConvertFrom-PilotClockSample -Result @{ Code = [int]$_.code; Output = [string]$_.output }
+    @{ label = $_.label; status = $c.Status; offset = $c.OffsetSec; delay = $c.DelaySec; reason = $c.Reason }
+  })
+}
 $coreErrors = $null
 [void][System.Management.Automation.Language.Parser]::ParseFile($env:PILOT_CORE, [ref]$tokens, [ref]$coreErrors)
 $report = @{
   scenarios = @($out); entryParseErrors = @($errors).Count; coreParseErrors = @($coreErrors).Count
+  clockParse = @($clockParse)
   entryParams = $params; defaultSet = [string]($ast.ParamBlock.Attributes | Where-Object { $_.TypeName.Name -eq 'CmdletBinding' } | ForEach-Object { $_.NamedArguments | Where-Object { $_.ArgumentName -eq 'DefaultParameterSetName' } | ForEach-Object { $_.Argument.Value } })
 }
 Write-Output ('PILOT_SEQUENCE_TEST_REPORT ' + ($report | ConvertTo-Json -Depth 10 -Compress))
@@ -387,6 +458,61 @@ function scenarios(): Scenario[] {
       }),
     },
   ];
+  // The four-hour policy: --policy 4h and the two clock checks (stubbed answers only).
+  const fourHour = (s: Scenario): Scenario => ({
+    watchPolicy: "4h",
+    clockServer: "time.example.invalid",
+    ...s,
+  });
+  list.push(
+    fourHour({ name: "4h inert", execute: false, children: happy() }),
+    fourHour({ name: "4h success", clock: [CLOCK_PASS, CLOCK_PASS], children: happy() }),
+    fourHour({
+      name: "4h wait then allowed",
+      clock: [CLOCK_PASS, CLOCK_PASS],
+      children: withChildren({ HANDOFF_FIRST: wait(200_000) }),
+    }),
+    fourHour({ name: "4h preflight fails", clock: [CLOCK_FAIL], children: happy() }),
+    fourHour({ name: "4h preflight error", clock: [CLOCK_ERROR], children: happy() }),
+    fourHour({ name: "4h preflight returns nothing", clock: [{ none: true }], children: happy() }),
+    fourHour({
+      name: "4h watch not confirmed (exit 3)",
+      clock: [CLOCK_PASS, CLOCK_PASS],
+      children: withChildren({ DISCOVERY_LIVE: exit(3) }),
+    }),
+    fourHour({ name: "4h recheck fails", clock: [CLOCK_PASS, CLOCK_FAIL], children: happy() }),
+    fourHour({
+      name: "4h recheck inconclusive",
+      clock: [CLOCK_PASS, CLOCK_BAND],
+      children: happy(),
+    }),
+    fourHour({
+      name: "4h handoff expired after the recheck",
+      clock: [CLOCK_PASS, CLOCK_PASS],
+      children: withChildren({ HANDOFF_FIRST: refused("START_WINDOW_EXPIRED") }),
+    }),
+    fourHour({
+      name: "4h cancel before the recheck",
+      clock: [CLOCK_PASS, CLOCK_PASS],
+      cancelAfter: "DISCOVERY_LIVE",
+      children: happy(),
+    }),
+    fourHour({
+      name: "4h in precheck mode",
+      mode: "PRECHECK",
+      clock: [CLOCK_PASS, CLOCK_PASS],
+      children: happy("PRECHECK"),
+    }),
+    fourHour({
+      name: "4h without a clock server",
+      clockServer: null,
+      clock: [CLOCK_PASS],
+      children: happy(),
+    }),
+    fourHour({ name: "4h without a clock hook", noClockHook: true, children: happy() }),
+    fourHour({ name: "unknown watch policy", watchPolicy: "2h", children: happy() }),
+    { name: "15m explicit", watchPolicy: "15m", clock: [CLOCK_FAIL], children: happy() },
+  );
   for (const [label, answer] of MALFORMED) {
     list.push({
       name: `malformed first: ${label}`,
@@ -404,8 +530,21 @@ let report: {
   scenarios: Outcome[];
   entryParseErrors: number;
   coreParseErrors: number;
-  entryParams: { name: string; sets: string[] | string | null; mandatory: boolean }[];
+  entryParams: {
+    name: string;
+    sets: string[] | string | null;
+    mandatory: boolean;
+    validateSet: string[] | string | null;
+    default: string | null;
+  }[];
   defaultSet: string;
+  clockParse: {
+    label: string;
+    status: string;
+    offset: number | null;
+    delay: number | null;
+    reason: string;
+  }[];
 };
 const byName = new Map<string, Outcome>();
 
@@ -436,9 +575,15 @@ runOn("paper pilot sequence wrapper (offline orchestration, stubbed children)", 
             evidence: (s.mode ?? "WATCH") === "WATCH" ? WATCH_DIR : PRECHECK_DIR,
             pilot: PILOT,
             scripts: SCRIPTS,
+            ...(s.watchPolicy !== undefined ? { watchPolicy: s.watchPolicy } : {}),
+            ...(s.clockServer ? { clockServer: s.clockServer } : {}),
+            clock: s.clock ?? [],
+            noClockHook: s.noClockHook ?? false,
           })),
         ),
       );
+      const clockFile = path.join(dir, "clock-cases.json");
+      writeFileSync(clockFile, JSON.stringify(CLOCK_CASES.map(([label, a]) => ({ label, ...a }))));
       const r = spawnSync(
         "powershell.exe",
         [
@@ -450,7 +595,13 @@ runOn("paper pilot sequence wrapper (offline orchestration, stubbed children)", 
         {
           encoding: "utf8",
           timeout: 50_000,
-          env: { ...process.env, PILOT_CORE: CORE, PILOT_ENTRY: ENTRY, PILOT_SCENARIOS: file },
+          env: {
+            ...process.env,
+            PILOT_CORE: CORE,
+            PILOT_ENTRY: ENTRY,
+            PILOT_SCENARIOS: file,
+            PILOT_CLOCK_CASES: clockFile,
+          },
           windowsHide: true,
         },
       );
@@ -481,11 +632,24 @@ runOn("paper pilot sequence wrapper (offline orchestration, stubbed children)", 
     expect(report.defaultSet).toBe("Precheck");
     const p = Object.fromEntries(report.entryParams.map((x) => [x.name, x]));
     expect(Object.keys(p).sort()).toEqual(
-      ["Execute", "PilotOutDir", "PinnedCommit", "PrecheckOutDir", "Watch", "WatchOutDir"].sort(),
+      [
+        "Execute",
+        "PilotOutDir",
+        "PinnedCommit",
+        "PrecheckOutDir",
+        "Watch",
+        "WatchOutDir",
+        "WatchPolicy",
+      ].sort(),
     );
     expect([p.PrecheckOutDir!.sets].flat()).toEqual(["Precheck"]);
     expect([p.Watch!.sets].flat()).toEqual(["Watch"]);
     expect([p.WatchOutDir!.sets].flat()).toEqual(["Watch"]);
+    // The watch policy: watch mode only, optional, 15m by default, and only the reviewed values.
+    expect([p.WatchPolicy!.sets].flat()).toEqual(["Watch"]);
+    expect(p.WatchPolicy!.mandatory).toBe(false);
+    expect([p.WatchPolicy!.validateSet].flat()).toEqual(["15m", "4h"]);
+    expect(p.WatchPolicy!.default).toBe("'15m'");
     for (const n of ["PrecheckOutDir", "Watch", "WatchOutDir", "PinnedCommit", "PilotOutDir"]) {
       expect(p[n]!.mandatory, n).toBe(true);
     }
@@ -717,6 +881,149 @@ runOn("paper pilot sequence wrapper (offline orchestration, stubbed children)", 
       "wallet hash changed (final check)",
     ]);
   });
+  it("P-11: the clock-sample parser passes only |offset| + delay/2 <= 1 s and fails closed", () => {
+    const got = Object.fromEntries(report.clockParse.map((c) => [c.label, c]));
+    for (const [label, , status] of CLOCK_CASES) {
+      expect(got[label]?.status, label).toBe(status);
+    }
+    expect(got["small offset"]).toMatchObject({ offset: 0.12, delay: 0.04 });
+    // The sign of the offset is recorded, never used.
+    expect(got["negative offset beyond the tolerance"]).toMatchObject({ offset: -1.2 });
+    expect(got["error line"]!.reason).toContain("error");
+    expect(got["non-zero exit with a sample"]!.reason).toContain("exit 1");
+    expect(got["two samples"]!.reason).toContain("got 2");
+  });
+
+  it("P-12: the four-hour policy passes --policy 4h and gates the watch and the handoff on clock checks", () => {
+    const handoff = [
+      SCRIPTS.Handoff,
+      "--pinned-commit",
+      PINNED,
+      "--watch-evidence-dir",
+      WATCH_DIR,
+      "--pilot-out-dir",
+      PILOT,
+    ];
+    // Inert: the four-hour dry run only; no clock check (nothing is queried without -Execute).
+    const inert = get("4h inert");
+    expect(inert.result.Outcome).toBe("INERT");
+    expect(inert.calls).toEqual([
+      { step: "PIN", args: [SCRIPTS.Handoff, "--pinned-commit", PINNED, "--pin-only"] },
+      {
+        step: "DISCOVERY_DRY_RUN",
+        args: [SCRIPTS.Watch, "--out-dir", WATCH_DIR, "--policy", "4h"],
+      },
+    ]);
+    expect(inert.logs.join("\n")).toContain("clock preflight (one NTP sample, PASS required)");
+    expect(inert.logs.join("\n")).toContain("clock recheck only after a confirmed watch");
+
+    // Success: preflight before the watch, recheck after it, then the unchanged handoff path.
+    const s = get("4h success");
+    expect(s.result).toMatchObject({ Outcome: "COMPLETE", PoolId: POOL, ManifestSha256: MANIFEST });
+    expect(s.calls).toEqual([
+      { step: "PIN", args: [SCRIPTS.Handoff, "--pinned-commit", PINNED, "--pin-only"] },
+      {
+        step: "DISCOVERY_DRY_RUN",
+        args: [SCRIPTS.Watch, "--out-dir", WATCH_DIR, "--policy", "4h"],
+      },
+      { step: "CLOCK", args: ["time.example.invalid"] },
+      {
+        step: "DISCOVERY_LIVE",
+        args: [SCRIPTS.Watch, "--out-dir", WATCH_DIR, "--policy", "4h", "--live"],
+      },
+      { step: "CLOCK", args: ["time.example.invalid"] },
+      { step: "HANDOFF_FIRST", args: handoff },
+      {
+        step: "STAGE_B_DRY_RUN",
+        args: [SCRIPTS.Runner, "--pool", POOL, "--mint", MINT, "--out-dir", PILOT],
+      },
+      { step: "HANDOFF_FINAL", args: handoff },
+      {
+        step: "STAGE_B_LIVE",
+        args: [SCRIPTS.Runner, "--pool", POOL, "--mint", MINT, "--out-dir", PILOT, "--live"],
+      },
+      { step: "STAGE_B_VERIFY", args: [SCRIPTS.Runner, "--verify", PILOT] },
+      // The sealed run is verified under the policy it recorded (no --policy here).
+      { step: "WATCH_VERIFY", args: [SCRIPTS.Watch, "--verify", WATCH_DIR] },
+    ]);
+    expect(s.result.Steps.slice(0, 5)).toEqual([
+      "PIN",
+      "DISCOVERY_DRY_RUN",
+      "CLOCK_PREFLIGHT",
+      "DISCOVERY_LIVE",
+      "CLOCK_RECHECK",
+    ]);
+    expect(s.logs.filter((l) => l.includes("Clock check ")).length).toBe(2);
+    expect(get("4h wait then allowed").result.Outcome).toBe("COMPLETE");
+    expect(get("4h wait then allowed").waits).toEqual([201_000]);
+
+    // A preflight that does not pass: the watch never opens; only the wallet check follows.
+    for (const [name, why] of [
+      ["4h preflight fails", "FAIL"],
+      ["4h preflight error", "INCONCLUSIVE"],
+      ["4h preflight returns nothing", "returned no result"],
+    ] as const) {
+      const r = get(name);
+      expect(r.result.Outcome, name).toBe("STOPPED");
+      expect(r.result.Failure, name).toContain("clock check CLOCK_PREFLIGHT");
+      expect(r.result.Failure, name).toContain(why);
+      expect(steps(name), name).toEqual(["PIN", "DISCOVERY_DRY_RUN", "CLOCK"]);
+      expect(r.result.Steps.slice(-1), name).toEqual(["WALLET_AFTER"]);
+    }
+    expect(get("4h preflight fails").result.Failure).toContain("the watch is not started");
+
+    // An unconfirmed watch: no recheck, no handoff, no Stage B.
+    const quiet = get("4h watch not confirmed (exit 3)");
+    expect(quiet.result.Failure).toContain("did not confirm a selected target (exit 3)");
+    expect(steps("4h watch not confirmed (exit 3)").filter((x) => x === "CLOCK")).toHaveLength(1);
+    expect(steps("4h watch not confirmed (exit 3)")).not.toContain("HANDOFF_FIRST");
+
+    // A recheck that does not pass after the watch: no handoff, no Stage B; evidence verified.
+    for (const [name, why] of [
+      ["4h recheck fails", "FAIL"],
+      ["4h recheck inconclusive", "INCONCLUSIVE"],
+    ] as const) {
+      const r = get(name);
+      expect(r.result.Outcome, name).toBe("STOPPED");
+      expect(r.result.Failure, name).toContain(`clock check CLOCK_RECHECK did not pass (${why}`);
+      expect(r.result.Failure, name).toContain("no handoff and no Stage B step runs");
+      for (const step of ["HANDOFF_FIRST", ...LIVE_AFTER]) {
+        expect(steps(name), `${name}: ${step}`).not.toContain(step);
+      }
+      expect(r.result.Steps.slice(-2), name).toEqual(FINAL_CHECKS_WATCH);
+    }
+
+    // A handoff that expires after a passing recheck ends the sequence as before.
+    const expired = get("4h handoff expired after the recheck");
+    expect(expired.result.Failure).toContain("START_WINDOW_EXPIRED");
+    for (const step of LIVE_AFTER) {
+      expect(steps("4h handoff expired after the recheck")).not.toContain(step);
+    }
+    // Cancellation after the watch prevents the recheck and everything after it.
+    const cancelled = get("4h cancel before the recheck");
+    expect(cancelled.result.Outcome).toBe("CANCELLED");
+    expect(cancelled.result.Failure).toContain("cancelled before the clock recheck");
+    expect(steps("4h cancel before the recheck").filter((x) => x === "CLOCK")).toHaveLength(1);
+
+    // Configuration refusals happen before any step runs.
+    for (const [name, why] of [
+      ["4h in precheck mode", "WATCH mode only"],
+      ["4h without a clock server", "needs a clock server and a ClockCheck hook"],
+      ["4h without a clock hook", "needs a clock server and a ClockCheck hook"],
+      ["unknown watch policy", "unknown watch policy 2h"],
+    ] as const) {
+      const r = get(name);
+      expect(r.result.Outcome, name).toBe("DRIVER_ERROR");
+      expect(r.result.Failure, name).toContain(why);
+      expect(r.calls, name).toEqual([]);
+    }
+    // An explicit 15m policy runs the original sequence: no --policy argument, no clock check.
+    const m = get("15m explicit");
+    expect(m.result.Outcome).toBe("COMPLETE");
+    expect(m.calls.map((c) => c.step)).toEqual(get("success").calls.map((c) => c.step));
+    expect(m.calls).toEqual(get("success").calls);
+  });
+
   it("P-09: a real PowerShell pipeline stop still reports the cancellation and every final-check failure, and no later step runs", async () => {
     const { mkdtempSync, readFileSync, rmSync } = await import("node:fs");
     const os = await import("node:os");
@@ -820,6 +1127,8 @@ runOn("paper pilot sequence wrapper (offline orchestration, stubbed children)", 
   it("P-10: every ordinary path prints exactly one summary, from the core; the entry prints none", async () => {
     const { readFileSync } = await import("node:fs");
     for (const s of report.scenarios) {
+      // Configuration refusals throw before the sequence starts (no summary; asserted in P-12).
+      if (s.result.Outcome === "DRIVER_ERROR") continue;
       const outcomes = s.logs.filter((l) => l.startsWith("[PILOT_SEQUENCE] Outcome: "));
       expect(outcomes, s.name).toEqual([`[PILOT_SEQUENCE] Outcome: ${s.result.Outcome}`]);
       const at = s.logs.indexOf(outcomes[0]!);

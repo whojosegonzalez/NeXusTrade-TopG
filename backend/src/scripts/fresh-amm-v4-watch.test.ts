@@ -37,10 +37,15 @@ import {
   evaluateWatchedPilotHandoff,
   type GitRunner,
 } from "./paper-pilot-handoff.js";
-import { DEFAULT_CREATION_WATCH_LIMITS } from "../candidate-scanner/BoundedAmmV4CreationWatch.js";
+import {
+  DEFAULT_CREATION_WATCH_LIMITS,
+  FOUR_HOUR_CREATION_WATCH_LIMITS,
+} from "../candidate-scanner/BoundedAmmV4CreationWatch.js";
 import {
   DEFAULT_WATCH_VALIDATION_LIMITS,
+  FOUR_HOUR_REVIEWED_WATCH_POLICY,
   OVERALL_SESSION_DEADLINE_MS,
+  REVIEWED_WATCH_POLICY,
 } from "../candidate-scanner/AmmV4WatchCandidateValidation.js";
 import type { ISolanaKeepaliveWebSocketTransport } from "../candidate-scanner/RaydiumTransportObservationProbe.js";
 import {
@@ -101,6 +106,11 @@ class ScriptedTransport implements ISolanaKeepaliveWebSocketTransport {
   message(data: string | Buffer): void {
     for (const l of this.listeners.message ?? []) (l as (d: string | Buffer) => void)(data);
   }
+  /** The provider drops the connection (SYNTHETIC abnormal closure). */
+  drop(): void {
+    this.readyState = 3;
+    for (const l of this.listeners.close ?? []) (l as (c: number, r: string) => void)(1006, "");
+  }
   listenerCount(): number {
     return Object.values(this.listeners).reduce((n, ls) => n + ls.length, 0);
   }
@@ -124,6 +134,10 @@ interface FetchOptions {
   rpcDelayMs?: number;
   marketDelayMs?: number;
   marketThrows?: boolean;
+  /** Shifts every synthetic chain and market time (a capture late in a long watch). */
+  chainShiftMs?: number;
+  /** Replaces the market body (e.g. a pool DexScreener has not listed). */
+  marketBody?: unknown;
 }
 
 const roots: string[] = [];
@@ -188,8 +202,8 @@ function harness(
           result: initTransactionResult({
             signature: SIG,
             slot: 250_000,
-            blockTime: Math.floor(START_MS / 1000) - 300,
-            openTime: Math.floor(START_MS / 1000) - 290,
+            blockTime: Math.floor((START_MS + (f.chainShiftMs ?? 0)) / 1000) - 300,
+            openTime: Math.floor((START_MS + (f.chainShiftMs ?? 0)) / 1000) - 290,
           }),
         }),
         { status: 200, headers: { "content-type": "application/json" } },
@@ -198,7 +212,8 @@ function harness(
     if (url.startsWith("https://api.dexscreener.com/")) {
       await delay(f.marketDelayMs ?? 100, init?.signal);
       if (f.marketThrows) throw new Error("SYNTHETIC network failure");
-      return new Response(JSON.stringify(marketResponse(START_MS - 300_000)), {
+      const market = f.marketBody ?? marketResponse(START_MS + (f.chainShiftMs ?? 0) - 300_000);
+      return new Response(JSON.stringify(market), {
         status: 200,
         headers: { "content-type": "application/json" },
       });
@@ -968,5 +983,236 @@ describe("fresh AMM v4 watch entry point (offline)", () => {
     expect(
       resolveSolanaEndpoints({ SOLANA_RPC_URL: ALCHEMY_RPC, SOLANA_WS_URL: STREAM_URL }),
     ).toEqual({ ok: true, rpcUrl: ALCHEMY_RPC, wsUrl: STREAM_URL, wsSource: "SOLANA_WS_URL" });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// The four-hour policy (--policy 4h): virtual-clock rehearsals through the real composition
+// ---------------------------------------------------------------------------------------------
+
+describe("fresh AMM v4 watch entry point: four-hour policy (offline rehearsals)", () => {
+  const LATE_AT_MS = 14_399_000;
+  const SHIFT = LATE_AT_MS - 10_000;
+  const LIVE_4H = ["--out-dir", RUN, "--policy", "4h", "--live"];
+  const lateNotification = [
+    { atMs: 600, data: ACK },
+    { atMs: LATE_AT_MS, data: NOTIFICATION },
+  ];
+  /** The handoff on the sealed run, evaluated at `ageSec` after the pair was created. */
+  const handoffAt = (h: Harness, pairCreatedAtMs: number, ageSec: number) =>
+    evaluateWatchedPilotHandoff({
+      projectRoot: h.projectRoot,
+      watchEvidenceDir: RUN,
+      pilotOutDir: "data/research/single-candidate/pilot-4h",
+      pinnedCommit: "a".repeat(40),
+      clock: () => pairCreatedAtMs + ageSec * 1000,
+      git: allowedGit,
+    });
+
+  it("E-12: --policy selects a reviewed plan; the 15-minute plan is byte-identical to the reviewed one", async () => {
+    const h = harness();
+    // The reviewed watch-03 dry-run plan digest, with and without the explicit default.
+    const W03 = [...PRECHECK_ROOT_SEGMENTS, "fresh-amm-v4-watch-03"].join("/");
+    const REVIEWED_W03_DRY_RUN = "05d4604ede05f4c86df373b93791303f99ebbc3259e2beae1e74de1d90764d87";
+    expect((await h.run(["--out-dir", W03])).planDigestSha256).toBe(REVIEWED_W03_DRY_RUN);
+    expect((await h.run(["--out-dir", W03, "--policy", "15m"])).planDigestSha256).toBe(
+      REVIEWED_W03_DRY_RUN,
+    );
+    expect(h.lines.some((l) => l.includes("Watch policy:"))).toBe(false);
+
+    // The four-hour plan: same rules, only the duration, keepalive, control-frame and backstop.
+    const W04 = [...PRECHECK_ROOT_SEGMENTS, "fresh-amm-v4-watch-04"].join("/");
+    const dry4h = await h.run(["--out-dir", W04, "--policy", "4h"]);
+    expect(dry4h).toMatchObject({ mode: "DRY_RUN", exitCode: 0 });
+    expect(dry4h.planDigestSha256).toBe(
+      "a817eb86627a52e6bb465c0a52ea30af7a71587eddc7b87a60cfef5217b5bad5",
+    );
+    expect(h.lines).toContain("[DRY_RUN] Watch policy: AMM_V4_WATCH_4H_V1");
+    const plan4h = JSON.parse(h.lines[h.lines.length - 1]!) as Loose;
+    const plan15 = JSON.parse(JSON.stringify(WATCH_RUN_POLICY)) as Loose;
+    expect(plan4h.policy.id).toBe("AMM_V4_WATCH_4H_V1");
+    expect(plan4h.policy.webSocket.limits).toEqual({ ...FOUR_HOUR_CREATION_WATCH_LIMITS });
+    expect(plan4h.policy.validation.overallSessionDeadlineMs).toBe(14_430_000);
+    expect(plan4h.policy.validation.deadline).toBe(
+      "min(notification receipt + 30 s, watch start + 14,430 s)",
+    );
+    // Everything else in the policy is the reviewed 15-minute policy.
+    const strip = (p: Loose) => {
+      const c = JSON.parse(JSON.stringify(p)) as Loose;
+      delete c.id;
+      delete c.webSocket.limits;
+      delete c.validation.overallSessionDeadlineMs;
+      delete c.validation.deadline;
+      return c;
+    };
+    expect(strip(plan4h.policy)).toEqual(strip(plan15));
+    expect(plan4h.policy.validation.limits).toEqual({ ...DEFAULT_WATCH_VALIDATION_LIMITS });
+    expect(plan4h.policy.webSocket).toMatchObject({
+      connections: 1,
+      subscriptions: 1,
+      reconnects: 0,
+      retries: 0,
+      maxQualifyingNotifications: 1,
+    });
+
+    for (const args of [
+      ["--out-dir", RUN, "--policy", "2h"],
+      ["--out-dir", RUN, "--policy", ""],
+      ["--out-dir", RUN, "--policy", "4H"],
+      ["--out-dir", RUN, "--policy", "4h", "--policy", "4h"],
+      ["--verify", RUN, "--policy", "4h"],
+      ["--help", "--policy", "4h"],
+      ["--policy", "4h", "--live"],
+    ]) {
+      await expect(h.run(args), args.join(" ")).rejects.toThrow(/^\[CLI_INVALID_ARG\]/);
+    }
+    expect(h.loads()).toBe(0);
+    expect(h.transports).toEqual([]);
+    expect(h.calls).toEqual([]);
+    expect(readdirSync(h.projectRoot)).toEqual([]);
+  });
+
+  it("E-13: rehearsal - a quiet four hours ends at 14,400 s, seals under the four-hour policy and is not handed off", async () => {
+    const h = harness({ script: [{ atMs: 600, data: ACK }] });
+    const r = await h.run(LIVE_4H);
+    expect(r).toMatchObject({
+      exitCode: WATCH_EXIT_CODES.NOT_CONFIRMED,
+      watchStatus: "NO_QUALIFYING_NOTIFICATION_OBSERVED",
+      validationOutcome: null,
+      terminalCause: { code: "WATCH_ENDED_WITHOUT_CAPTURE", stage: "WATCH" },
+      seal: { ok: true },
+      verification: { integrity: { ok: true }, selectionConfirmed: false },
+    });
+    expect(h.lines).toContain("[LIVE] Watch policy: AMM_V4_WATCH_4H_V1");
+    const watch = readJson(h, WATCH_EVIDENCE_FILES.watchObservations);
+    expect(watch.reviewedWatchPolicy).toEqual(FOUR_HOUR_REVIEWED_WATCH_POLICY);
+    expect(watch.watchResult.observations).toMatchObject({
+      durationMs: 14_400_000,
+      clientPingsSentCount: 719,
+      matchedPongsCount: 719,
+      messagesReceivedCount: 1,
+    });
+    expect(readJson(h, WATCH_EVIDENCE_FILES.context).reviewedWatchPolicy).toEqual(
+      FOUR_HOUR_REVIEWED_WATCH_POLICY,
+    );
+    expect(readJson(h, WATCH_EVIDENCE_FILES.plan).policy.id).toBe("AMM_V4_WATCH_4H_V1");
+    expect(h.calls).toEqual([]);
+    expect(h.transports).toHaveLength(1);
+    expect(h.transports[0]!.sent).toHaveLength(1);
+    // --verify needs no policy: the sealed run names its own.
+    expect((await h.run(["--verify", RUN])).exitCode).toBe(WATCH_EXIT_CODES.NOT_CONFIRMED);
+    const handoff = handoffAt(h, START_MS, 300);
+    expect(handoff.decision).toBe("REFUSED");
+    expect(handoff.refusals).toContain("WATCH_SELECTION_NOT_CONFIRMED");
+    expectNoSecrets(h);
+    expectCleanedUp(h, r);
+  });
+
+  it("E-14: rehearsal - a disconnect three hours in ends the watch once, with no reconnect and no request", async () => {
+    const h = harness({ script: [{ atMs: 600, data: ACK }] });
+    // Off the 20 s ping grid (no tie with a keepalive ping).
+    h.sched.at(START_MS + 3 * 3_600_000 + 5_000, () => h.transports[0]!.drop());
+    const r = await h.run(LIVE_4H);
+    expect(r).toMatchObject({
+      exitCode: WATCH_EXIT_CODES.NOT_CONFIRMED,
+      watchStatus: "TRANSPORT_CLOSED",
+      validationOutcome: null,
+      terminalCause: { code: "WATCH_ENDED_WITHOUT_CAPTURE", stage: "WATCH" },
+      seal: { ok: true },
+      verification: { integrity: { ok: true }, selectionConfirmed: false },
+      cleanup: { transportsOpened: 1, transportsStillOpen: 0 },
+    });
+    const obs = readJson(h, WATCH_EVIDENCE_FILES.watchObservations).watchResult.observations;
+    expect(obs.durationMs).toBe(3 * 3_600_000 + 5_000);
+    expect(obs.clientPingsSentCount).toBe(540);
+    expect(h.transports).toHaveLength(1);
+    expect(h.transports[0]!.sent).toHaveLength(1);
+    expect(h.calls).toEqual([]);
+    expect(handoffAt(h, START_MS, 300).decision).toBe("REFUSED");
+    expectNoSecrets(h);
+    expectCleanedUp(h, r);
+  });
+
+  it("E-15: rehearsal - an eligible notification 1 s before the ceiling is validated, sealed, handed off and later expires", async () => {
+    const h = harness({ script: lateNotification, fetch: { chainShiftMs: SHIFT } });
+    const r = await h.run(LIVE_4H);
+    expect(r).toMatchObject({
+      exitCode: WATCH_EXIT_CODES.OK,
+      watchStatus: "NOTIFICATION_CAPTURED",
+      validationOutcome: "TARGET_SELECTED",
+      verification: {
+        integrity: { ok: true, problems: [] },
+        rederivation: "REPRODUCED",
+        selectionConfirmed: true,
+        confirmedTarget: { poolId: POOL, mintAddress: MINT },
+      },
+    });
+    const validation = readJson(h, WATCH_EVIDENCE_FILES.validation);
+    expect(validation.result.validationDeadlineAtMs).toBe(START_MS + LATE_AT_MS + 30_000);
+    expect(validation.result.discovery.notificationReceivedAtMs).toBe(START_MS + LATE_AT_MS);
+    expect(h.calls).toHaveLength(2);
+    expect(rpcMethods(h)).toEqual(["getTransaction"]);
+    expect(readJson(h, WATCH_EVIDENCE_FILES.context).reviewedWatchPolicy).toEqual(
+      FOUR_HOUR_REVIEWED_WATCH_POLICY,
+    );
+
+    // The unchanged handoff (window 240-760 s on pairCreatedAt) on the four-hour evidence.
+    const pairCreatedAtMs = START_MS + SHIFT - 300_000;
+    const early = handoffAt(h, pairCreatedAtMs, 100);
+    expect(early.decision).toBe("WAIT");
+    expect(early.waitMs).toBe(140_000);
+    const allowed = handoffAt(h, pairCreatedAtMs, 330);
+    expect(allowed).toMatchObject({
+      decision: "ALLOWED",
+      poolId: POOL,
+      mintAddress: MINT,
+      evidenceSource: "WATCH_EVIDENCE",
+    });
+    // A handoff that is too late (the window closed while the operator waited) expires.
+    const expired = handoffAt(h, pairCreatedAtMs, 761);
+    expect(expired.decision).toBe("REFUSED");
+    expect(expired.refusals).toContain("START_WINDOW_EXPIRED");
+    expectNoSecrets(h);
+    expectCleanedUp(h, r);
+  });
+
+  it("E-16: rehearsal - a pool DexScreener has not listed halts after the two reads and is never handed off", async () => {
+    const h = harness({
+      script: lateNotification,
+      fetch: { chainShiftMs: SHIFT, marketBody: { schemaVersion: "1.0.0", pairs: null } },
+    });
+    const r = await h.run(LIVE_4H);
+    expect(r.exitCode).toBe(WATCH_EXIT_CODES.NOT_CONFIRMED);
+    expect(r.watchStatus).toBe("NOTIFICATION_CAPTURED");
+    // A valid response that lists no pair for the mint is a market non-match (no fallback read).
+    expect(r.validationOutcome).toBe("MARKET_NONMATCH");
+    expect(r.verification).toMatchObject({ integrity: { ok: true }, selectionConfirmed: false });
+    expect(h.calls).toHaveLength(2);
+    const handoff = handoffAt(h, START_MS + SHIFT - 300_000, 330);
+    expect(handoff.decision).toBe("REFUSED");
+    expect(handoff.poolId).toBeUndefined();
+    expectNoSecrets(h);
+    expectCleanedUp(h, r);
+  });
+
+  it("E-17: the original policy is untouched: a default run seals the original record and stops at 900 s", async () => {
+    const h = harness({ script: [{ atMs: 600, data: ACK }] });
+    const r = await h.run(["--out-dir", RUN, "--live"]);
+    expect(r.exitCode).toBe(WATCH_EXIT_CODES.NOT_CONFIRMED);
+    expect(h.lines.some((l) => l.includes("Watch policy:"))).toBe(false);
+    expect(readJson(h, WATCH_EVIDENCE_FILES.context).reviewedWatchPolicy).toEqual(
+      REVIEWED_WATCH_POLICY,
+    );
+    expect(readJson(h, WATCH_EVIDENCE_FILES.plan).policy.webSocket.limits).toEqual({
+      ...DEFAULT_CREATION_WATCH_LIMITS,
+    });
+    const obs = readJson(h, WATCH_EVIDENCE_FILES.watchObservations).watchResult.observations;
+    expect(obs.durationMs).toBe(900_000);
+    expect(obs.clientPingsSentCount).toBe(44);
+    // A capture 1 s before the four-hour ceiling is impossible here: the default watch ended.
+    const late = harness({ script: lateNotification, fetch: { chainShiftMs: SHIFT } });
+    const lr = await late.run(["--out-dir", RUN, "--live"]);
+    expect(lr.watchStatus).toBe("NO_QUALIFYING_NOTIFICATION_OBSERVED");
+    expect(late.calls).toEqual([]);
   });
 });

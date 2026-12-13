@@ -47,6 +47,8 @@ import {
 } from "./PaperRequestSession.js";
 import {
   DEFAULT_CREATION_WATCH_LIMITS,
+  FOUR_HOUR_CREATION_WATCH_LIMITS,
+  type BoundedAmmV4CreationWatchLimits,
   type BoundedAmmV4CreationWatchResult,
 } from "./BoundedAmmV4CreationWatch.js";
 
@@ -63,14 +65,38 @@ export const REVIEWED_SUBSCRIPTION_PAYLOAD = JSON.stringify({
 });
 
 /**
+ * The collector limits a retained history is judged by. Every sealed run records the policy it was
+ * bound to as `reviewedWatchPolicy`; only the reviewed policies below are accepted.
+ */
+export interface ReviewedWatchPolicy {
+  /** Absent only from the original 15-minute policy, whose sealed record predates policy ids. */
+  readonly policyId?: string | undefined;
+  readonly watchCeilingMs: number;
+  readonly ackTimeoutMs: number;
+  readonly maxIncomingMessages: number;
+  readonly maxPayloadBytes: number;
+}
+
+/**
  * Reviewed collector policy used to judge a retained history: the collector's default limits.
  * A history exceeding them could not have come from the reviewed collector configuration.
+ * This is the original 15-minute policy (AMM_V4_WATCH_15M_V1); its sealed record is unchanged, so
+ * Watches 01-03 keep verifying under exactly these limits.
  */
 export const REVIEWED_WATCH_POLICY = Object.freeze({
   watchCeilingMs: DEFAULT_CREATION_WATCH_LIMITS.watchCeilingMs,
   ackTimeoutMs: DEFAULT_CREATION_WATCH_LIMITS.ackTimeoutMs,
   maxIncomingMessages: DEFAULT_CREATION_WATCH_LIMITS.maxIncomingMessages,
   maxPayloadBytes: DEFAULT_CREATION_WATCH_LIMITS.maxPayloadBytes,
+});
+
+/** The reviewed four-hour policy (AMM_V4_WATCH_4H_V1); its id is part of its sealed record. */
+export const FOUR_HOUR_REVIEWED_WATCH_POLICY = Object.freeze({
+  policyId: "AMM_V4_WATCH_4H_V1" as const,
+  watchCeilingMs: FOUR_HOUR_CREATION_WATCH_LIMITS.watchCeilingMs,
+  ackTimeoutMs: FOUR_HOUR_CREATION_WATCH_LIMITS.ackTimeoutMs,
+  maxIncomingMessages: FOUR_HOUR_CREATION_WATCH_LIMITS.maxIncomingMessages,
+  maxPayloadBytes: FOUR_HOUR_CREATION_WATCH_LIMITS.maxPayloadBytes,
 });
 
 /**
@@ -199,6 +225,77 @@ export const DEFAULT_WATCH_VALIDATION_LIMITS: WatchCandidateValidationLimits = O
 export const OVERALL_SESSION_DEADLINE_MS =
   REVIEWED_WATCH_POLICY.watchCeilingMs + DEFAULT_WATCH_VALIDATION_LIMITS.validationWindowMs;
 
+/** A reviewed watch run policy: what is sealed, what the collector runs with, and the backstop. */
+export interface ReviewedWatchRunPolicy {
+  /** Operator-facing name (the watch CLI's `--policy`). */
+  readonly name: "15m" | "4h";
+  readonly id: "AMM_V4_WATCH_15M_V1" | "AMM_V4_WATCH_4H_V1";
+  /** Exactly the record sealed as `reviewedWatchPolicy` (and the one a history is judged by). */
+  readonly sealed: ReviewedWatchPolicy;
+  /** Exactly the limits the collector runs with (also stated in the run plan). */
+  readonly collectorLimits: BoundedAmmV4CreationWatchLimits;
+  /** The validation backstop after watch start: the watch ceiling plus the validation window. */
+  readonly overallSessionDeadlineMs: number;
+}
+
+/** The original 15-minute policy: unchanged limits, sealed record and 930 s backstop. */
+export const WATCH_RUN_POLICY_15M: ReviewedWatchRunPolicy = Object.freeze({
+  name: "15m",
+  id: "AMM_V4_WATCH_15M_V1",
+  sealed: REVIEWED_WATCH_POLICY,
+  collectorLimits: DEFAULT_CREATION_WATCH_LIMITS,
+  overallSessionDeadlineMs: OVERALL_SESSION_DEADLINE_MS,
+});
+
+/** The four-hour policy: 14,400 s watch, 720 pings, 2,048 control frames, 14,430 s backstop. */
+export const WATCH_RUN_POLICY_4H: ReviewedWatchRunPolicy = Object.freeze({
+  name: "4h",
+  id: "AMM_V4_WATCH_4H_V1",
+  sealed: FOUR_HOUR_REVIEWED_WATCH_POLICY,
+  collectorLimits: FOUR_HOUR_CREATION_WATCH_LIMITS,
+  overallSessionDeadlineMs:
+    FOUR_HOUR_REVIEWED_WATCH_POLICY.watchCeilingMs +
+    DEFAULT_WATCH_VALIDATION_LIMITS.validationWindowMs,
+});
+
+/** The closed set of reviewed policies; nothing else is accepted for acquisition or evidence. */
+export const REVIEWED_WATCH_RUN_POLICIES: readonly ReviewedWatchRunPolicy[] = Object.freeze([
+  WATCH_RUN_POLICY_15M,
+  WATCH_RUN_POLICY_4H,
+]);
+
+/** Key-sorted JSON, so records compare by content and not by key order. */
+function canonicalJson(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonicalJson).join(",")}]`;
+  if (v !== null && typeof v === "object") {
+    const entries = Object.entries(v as Record<string, unknown>)
+      .filter(([, x]) => x !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${entries.map(([k, x]) => `${JSON.stringify(k)}:${canonicalJson(x)}`).join(",")}}`;
+  }
+  return JSON.stringify(v) ?? "undefined";
+}
+
+/**
+ * The reviewed run policy whose sealed record equals `record` exactly (by content), or null.
+ * Sealed evidence binds its own policy this way: the original record selects the 15-minute
+ * policy and only the four-hour record selects the four-hour one.
+ */
+export function reviewedWatchRunPolicyForRecord(record: unknown): ReviewedWatchRunPolicy | null {
+  const key = canonicalJson(record);
+  return REVIEWED_WATCH_RUN_POLICIES.find((p) => canonicalJson(p.sealed) === key) ?? null;
+}
+
+/** The reviewed policy for a supplied record (default: the original 15-minute policy). */
+function reviewedRunPolicyOrThrow(record: ReviewedWatchPolicy | undefined): ReviewedWatchRunPolicy {
+  if (record === undefined) return WATCH_RUN_POLICY_15M;
+  const p = reviewedWatchRunPolicyForRecord(record);
+  if (p === null) {
+    throw new Error("[WATCH_VALIDATION_CONFIG_INVALID] watchPolicy is not a reviewed watch policy");
+  }
+  return p;
+}
+
 export interface ExecuteWatchCandidateValidationOptions {
   readonly watchResult: BoundedAmmV4CreationWatchResult;
   readonly rpcUrl: string;
@@ -208,6 +305,8 @@ export interface ExecuteWatchCandidateValidationOptions {
   readonly abortSignal?: AbortSignal | undefined;
   readonly overallDeadlineAtMs?: number | undefined;
   readonly limits?: Partial<WatchCandidateValidationLimits> | undefined;
+  /** The reviewed policy the watch ran under (default: the original 15-minute policy). */
+  readonly watchPolicy?: ReviewedWatchPolicy | undefined;
   readonly onExchangeComplete?: ((evidence: PaperRequestExchangeEvidence) => void) | undefined;
 }
 
@@ -229,6 +328,11 @@ export interface WatchEvidenceContext {
   /** Caller deadline; the strictest of this, the limits' deadline and the evidence-derived one applies. */
   readonly overallDeadlineAtMs?: number | undefined;
   readonly limits?: Partial<WatchCandidateValidationLimits> | undefined;
+  /**
+   * The reviewed policy the watch ran under; it sets the backstop (watch start + ceiling + 30 s).
+   * Default: the original 15-minute policy (930 s). Anything but a reviewed policy is refused.
+   */
+  readonly watchPolicy?: ReviewedWatchPolicy | undefined;
 }
 
 /** Stop and refusal reason when the immutable absolute validation deadline is reached. */
@@ -277,19 +381,21 @@ export function resolveWatchValidationLimits(
 
 /**
  * The validation deadline from verified evidence and the strictest applicable limit:
- * min(receipt + window, watch start + 930 s, limits' deadline, caller deadline).
+ * min(receipt + window, watch start + the policy backstop (930 s; 14,430 s for the four-hour
+ * policy), limits' deadline, caller deadline).
  */
 export function computeWatchValidationDeadline(
   discovery: WatchedDiscoveryEvidence,
   context: WatchEvidenceContext = {},
 ): number {
   const limits = resolveWatchValidationLimits(context.limits);
+  const policy = reviewedRunPolicyOrThrow(context.watchPolicy);
   if (context.overallDeadlineAtMs !== undefined && !isSafeTime(context.overallDeadlineAtMs)) {
     throw new Error("[WATCH_VALIDATION_CONFIG_INVALID] overallDeadlineAtMs must be a safe time");
   }
   const candidates = [
     discovery.notificationReceivedAtMs + limits.validationWindowMs,
-    discovery.watchStartedAtMs + OVERALL_SESSION_DEADLINE_MS,
+    discovery.watchStartedAtMs + policy.overallSessionDeadlineMs,
   ];
   if (limits.overallDeadlineAtMs !== undefined) candidates.push(limits.overallDeadlineAtMs);
   if (context.overallDeadlineAtMs !== undefined) candidates.push(context.overallDeadlineAtMs);
@@ -360,12 +466,18 @@ function classifyPostAckFrame(payload: string, subscriptionId: number): PostAckC
  *    events agree with what the frames imply.
  * 7. With `nowMs`, no recorded time lies in the future.
  *
+ * The ceilings are those of `options.watchPolicy`, a reviewed policy (default: the original
+ * 15-minute policy); an unreviewed policy is refused (throws) before anything is judged.
  * The receipt time is the qualifying frame's timestamp.
  */
 export function validateWatchedDiscoveryEvidence(
   watchResult: BoundedAmmV4CreationWatchResult,
-  options: { readonly nowMs?: number | undefined } = {},
+  options: {
+    readonly nowMs?: number | undefined;
+    readonly watchPolicy?: ReviewedWatchPolicy | undefined;
+  } = {},
 ): WatchedDiscoveryVerificationResult {
+  const policy = reviewedRunPolicyOrThrow(options.watchPolicy).sealed;
   const invalid = (reason: string): WatchedDiscoveryVerificationResult => ({
     ok: false,
     status: "DISCOVERY_EVIDENCE_INVALID",
@@ -432,10 +544,7 @@ export function validateWatchedDiscoveryEvidence(
     if (!isSafeTime(f.timestampMs) || f.timestampMs < previousTs) {
       return invalid(`Frame #${i} timestamp is invalid or out of order`);
     }
-    if (
-      f.timestampMs > obs.endedAtMs ||
-      f.timestampMs >= obs.startedAtMs + REVIEWED_WATCH_POLICY.watchCeilingMs
-    ) {
+    if (f.timestampMs > obs.endedAtMs || f.timestampMs >= obs.startedAtMs + policy.watchCeilingMs) {
       return invalid(`Frame #${i} timestamp lies outside the watch interval`);
     }
     previousTs = f.timestampMs;
@@ -473,7 +582,7 @@ export function validateWatchedDiscoveryEvidence(
   ) {
     return invalid("Frame after the subscription is not a valid acknowledgement");
   }
-  if (ackFrame.timestampMs >= obs.startedAtMs + REVIEWED_WATCH_POLICY.ackTimeoutMs) {
+  if (ackFrame.timestampMs >= obs.startedAtMs + policy.ackTimeoutMs) {
     return invalid("Acknowledgement arrived after the acknowledgement deadline");
   }
   const subscriptionId = ack.result;
@@ -514,10 +623,7 @@ export function validateWatchedDiscoveryEvidence(
   ) {
     return tampered("Collector counters do not match the retained frames");
   }
-  if (
-    incoming.length > REVIEWED_WATCH_POLICY.maxIncomingMessages ||
-    incomingBytes > REVIEWED_WATCH_POLICY.maxPayloadBytes
-  ) {
+  if (incoming.length > policy.maxIncomingMessages || incomingBytes > policy.maxPayloadBytes) {
     return invalid("Retained frames exceed the reviewed collector ceilings");
   }
 
@@ -964,7 +1070,10 @@ export async function executeWatchCandidateValidation(
   const context: WatchEvidenceContext = {
     limits: options.limits,
     overallDeadlineAtMs: options.overallDeadlineAtMs,
+    watchPolicy: options.watchPolicy,
   };
+  // An unreviewed policy is refused before anything is verified or sent.
+  reviewedRunPolicyOrThrow(options.watchPolicy);
 
   const startNowMs = clock();
   const base = (
@@ -982,7 +1091,10 @@ export async function executeWatchCandidateValidation(
   });
 
   // 1. Pre-send discovery verification (receipt time from the retained frame; nothing future).
-  const verification = validateWatchedDiscoveryEvidence(options.watchResult, { nowMs: startNowMs });
+  const verification = validateWatchedDiscoveryEvidence(options.watchResult, {
+    nowMs: startNowMs,
+    watchPolicy: options.watchPolicy,
+  });
   if (!verification.ok) {
     return {
       ok: false,

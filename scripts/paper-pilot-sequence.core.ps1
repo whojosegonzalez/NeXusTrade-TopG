@@ -16,6 +16,15 @@
   Identity (pool, mint) and, in WATCH mode, the sealed manifest digest come only from the
   handoff's structured JSON decision, whose exit code must match the decision. Human-readable
   child output is never parsed for identity.
+
+  The four-hour watch policy (WatchPolicy '4h', WATCH mode only) passes '--policy 4h' to the watch
+  and adds two clock checks, each one NTP sample through the ClockCheck hook, judged by
+  ConvertFrom-PilotClockSample (PASS only if |offset| + delay/2 <= 1.0 s):
+    CLOCK_PREFLIGHT  before the watch; anything but PASS ends the sequence before the watch opens.
+    CLOCK_RECHECK    only after a confirmed watch (exit 0), before the first handoff; anything but
+                     PASS ends the sequence before any handoff or Stage B step. After hours of
+                     watching, this re-measures the clock the start window is judged by.
+  The default 15-minute policy runs exactly as before: no '--policy' argument and no clock check.
 #>
 
 Set-StrictMode -Version 2.0
@@ -103,11 +112,45 @@ function ConvertFrom-PilotHandoffResult {
 }
 
 <#
+  Judges one w32tm /stripchart /samples:1 result (@{ Code; Output }). Exactly one sample line
+  '<time>, d:<delay>s o:<offset>s' is required; a non-zero exit, an error line, no sample or more
+  than one sample is INCONCLUSIVE. With O = |offset| and U = delay / 2: PASS if O + U <= tolerance,
+  FAIL if O - U > tolerance, otherwise INCONCLUSIVE. The sign of the offset is recorded only.
+#>
+function ConvertFrom-PilotClockSample {
+  param(
+    [Parameter(Mandatory = $true)][hashtable]$Result,
+    [double]$ToleranceSec = 1.0
+  )
+  $inv = [System.Globalization.CultureInfo]::InvariantCulture
+  $inconclusive = { param($why) return @{ Status = 'INCONCLUSIVE'; OffsetSec = $null; DelaySec = $null; Reason = $why } }
+  if (-not (Test-PilotInteger $Result.Code)) { return (& $inconclusive 'no exit code') }
+  if ($Result.Code -ne 0) { return (& $inconclusive "w32tm exit $($Result.Code)") }
+  $lines = @(([string]$Result.Output) -split "`r?`n" | Where-Object { $_.Trim() -ne '' })
+  if (@($lines | Where-Object { $_ -match '(?i)\berror\b' }).Count -gt 0) { return (& $inconclusive 'w32tm reported an error') }
+  $pattern = ',\s*d:([+-]?\d+(?:\.\d+)?)s\s+o:([+-]?\d+(?:\.\d+)?)s'
+  $samples = @($lines | Where-Object { $_ -match $pattern })
+  if ($samples.Count -ne 1) { return (& $inconclusive "expected exactly one sample line, got $($samples.Count)") }
+  $m = [regex]::Match($samples[0], $pattern)
+  $delay = [double]::Parse($m.Groups[1].Value, $inv)
+  $offset = [double]::Parse($m.Groups[2].Value, $inv)
+  if ($delay -lt 0) { return (& $inconclusive 'negative delay') }
+  $o = [math]::Abs($offset)
+  $u = $delay / 2
+  $status = if ($o + $u -le $ToleranceSec) { 'PASS' } elseif ($o - $u -gt $ToleranceSec) { 'FAIL' } else { 'INCONCLUSIVE' }
+  return @{
+    Status = $status; OffsetSec = $offset; DelaySec = $delay
+    Reason = ('|offset| + delay/2 = {0} s, |offset| - delay/2 = {1} s, tolerance {2} s' -f ($o + $u).ToString('0.000000', $inv), ($o - $u).ToString('0.000000', $inv), $ToleranceSec.ToString('0.0', $inv))
+  }
+}
+
+<#
   Config keys: Mode ('PRECHECK'|'WATCH'), PinnedCommit, EvidenceOutDir, PilotOutDir, Execute (bool),
-  WalletSha256, Scripts (hashtable: Handoff, Precheck, Watch, Runner).
+  WalletSha256, Scripts (hashtable: Handoff, Precheck, Watch, Runner); optional WatchPolicy
+  ('15m' default | '4h', WATCH mode only) and ClockServer (the NTP server, required for '4h').
   Hooks: RunChild { param($Step, [string[]]$Arguments) -> @{ Code; Output } }, Wait { param([long]$Ms) },
   WalletHash { -> string }, PathExists { param($Path) -> bool }, IsCancelled { -> bool },
-  Log { param($Line) }.
+  Log { param($Line) }; for '4h' also ClockCheck { param($Server) -> @{ Code; Output } }.
   Returns @{ Outcome = INERT|COMPLETE|STOPPED|CANCELLED; Failure; CheckFailures; PoolId; MintAddress;
   ManifestSha256; Steps }. A refusal or failure never throws out of this function; a pipeline stop
   (operator Ctrl+C) still runs the final checks in the finally block.
@@ -119,6 +162,15 @@ function Invoke-PilotSequence {
   )
   $mode = [string]$Config.Mode
   if ($mode -ne 'PRECHECK' -and $mode -ne 'WATCH') { throw "$script:PilotSequenceRefused unknown mode $mode" }
+  $watchPolicy = if ($Config.ContainsKey('WatchPolicy') -and $null -ne $Config.WatchPolicy) { [string]$Config.WatchPolicy } else { '15m' }
+  if ($watchPolicy -cne '15m' -and $watchPolicy -cne '4h') { throw "$script:PilotSequenceRefused unknown watch policy $watchPolicy" }
+  if ($watchPolicy -ceq '4h' -and $mode -ne 'WATCH') { throw "$script:PilotSequenceRefused the four-hour policy applies to WATCH mode only" }
+  $fourHour = ($watchPolicy -ceq '4h')
+  $clockServer = if ($Config.ContainsKey('ClockServer')) { $Config.ClockServer } else { $null }
+  if ($fourHour -and (-not ($clockServer -is [string]) -or $clockServer -notmatch '^[A-Za-z0-9.-]+$' -or -not $Hooks.ContainsKey('ClockCheck'))) {
+    throw "$script:PilotSequenceRefused the four-hour policy needs a clock server and a ClockCheck hook"
+  }
+  $policyArgs = if ($fourHour) { @('--policy', '4h') } else { @() }
   $s = $Config.Scripts
   $evidence = [string]$Config.EvidenceOutDir
   $pilot = [string]$Config.PilotOutDir
@@ -151,6 +203,17 @@ function Invoke-PilotSequence {
     return , ($a + @('--pilot-out-dir', $pilot))
   }
   $discovery = if ($mode -eq 'WATCH') { $s.Watch } else { $s.Precheck }
+  # One NTP sample, judged offline; anything but PASS stops the sequence where it is called.
+  $clock = {
+    param($step, $why)
+    $state.Step = $step
+    [void]$state.Steps.Add($step)
+    $r = & $Hooks.ClockCheck ([string]$clockServer)
+    if ($null -eq $r -or -not ($r -is [hashtable])) { & $refuse "clock check $step returned no result" }
+    $c = ConvertFrom-PilotClockSample -Result $r
+    & $log "Clock check ${step}: $($c.Status) ($($c.Reason))"
+    if ($c.Status -ne 'PASS') { & $refuse "clock check $step did not pass ($($c.Status): $($c.Reason)); $why" }
+  }
 
   try {
     # 1. Pin (offline).
@@ -161,13 +224,15 @@ function Invoke-PilotSequence {
     if (& $Hooks.PathExists $pilot) { & $refuse "pilot directory exists: $pilot" }
 
     # Discovery dry run (offline: no configuration, no transport, no request, nothing written).
-    $dry = & $run 'DISCOVERY_DRY_RUN' @($discovery, '--out-dir', $evidence)
+    $dry = & $run 'DISCOVERY_DRY_RUN' (@($discovery, '--out-dir', $evidence) + $policyArgs)
     if ($dry.Code -ne 0) { & $refuse "$mode dry run failed (exit $($dry.Code))" }
     & $Hooks.Log $dry.Output
 
     if (-not $Config.Execute) {
       & $log 'INERT: no live step performed. Re-run with -Execute only under the combined operator approval.'
-      if ($mode -eq 'WATCH') {
+      if ($fourHour) {
+        & $log "Planned: clock preflight (one NTP sample, PASS required) -> watch --policy 4h --live (one bounded four-hour watch; validation; sealing) -> clock recheck only after a confirmed watch (PASS required) -> watched handoff -> (one bounded wait if needed) -> runner dry run -> watched handoff recheck (same manifest, pool and mint) -> runner --live -> --verify, into $evidence and $pilot."
+      } elseif ($mode -eq 'WATCH') {
         & $log "Planned: watch --live (one bounded watch; validation; sealing) -> watched handoff -> (one bounded wait if needed) -> runner dry run -> watched handoff recheck (same manifest, pool and mint) -> runner --live -> --verify, into $evidence and $pilot."
       } else {
         & $log "Planned: precheck --live -> handoff -> (one bounded wait if needed) -> runner dry run -> handoff recheck -> runner --live -> --verify, into $evidence and $pilot."
@@ -179,12 +244,21 @@ function Invoke-PilotSequence {
       $state.Step = 'WALLET_BEFORE'
       if ((& $Hooks.WalletHash) -ne $Config.WalletSha256) { & $refuse 'wallet hash changed (before discovery)' }
       & $log 'Wallet hash unchanged (before discovery).'
+      if ($fourHour) {
+        & $checkCancel 'before the clock preflight'
+        & $clock 'CLOCK_PREFLIGHT' 'the watch is not started'
+      }
       & $checkCancel 'before discovery'
       $state.AcquisitionRan = $true
-      $acq = & $run 'DISCOVERY_LIVE' @($discovery, '--out-dir', $evidence, '--live')
+      $acq = & $run 'DISCOVERY_LIVE' (@($discovery, '--out-dir', $evidence) + $policyArgs + @('--live'))
       & $Hooks.Log $acq.Output
       if ($acq.Code -ne 0) {
         & $refuse "$mode did not confirm a selected target (exit $($acq.Code)); sequence ends, no fallback, no retry"
+      }
+      if ($fourHour) {
+        # After hours of watching, the clock the start window is judged by is measured again.
+        & $checkCancel 'before the clock recheck'
+        & $clock 'CLOCK_RECHECK' 'no handoff and no Stage B step runs'
       }
 
       # 3. Handoff; one bounded wait at most.

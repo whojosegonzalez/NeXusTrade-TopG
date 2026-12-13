@@ -3,6 +3,7 @@ import {
   BoundedAmmV4CreationWatch,
   DEFAULT_CREATION_WATCH_LIMITS,
   DEFAULT_WATCH_FEE_DESTINATION,
+  FOUR_HOUR_CREATION_WATCH_LIMITS,
   type BoundedWatchTimers,
 } from "./BoundedAmmV4CreationWatch.js";
 import type { ISolanaKeepaliveWebSocketTransport } from "./RaydiumTransportObservationProbe.js";
@@ -2042,5 +2043,178 @@ describe("BoundedAmmV4CreationWatch", () => {
 
     // Verify zero owned timers remain active
     expect(vEnv.pendingTimerCount()).toBe(0);
+  });
+
+  // -------------------------------------------------------------------------------------------
+  // The reviewed four-hour limits (policy AMM_V4_WATCH_4H_V1), on a virtual clock
+  // -------------------------------------------------------------------------------------------
+
+  /** A watch on the four-hour limits; the ack arrives at +200 ms with subscription 4242. */
+  function startFourHour(
+    limits: Partial<typeof DEFAULT_CREATION_WATCH_LIMITS> = FOUR_HOUR_CREATION_WATCH_LIMITS,
+  ) {
+    const vEnv = new VirtualTimerEnvironment(1_700_000_000_000);
+    let transport: MockKeepaliveTransport;
+    let transportsOpened = 0;
+    const watch = new BoundedAmmV4CreationWatch({
+      wssUrl: "wss://api.mainnet-beta.solana.com",
+      clock: vEnv.clock,
+      timers: vEnv.getTimers(),
+      limits,
+      transportFactory: () => {
+        transportsOpened++;
+        transport = new MockKeepaliveTransport();
+        return transport;
+      },
+    });
+    const promise = watch.start();
+    transport!.emitOpen();
+    vEnv.advanceTime(200);
+    transport!.emitMessage(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 4242 }));
+    return { vEnv, transport: transport!, promise, transportsOpened: () => transportsOpened };
+  }
+  /**
+   * Advance in 20 s steps while a further step stays before `untilMs` (elapsed since watch start),
+   * answering every client ping right after it is sent; optionally a server ping every N ms.
+   */
+  function keepAlive(
+    vEnv: VirtualTimerEnvironment,
+    transport: MockKeepaliveTransport,
+    untilMs: number,
+    serverPingEveryMs = 0,
+  ) {
+    const start = 1_700_000_000_000;
+    let answered = 0;
+    let nextServerPing = serverPingEveryMs;
+    while (vEnv.clock() - start + 20_000 < untilMs) {
+      vEnv.advanceTime(20_000);
+      for (; answered < transport.sentPings.length; answered++) {
+        transport.emitPong(transport.sentPings[answered]);
+      }
+      while (serverPingEveryMs > 0 && nextServerPing <= vEnv.clock() - start) {
+        transport.emitServerPing();
+        nextServerPing += serverPingEveryMs;
+      }
+    }
+  }
+
+  it("TC-26: the four-hour limits scale duration, keepalive and control frames together and leave the rest unchanged", () => {
+    expect(Object.isFrozen(FOUR_HOUR_CREATION_WATCH_LIMITS)).toBe(true);
+    expect(FOUR_HOUR_CREATION_WATCH_LIMITS).toEqual({
+      watchCeilingMs: 14_400_000,
+      ackTimeoutMs: 5_000,
+      pingIntervalMs: 20_000,
+      pongTimeoutMs: 10_000,
+      maxClientPings: 720,
+      maxIncomingControlFrames: 2_048,
+      maxIncomingMessages: 100,
+      maxPayloadBytes: 1_048_576,
+      cleanupTimeoutMs: 5_000,
+    });
+    // The original limits are untouched.
+    expect(DEFAULT_CREATION_WATCH_LIMITS).toEqual({
+      watchCeilingMs: 900_000,
+      ackTimeoutMs: 5_000,
+      pingIntervalMs: 20_000,
+      pongTimeoutMs: 10_000,
+      maxClientPings: 45,
+      maxIncomingControlFrames: 128,
+      maxIncomingMessages: 100,
+      maxPayloadBytes: 1_048_576,
+      cleanupTimeoutMs: 5_000,
+    });
+    // Each ceiling scales by the same factor (16) as the duration.
+    const f =
+      FOUR_HOUR_CREATION_WATCH_LIMITS.watchCeilingMs / DEFAULT_CREATION_WATCH_LIMITS.watchCeilingMs;
+    expect(f).toBe(16);
+    expect(FOUR_HOUR_CREATION_WATCH_LIMITS.maxClientPings).toBe(
+      DEFAULT_CREATION_WATCH_LIMITS.maxClientPings * f,
+    );
+    expect(FOUR_HOUR_CREATION_WATCH_LIMITS.maxIncomingControlFrames).toBe(
+      DEFAULT_CREATION_WATCH_LIMITS.maxIncomingControlFrames * f,
+    );
+    // One ping per interval fits the whole watch exactly.
+    expect(FOUR_HOUR_CREATION_WATCH_LIMITS.maxClientPings).toBe(
+      FOUR_HOUR_CREATION_WATCH_LIMITS.watchCeilingMs /
+        FOUR_HOUR_CREATION_WATCH_LIMITS.pingIntervalMs,
+    );
+  });
+
+  it("TC-27: a quiet four hours (virtual clock) ends at 14,400 s with 719 matched pongs and no notification", async () => {
+    const { vEnv, transport, promise } = startFourHour();
+    // A server ping every 30 s on top of the client keepalive (480 server pings in four hours).
+    keepAlive(vEnv, transport, 14_400_000, 30_000);
+    vEnv.advanceTime(14_400_000 - (vEnv.clock() - 1_700_000_000_000));
+    const result = await promise;
+    expect(result.status).toBe("NO_QUALIFYING_NOTIFICATION_OBSERVED");
+    expect(result.notification).toBeNull();
+    expect(result.observations.durationMs).toBe(14_400_000);
+    expect(result.observations.clientPingsSentCount).toBe(719);
+    expect(result.observations.matchedPongsCount).toBe(719);
+    // 719 pongs and 479 server pings: well inside the 2,048 control-frame ceiling.
+    expect(result.observations.incomingControlFramesCount).toBe(719 + 479);
+    expect(result.observations.messagesReceivedCount).toBe(1);
+    expect(transport.closeCalls).toHaveLength(1);
+    expect(result.observations.cleanupSettled).toBe(true);
+    expect(vEnv.pendingTimerCount()).toBe(0);
+  });
+
+  it("TC-28: a longer ceiling alone is not enough: the original ping limit stops the watch at 920 s", async () => {
+    const { vEnv, transport, promise } = startFourHour({ watchCeilingMs: 14_400_000 });
+    keepAlive(vEnv, transport, 920_000);
+    vEnv.advanceTime(20_000);
+    const result = await promise;
+    expect(result.status).toBe("CLIENT_PING_LIMIT_EXCEEDED");
+    expect(result.observations.clientPingsSentCount).toBe(45);
+    expect(result.observations.durationMs).toBeGreaterThan(900_000);
+    expect(result.observations.durationMs).toBeLessThanOrEqual(920_200);
+  });
+
+  it("TC-29: under the four-hour limits a qualifying notification near the deadline is captured", async () => {
+    const { vEnv, transport, promise } = startFourHour();
+    keepAlive(vEnv, transport, 14_399_000);
+    // 14,399 s after watch start, one second before the ceiling.
+    vEnv.advanceTime(14_399_000 - (vEnv.clock() - 1_700_000_000_000));
+    transport.emitMessage(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "logsNotification",
+        params: {
+          subscription: 4242,
+          result: {
+            context: { slot: 405_000_000 },
+            value: { signature: VALID_SIG_A, err: null, logs: ["initialize2 success"] },
+          },
+        },
+      }),
+    );
+    const result = await promise;
+    expect(result.status).toBe("NOTIFICATION_CAPTURED");
+    expect(result.notification?.receivedAtMs).toBe(1_700_000_000_000 + 14_399_000);
+    expect(result.observations.durationMs).toBe(14_399_000);
+    expect(result.observations.clientPingsSentCount).toBe(719);
+  });
+
+  it("TC-30: under the four-hour limits a disconnect ends the watch once, with no reconnect", async () => {
+    const { vEnv, transport, promise, transportsOpened } = startFourHour();
+    keepAlive(vEnv, transport, 3 * 3_600_000);
+    transport.emitClose(1006, "Abnormal closure");
+    const result = await promise;
+    expect(result.status).toBe("TRANSPORT_CLOSED");
+    expect(result.notification).toBeNull();
+    expect(result.observations.durationMs).toBeGreaterThan(3 * 3_600_000 - 20_000);
+    expect(result.observations.durationMs).toBeLessThan(3 * 3_600_000);
+    // One transport and one subscription request: nothing reopened or resubscribed.
+    expect(transportsOpened()).toBe(1);
+    expect(transport.sentMessages).toHaveLength(1);
+    expect(vEnv.pendingTimerCount()).toBe(0);
+  });
+
+  it("TC-31: the four-hour control-frame ceiling (2,048) still terminates", async () => {
+    const { transport, promise } = startFourHour();
+    for (let i = 0; i < 2_049; i++) transport.emitServerPing();
+    const result = await promise;
+    expect(result.status).toBe("CONTROL_FRAME_LIMIT_EXCEEDED");
+    expect(result.observations.incomingControlFramesCount).toBe(2_049);
   });
 });

@@ -56,7 +56,10 @@ import {
   computeWatchValidationDeadline,
   evaluateWatchCandidateEvidence,
   resolveWatchValidationLimits,
+  reviewedWatchRunPolicyForRecord,
   validateWatchedDiscoveryEvidence,
+  WATCH_RUN_POLICY_15M,
+  type ReviewedWatchRunPolicy,
   type WatchCandidateOutcome,
   type WatchCandidateTarget,
   type WatchCandidateValidationLimits,
@@ -138,6 +141,26 @@ function canonical(v: unknown): string {
       .join(",")}}`;
   }
   return JSON.stringify(v) ?? "null";
+}
+
+// ---------------------------------------------------------------------------------------------
+// Watch policy binding
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * A plan that states a policy (the watch CLI's plans do) must state exactly the bound policy's
+ * collector limits and validation backstop. A plan without one (synthetic fixtures) states none.
+ */
+function planPolicyMatches(plan: unknown, policy: ReviewedWatchRunPolicy): boolean {
+  const planPolicy = isRecord(plan) ? plan.policy : undefined;
+  if (planPolicy === undefined) return true;
+  const ws = isRecord(planPolicy) ? planPolicy.webSocket : undefined;
+  const validation = isRecord(planPolicy) ? planPolicy.validation : undefined;
+  return (
+    canonical(isRecord(ws) ? ws.limits : undefined) === canonical(policy.collectorLimits) &&
+    (isRecord(validation) ? validation.overallSessionDeadlineMs : undefined) ===
+      policy.overallSessionDeadlineMs
+  );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -510,7 +533,10 @@ export interface SealWatchEvidenceInput {
   /** Bounded exchange records; default: the validation result's records (must agree with it). */
   readonly exchanges?: readonly PrecheckExchange[] | undefined;
   readonly terminalCause: WatchRunTerminalCause;
-  /** The policy/deadline context the validation ran under. */
+  /**
+   * The policy/deadline context the validation ran under. Its `watchPolicy` (a reviewed policy;
+   * default: the original 15-minute one) is sealed as `reviewedWatchPolicy` and binds the run.
+   */
   readonly policyContext?: WatchEvidenceContext | undefined;
   /** Supplied explicitly; used only for redaction, never logged or persisted. */
   readonly credentials: WatchEvidenceCredentials;
@@ -691,6 +717,14 @@ function checkSealInputs(input: SealWatchEvidenceInput): readonly PrecheckExchan
   if (problem !== null) throw new Error(`[SEAL_INPUT_INVALID] ${problem}`);
 
   const ctx = input.policyContext ?? {};
+  const runPolicy =
+    ctx.watchPolicy === undefined
+      ? WATCH_RUN_POLICY_15M
+      : reviewedWatchRunPolicyForRecord(ctx.watchPolicy);
+  if (runPolicy === null) throw new Error("[SEAL_INPUT_INVALID] WATCH_POLICY_NOT_REVIEWED");
+  if (!planPolicyMatches(input.plan, runPolicy)) {
+    throw new Error("[SEAL_INPUT_INVALID] PLAN_POLICY_MISMATCH");
+  }
   try {
     resolveWatchValidationLimits(ctx.limits);
     if (v?.discovery) {
@@ -821,8 +855,13 @@ export function sealWatchEvidence(input: SealWatchEvidenceInput): SealWatchEvide
     const planContent = add(WATCH_EVIDENCE_FILES.plan, input.plan, "EVIDENCE");
     const planDigestSha256 = sha256(planContent);
 
-    // Policy and deadline context.
+    // Policy and deadline context. The bound policy is recorded exactly as reviewed.
     const resolvedLimits = resolveWatchValidationLimits(ctx.limits);
+    // (checkSealInputs refused anything but a reviewed policy.)
+    const boundPolicy =
+      ctx.watchPolicy === undefined
+        ? REVIEWED_WATCH_POLICY
+        : (reviewedWatchRunPolicyForRecord(ctx.watchPolicy) as ReviewedWatchRunPolicy).sealed;
     add(
       WATCH_EVIDENCE_FILES.context,
       {
@@ -832,7 +871,7 @@ export function sealWatchEvidence(input: SealWatchEvidenceInput): SealWatchEvide
           limits: ctx.limits ?? null,
         },
         resolvedLimits,
-        reviewedWatchPolicy: REVIEWED_WATCH_POLICY,
+        reviewedWatchPolicy: boundPolicy,
         defaultValidationLimits: DEFAULT_WATCH_VALIDATION_LIMITS,
         recordedValidationDeadlineAtMs: v?.validationDeadlineAtMs ?? null,
         recomputedValidationDeadlineAtMs: v?.discovery
@@ -869,7 +908,7 @@ export function sealWatchEvidence(input: SealWatchEvidenceInput): SealWatchEvide
       {
         kind: "PAPER_WATCH_OBSERVATIONS",
         discoveryMode: WATCH_DISCOVERY_MODE,
-        reviewedWatchPolicy: REVIEWED_WATCH_POLICY,
+        reviewedWatchPolicy: boundPolicy,
         frameRedactions,
         watchResult: w,
       },
@@ -1514,12 +1553,28 @@ export function verifyWatchEvidence(outDir: string): WatchEvidenceVerification {
   if (limits !== null && canonical(pick(contextDoc, "resolvedLimits")) !== canonical(limits)) {
     problems.push("CONTEXT_RESOLVED_LIMITS_MISMATCH");
   }
+  // The run's own policy: its sealed record must be exactly one reviewed policy (the original
+  // record selects the 15-minute policy), recorded identically with the observations; a plan that
+  // states a policy must state the same limits and backstop.
+  const boundPolicy = reviewedWatchRunPolicyForRecord(pick(contextDoc, "reviewedWatchPolicy"));
   if (
-    canonical(pick(contextDoc, "reviewedWatchPolicy")) !== canonical(REVIEWED_WATCH_POLICY) ||
+    boundPolicy === null ||
     canonical(pick(contextDoc, "defaultValidationLimits")) !==
       canonical(DEFAULT_WATCH_VALIDATION_LIMITS)
   ) {
     problems.push("CONTEXT_POLICY_MISMATCH");
+  }
+  if (
+    canonical(pick(watchDoc, "reviewedWatchPolicy")) !==
+    canonical(pick(contextDoc, "reviewedWatchPolicy"))
+  ) {
+    problems.push("OBSERVATIONS_POLICY_MISMATCH");
+  }
+  if (
+    boundPolicy !== null &&
+    !planPolicyMatches(docs.get(WATCH_EVIDENCE_FILES.plan), boundPolicy)
+  ) {
+    problems.push("PLAN_POLICY_MISMATCH");
   }
   const recordedDeadline =
     recorded === true && isRecord(result) ? (result.validationDeadlineAtMs ?? null) : null;
@@ -1532,7 +1587,7 @@ export function verifyWatchEvidence(outDir: string): WatchEvidenceVerification {
   ) {
     problems.push("CONTEXT_DEADLINE_MISMATCH");
   }
-  if (problems.length > 0 || limits === null) return integrityFailure();
+  if (problems.length > 0 || limits === null || boundPolicy === null) return integrityFailure();
 
   // 7. Response files: kind, ledger agreement, digests (consumed only now).
   const exchanges: PrecheckExchange[] = [];
@@ -1673,6 +1728,7 @@ export function verifyWatchEvidence(outDir: string): WatchEvidenceVerification {
     code,
     watchResult,
     contextDoc,
+    watchPolicy: boundPolicy,
     exchanges,
     scope: {
       frames:
@@ -2126,6 +2182,8 @@ function rederive(a: {
   code: WatchRunTerminalCode | null;
   watchResult: unknown;
   contextDoc: unknown;
+  /** The reviewed policy the sealed run is bound to (resolved from its sealed record). */
+  watchPolicy: ReviewedWatchRunPolicy;
   exchanges: readonly PrecheckExchange[];
   scope: RedactionScope;
 }): WatchEvidenceVerification["rederivation"] {
@@ -2158,6 +2216,7 @@ function rederive(a: {
   const context: WatchEvidenceContext = {
     ...(typeof deadlineAt === "number" ? { overallDeadlineAtMs: deadlineAt } : {}),
     ...(isRecord(limits) ? { limits: limits as WatchEvidenceContext["limits"] } : {}),
+    watchPolicy: a.watchPolicy.sealed,
   };
   const result = a.result;
   const recordedDiscovery = isRecord(result.discovery) ? result.discovery : null;
@@ -2168,7 +2227,7 @@ function rederive(a: {
   //    numbers must still agree with the sealed watch metadata.
   const verification = validateWatchedDiscoveryEvidence(
     a.watchResult as BoundedAmmV4CreationWatchResult,
-    { nowMs: completedAtMs },
+    { nowMs: completedAtMs, watchPolicy: a.watchPolicy.sealed },
   );
   type Rederivation = ReturnType<typeof out>;
   const continueFromRecorded = (

@@ -16,7 +16,9 @@
  *    (via isValidSolanaSignature), and transaction error status (strictly requires err === null).
  * 5. Bounded Accounting & Pong Matching: Enforces strict ceilings on watch duration (15 min),
  *    ack deadline (5 s), incoming messages (100), payload bytes (1 MiB), client keepalive pings (45),
- *    and incoming control frames (128). Pongs are verified byte-for-byte against the outstanding
+ *    and incoming control frames (128) by default; the reviewed four-hour set
+ *    (FOUR_HOUR_CREATION_WATCH_LIMITS) raises only the duration (4 h), ping (720) and control-frame
+ *    (2,048) ceilings. Pongs are verified byte-for-byte against the outstanding
  *    ping payload; unmatched pongs do not clear the deadline, and the first unmatched pong deadline
  *    stops the watch.
  * 6. Auditable Observations & Deep Immutability: Preserves a recursively cloned and frozen
@@ -64,6 +66,26 @@ export const DEFAULT_CREATION_WATCH_LIMITS: BoundedAmmV4CreationWatchLimits = Ob
   pongTimeoutMs: 10_000,
   maxClientPings: 45,
   maxIncomingControlFrames: 128,
+  maxIncomingMessages: 100,
+  maxPayloadBytes: 1_048_576,
+  cleanupTimeoutMs: 5_000,
+});
+
+/**
+ * The reviewed four-hour limits (policy AMM_V4_WATCH_4H_V1). Duration, keepalive and control-frame
+ * ceilings scale together by 16 (15 min to 4 h): one client ping every 20 s needs at most
+ * 14,400,000 / 20,000 = 720 pings, and 2,048 incoming control frames leave room for 720 pongs and
+ * up to 1,328 server pings. Application traffic does not scale with the duration (the first
+ * qualifying notification ends the watch), so the message and payload ceilings stay as they are,
+ * and so do the acknowledgement, ping-interval, pong and cleanup timings.
+ */
+export const FOUR_HOUR_CREATION_WATCH_LIMITS: BoundedAmmV4CreationWatchLimits = Object.freeze({
+  watchCeilingMs: 14_400_000,
+  ackTimeoutMs: 5_000,
+  pingIntervalMs: 20_000,
+  pongTimeoutMs: 10_000,
+  maxClientPings: 720,
+  maxIncomingControlFrames: 2_048,
   maxIncomingMessages: 100,
   maxPayloadBytes: 1_048_576,
   cleanupTimeoutMs: 5_000,

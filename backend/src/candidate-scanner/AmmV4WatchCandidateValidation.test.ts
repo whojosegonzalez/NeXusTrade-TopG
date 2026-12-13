@@ -15,6 +15,13 @@ import {
   PROVISIONAL_TARGET_DISCLAIMER,
   DEFAULT_WATCH_VALIDATION_LIMITS,
   REVIEWED_SUBSCRIPTION_PAYLOAD,
+  REVIEWED_WATCH_POLICY,
+  FOUR_HOUR_REVIEWED_WATCH_POLICY,
+  OVERALL_SESSION_DEADLINE_MS,
+  REVIEWED_WATCH_RUN_POLICIES,
+  WATCH_RUN_POLICY_15M,
+  WATCH_RUN_POLICY_4H,
+  reviewedWatchRunPolicyForRecord,
   type WatchCandidateValidationResult,
 } from "./AmmV4WatchCandidateValidation.js";
 import {
@@ -26,6 +33,9 @@ import {
 import { WSOL_MINT } from "../research/pilot/RaydiumAmmParser.js";
 import {
   BoundedAmmV4CreationWatch,
+  DEFAULT_CREATION_WATCH_LIMITS,
+  FOUR_HOUR_CREATION_WATCH_LIMITS,
+  type BoundedAmmV4CreationWatchLimits,
   type BoundedAmmV4CreationWatchResult,
 } from "./BoundedAmmV4CreationWatch.js";
 import type { ISolanaKeepaliveWebSocketTransport } from "./RaydiumTransportObservationProbe.js";
@@ -114,7 +124,10 @@ const DEFAULT_SCRIPT = [
 ];
 
 /** Runs the REVIEWED collector against a scripted transport and returns its genuine result. */
-async function captureWatch(script: readonly { atMs: number; data: string }[] = DEFAULT_SCRIPT) {
+async function captureWatch(
+  script: readonly { atMs: number; data: string }[] = DEFAULT_SCRIPT,
+  limits?: Partial<BoundedAmmV4CreationWatchLimits>,
+) {
   const sched = new VirtualScheduler(START_MS);
   const transport = new ScriptedTransport();
   const watch = new BoundedAmmV4CreationWatch({
@@ -125,6 +138,7 @@ async function captureWatch(script: readonly { atMs: number; data: string }[] = 
       clearTimeout: (h: unknown) => sched.clear(h),
     },
     transportFactory: () => transport,
+    ...(limits ? { limits } : {}),
   });
   const running = watch.start();
   transport.open();
@@ -1148,5 +1162,206 @@ describe("AmmV4WatchCandidateValidation deadline corrections (review of 92f6c9f)
       reason: "REQUEST_FAILED:REQUEST_TIMED_OUT",
     });
     expect(slow.sched.count("provider")).toBe(0);
+  });
+});
+
+describe("AmmV4WatchCandidateValidation reviewed watch policies (15 min and 4 h)", () => {
+  /** A notification 14,399 s after watch start: one second before the four-hour ceiling. */
+  const LATE_AT_MS = 14_399_000;
+  /** Every synthetic chain/market time shifted so the pool is ~300 s old at the late notification. */
+  const SHIFT = LATE_AT_MS - 10_000;
+  const lateScript = [
+    { atMs: 600, data: ACK },
+    { atMs: LATE_AT_MS, data: notificationFrame() },
+  ];
+  const lateFetch = (env: Env, onCall?: (c: { url: string }) => void) =>
+    makeMockFetch(env.sched, {
+      rpcResponse: {
+        jsonrpc: "2.0",
+        id: 1,
+        result: initTransactionResult({
+          signature: VALID_SIG_A,
+          slot: 250_000,
+          blockTime: Math.floor((START_MS + SHIFT) / 1000) - 300,
+          openTime: Math.floor((START_MS + SHIFT) / 1000) - 290,
+        }),
+      },
+      marketResponse: marketResponse(START_MS + SHIFT - 300_000),
+      ...(onCall ? { onCall } : {}),
+    });
+
+  it("TC-V20: the reviewed policies are a closed set bound by their exact sealed record", () => {
+    // The original record is unchanged (Watches 01-03 sealed exactly this).
+    expect(REVIEWED_WATCH_POLICY).toEqual({
+      watchCeilingMs: 900_000,
+      ackTimeoutMs: 5_000,
+      maxIncomingMessages: 100,
+      maxPayloadBytes: 1_048_576,
+    });
+    expect(FOUR_HOUR_REVIEWED_WATCH_POLICY).toEqual({
+      policyId: "AMM_V4_WATCH_4H_V1",
+      watchCeilingMs: 14_400_000,
+      ackTimeoutMs: 5_000,
+      maxIncomingMessages: 100,
+      maxPayloadBytes: 1_048_576,
+    });
+    expect(REVIEWED_WATCH_RUN_POLICIES).toEqual([WATCH_RUN_POLICY_15M, WATCH_RUN_POLICY_4H]);
+    expect(Object.isFrozen(REVIEWED_WATCH_RUN_POLICIES)).toBe(true);
+    expect(WATCH_RUN_POLICY_15M).toMatchObject({
+      id: "AMM_V4_WATCH_15M_V1",
+      collectorLimits: DEFAULT_CREATION_WATCH_LIMITS,
+      overallSessionDeadlineMs: 930_000,
+    });
+    expect(OVERALL_SESSION_DEADLINE_MS).toBe(930_000);
+    expect(WATCH_RUN_POLICY_4H).toMatchObject({
+      id: "AMM_V4_WATCH_4H_V1",
+      collectorLimits: FOUR_HOUR_CREATION_WATCH_LIMITS,
+      overallSessionDeadlineMs: 14_430_000,
+    });
+    // Each sealed record agrees with the limits its collector runs with.
+    for (const p of REVIEWED_WATCH_RUN_POLICIES) {
+      for (const k of [
+        "watchCeilingMs",
+        "ackTimeoutMs",
+        "maxIncomingMessages",
+        "maxPayloadBytes",
+      ] as const) {
+        expect(p.sealed[k], `${p.name} ${k}`).toBe(p.collectorLimits[k]);
+      }
+      expect(p.overallSessionDeadlineMs).toBe(p.collectorLimits.watchCeilingMs + 30_000);
+    }
+    // Lookup is by content (key order irrelevant); anything else is not reviewed.
+    expect(reviewedWatchRunPolicyForRecord({ ...REVIEWED_WATCH_POLICY })).toBe(
+      WATCH_RUN_POLICY_15M,
+    );
+    expect(
+      reviewedWatchRunPolicyForRecord({
+        maxPayloadBytes: 1_048_576,
+        maxIncomingMessages: 100,
+        ackTimeoutMs: 5_000,
+        watchCeilingMs: 14_400_000,
+        policyId: "AMM_V4_WATCH_4H_V1",
+      }),
+    ).toBe(WATCH_RUN_POLICY_4H);
+    for (const record of [
+      // The four-hour limits without the id, the id on the original limits, a 1 h policy,
+      // a raised message ceiling, extra keys and non-records.
+      { ...FOUR_HOUR_REVIEWED_WATCH_POLICY, policyId: undefined },
+      { ...REVIEWED_WATCH_POLICY, policyId: "AMM_V4_WATCH_4H_V1" },
+      { ...FOUR_HOUR_REVIEWED_WATCH_POLICY, watchCeilingMs: 3_600_000 },
+      { ...FOUR_HOUR_REVIEWED_WATCH_POLICY, maxIncomingMessages: 1_600 },
+      { ...REVIEWED_WATCH_POLICY, extra: 1 },
+      null,
+      "AMM_V4_WATCH_4H_V1",
+      [],
+    ]) {
+      expect(reviewedWatchRunPolicyForRecord(record), JSON.stringify(record)).toBeNull();
+    }
+  });
+
+  it("TC-V21: a capture 14,399 s into a four-hour watch is valid only under the four-hour policy", async () => {
+    const env = await captureWatch(lateScript, FOUR_HOUR_CREATION_WATCH_LIMITS);
+    expect(env.watchResult.status).toBe("NOTIFICATION_CAPTURED");
+    expect(env.watchResult.observations.clientPingsSentCount).toBe(719);
+
+    // Under the four-hour policy the history is one the reviewed collector could have produced.
+    const four = validateWatchedDiscoveryEvidence(env.watchResult, {
+      watchPolicy: FOUR_HOUR_REVIEWED_WATCH_POLICY,
+    });
+    expect(four).toMatchObject({
+      ok: true,
+      discovery: { notificationReceivedAtMs: START_MS + LATE_AT_MS, watchStartedAtMs: START_MS },
+    });
+    // The same history under the original policy is beyond its 900 s ceiling.
+    const original = validateWatchedDiscoveryEvidence(env.watchResult);
+    expect(original.ok).toBe(false);
+    expect(
+      validateWatchedDiscoveryEvidence(env.watchResult, { watchPolicy: REVIEWED_WATCH_POLICY }),
+    ).toEqual(original);
+
+    // Deadline: receipt + 30 s (inside the 14,430 s backstop).
+    if (!four.ok) throw new Error("unreachable");
+    expect(
+      computeWatchValidationDeadline(four.discovery, {
+        watchPolicy: FOUR_HOUR_REVIEWED_WATCH_POLICY,
+      }),
+    ).toBe(START_MS + LATE_AT_MS + 30_000);
+
+    // Acquisition under the four-hour policy: the two reads, then the provisional target.
+    const calls: { url: string }[] = [];
+    const result = await validate(env, {
+      fetchFn: lateFetch(env, (c) => calls.push(c)),
+      watchPolicy: FOUR_HOUR_REVIEWED_WATCH_POLICY,
+    });
+    expect(result).toMatchObject({ ok: true, outcome: "TARGET_SELECTED", httpAttempts: 2 });
+    expect(calls).toHaveLength(2);
+    expect(result.validationDeadlineAtMs).toBe(START_MS + LATE_AT_MS + 30_000);
+    expect(result.target!.poolId).toBe(POOL);
+
+    // Pure re-derivation agrees only with the policy the run was bound to.
+    const ctx4 = { watchPolicy: FOUR_HOUR_REVIEWED_WATCH_POLICY };
+    expect(evaluateWatchCandidateEvidence(result.discovery!, result.exchanges, ctx4)).toMatchObject(
+      {
+        outcome: "TARGET_SELECTED",
+      },
+    );
+  });
+
+  it("TC-V22: under the original policy the same late capture is refused before any request", async () => {
+    const env = await captureWatch(lateScript, FOUR_HOUR_CREATION_WATCH_LIMITS);
+    const calls: { url: string }[] = [];
+    const result = await validate(env, { fetchFn: lateFetch(env, (c) => calls.push(c)) });
+    expect(result.ok).toBe(false);
+    expect(["DISCOVERY_EVIDENCE_INVALID", "DISCOVERY_TAMPERED"]).toContain(result.outcome);
+    expect(result.httpAttempts).toBe(0);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("TC-V23: the backstop follows the policy: watch start + 930 s or + 14,430 s", async () => {
+    const env = await captureWatch();
+    const v = validateWatchedDiscoveryEvidence(env.watchResult);
+    if (!v.ok) throw new Error("fixture");
+    // Validation limits only tighten, so the backstop binds only for a receipt in the last 30 s.
+    const at = (receiptAfterStartMs: number) => ({
+      ...v.discovery,
+      notificationReceivedAtMs: START_MS + receiptAfterStartMs,
+    });
+    const four = { watchPolicy: FOUR_HOUR_REVIEWED_WATCH_POLICY };
+    expect(computeWatchValidationDeadline(at(905_000))).toBe(START_MS + 930_000);
+    expect(computeWatchValidationDeadline(at(905_000), four)).toBe(START_MS + 935_000);
+    expect(computeWatchValidationDeadline(at(14_410_000), four)).toBe(START_MS + 14_430_000);
+    expect(computeWatchValidationDeadline(at(14_390_000), four)).toBe(START_MS + 14_420_000);
+    // A short capture validates identically under either policy (same limits apply to it).
+    const under4h = validateWatchedDiscoveryEvidence(env.watchResult, {
+      watchPolicy: FOUR_HOUR_REVIEWED_WATCH_POLICY,
+    });
+    expect(under4h).toEqual(v);
+  });
+
+  it("TC-V24: an unreviewed policy is refused before anything is verified or sent", async () => {
+    const env = await captureWatch();
+    const forged = [
+      { ...FOUR_HOUR_REVIEWED_WATCH_POLICY, watchCeilingMs: 86_400_000 },
+      { ...REVIEWED_WATCH_POLICY, maxIncomingMessages: 10_000 },
+      { ...FOUR_HOUR_REVIEWED_WATCH_POLICY, policyId: "AMM_V4_WATCH_24H" },
+    ];
+    for (const watchPolicy of forged) {
+      expect(() => validateWatchedDiscoveryEvidence(env.watchResult, { watchPolicy })).toThrow(
+        /WATCH_VALIDATION_CONFIG_INVALID/,
+      );
+      const v = validateWatchedDiscoveryEvidence(env.watchResult);
+      if (!v.ok) throw new Error("fixture");
+      expect(() => computeWatchValidationDeadline(v.discovery, { watchPolicy })).toThrow(
+        /WATCH_VALIDATION_CONFIG_INVALID/,
+      );
+      let sent = 0;
+      await expect(
+        validate(env, {
+          fetchFn: makeMockFetch(env.sched, { onCall: () => sent++ }),
+          watchPolicy,
+        }),
+      ).rejects.toThrow(/WATCH_VALIDATION_CONFIG_INVALID/);
+      expect(sent).toBe(0);
+    }
   });
 });

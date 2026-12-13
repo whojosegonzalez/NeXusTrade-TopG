@@ -28,6 +28,11 @@
     6. Handoff check AGAIN, immediately before Stage B (pin, evidence and window rechecked); it must
        allow the identical pool and mint and, for watch evidence, the identical manifest digest.
     7. Stage B (--live) once.
+  -WatchPolicy 4h (watch mode only) selects the reviewed four-hour watch (--policy 4h) and adds two
+  read-only clock checks, each one NTP sample (w32tm /stripchart /samples:1; it sets nothing):
+  before the watch, and again only after a confirmed watch, before the first handoff. Each must
+  PASS (|offset| + delay/2 <= 1.0 s) or the sequence ends there. -WatchPolicy 15m (the default)
+  runs exactly as before, with no clock check.
   Final checks run on every path once a live step may have run, and never replace the original
   failure: Stage B integrity verification (if Stage B ran), watch evidence verification (if the
   watch ran), and the wallet hash. Operator Ctrl+C stops the sequence; the final checks are
@@ -42,6 +47,8 @@
   Watch mode (requires -WatchOutDir).
 .PARAMETER WatchOutDir
   Watch mode: new directory directly under data/research/prechecks/ for the sealed watch run.
+.PARAMETER WatchPolicy
+  Watch mode: the reviewed watch policy, 15m (default) or 4h (with the two clock checks).
 .PARAMETER PilotOutDir
   New directory under data/research/single-candidate/ for Stage B.
 .PARAMETER Execute
@@ -53,6 +60,7 @@ param(
   [Parameter(Mandatory = $true, ParameterSetName = 'Precheck')][ValidatePattern('^data/research/prechecks/[A-Za-z0-9._-]+$')][string]$PrecheckOutDir,
   [Parameter(Mandatory = $true, ParameterSetName = 'Watch')][switch]$Watch,
   [Parameter(Mandatory = $true, ParameterSetName = 'Watch')][ValidatePattern('^data/research/prechecks/[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')][string]$WatchOutDir,
+  [Parameter(ParameterSetName = 'Watch')][ValidateSet('15m', '4h')][string]$WatchPolicy = '15m',
   [Parameter(Mandatory = $true)][ValidatePattern('^data/research/single-candidate/[A-Za-z0-9._-]+$')][string]$PilotOutDir,
   [switch]$Execute
 )
@@ -72,6 +80,8 @@ $config = @{
   PinnedCommit   = $PinnedCommit
   EvidenceOutDir = $(if ($PSCmdlet.ParameterSetName -eq 'Watch') { $WatchOutDir } else { $PrecheckOutDir })
   PilotOutDir    = $PilotOutDir
+  WatchPolicy    = $(if ($PSCmdlet.ParameterSetName -eq 'Watch') { $WatchPolicy } else { '15m' })
+  ClockServer    = 'time.windows.com'
   Execute        = [bool]$Execute
   WalletSha256   = '7F2C2353AC2F62CAC1BB98703742AB19C74AC5521635AF6F49BBE777AD020ED9'
   Scripts        = @{
@@ -92,6 +102,12 @@ $hooks = @{
   Wait        = { param([long]$Ms) Start-Sleep -Milliseconds $Ms }
   WalletHash  = { (Get-FileHash -Algorithm SHA256 -LiteralPath $WalletPath).Hash }
   PathExists  = { param($Path) Test-Path -LiteralPath $Path }
+  # Four-hour policy only: one read-only NTP sample (measures; sets nothing). Judged by the core.
+  ClockCheck  = {
+    param([string]$Server)
+    $output = & w32tm /stripchart "/computer:$Server" /samples:1
+    return @{ Code = [int]$LASTEXITCODE; Output = (@($output) -join "`n") }
+  }
   # Operator cancellation is Ctrl+C: it stops this script (and reaches the child in the same
   # console, which seals its own cancellation); the finally block still attempts the final checks.
   IsCancelled = { $false }

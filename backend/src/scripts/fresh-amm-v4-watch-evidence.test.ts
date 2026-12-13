@@ -32,13 +32,18 @@ import {
 } from "./fresh-amm-v4-watch-evidence.js";
 import {
   executeWatchCandidateValidation,
+  FOUR_HOUR_REVIEWED_WATCH_POLICY,
+  REVIEWED_WATCH_POLICY,
+  type ReviewedWatchPolicy,
   type WatchCandidateValidationResult,
   type WatchEvidenceContext,
 } from "../candidate-scanner/AmmV4WatchCandidateValidation.js";
 import {
   BoundedAmmV4CreationWatch,
+  FOUR_HOUR_CREATION_WATCH_LIMITS,
   type BoundedAmmV4CreationWatchLimits,
 } from "../candidate-scanner/BoundedAmmV4CreationWatch.js";
+import { buildWatchPlan } from "./fresh-amm-v4-watch.js";
 import type { ISolanaKeepaliveWebSocketTransport } from "../candidate-scanner/RaydiumTransportObservationProbe.js";
 import { PRECHECK_ROOT_SEGMENTS } from "./fresh-amm-v4-precheck.js";
 import {
@@ -158,6 +163,8 @@ function makeMockFetch(
     marketResponse?: unknown;
     marketRawBody?: Buffer;
     calls?: string[];
+    /** Shifts the synthetic chain times (a capture late in a long watch). */
+    chainShiftMs?: number;
   } = {},
 ) {
   const delay = (signal?: AbortSignal | null) =>
@@ -189,8 +196,8 @@ function makeMockFetch(
           result: initTransactionResult({
             signature: SIG,
             slot: 250_000,
-            blockTime: Math.floor(START_MS / 1000) - 300,
-            openTime: Math.floor(START_MS / 1000) - 290,
+            blockTime: Math.floor((START_MS + (o.chainShiftMs ?? 0)) / 1000) - 300,
+            openTime: Math.floor((START_MS + (o.chainShiftMs ?? 0)) / 1000) - 290,
           }),
         }),
         { status: 200, headers: { "content-type": "application/json", ...o.rpcHeaders } },
@@ -207,7 +214,11 @@ function makeMockFetch(
 function validate(
   env: Env,
   fetchFn: typeof fetch,
-  extra: { abortSignal?: AbortSignal; limits?: WatchEvidenceContext["limits"] } = {},
+  extra: {
+    abortSignal?: AbortSignal;
+    limits?: WatchEvidenceContext["limits"];
+    watchPolicy?: ReviewedWatchPolicy;
+  } = {},
 ): Promise<WatchCandidateValidationResult> {
   return drive(
     env.sched,
@@ -1782,5 +1793,200 @@ describe("fresh AMM v4 watch evidence (offline sealing and verification)", () =>
     const vr = verifyWatchEvidence(relabelled);
     expect(vr.integrity.ok).toBe(false);
     expect(vr).toMatchObject({ selectionConfirmed: false, confirmedTarget: null });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Reviewed watch policies: each sealed run is bound to (and verified under) its own policy
+// ---------------------------------------------------------------------------------------------
+
+describe("fresh AMM v4 watch evidence: policy binding (15 min and 4 h)", () => {
+  const LATE_AT_MS = 14_399_000;
+  const SHIFT = LATE_AT_MS - 10_000;
+  const FOUR_HOUR = Object.freeze({ watchPolicy: FOUR_HOUR_REVIEWED_WATCH_POLICY });
+  const PLAN_4H = buildWatchPlan("data/research/prechecks/watch-run-4h", "LIVE", "4h");
+  const PLAN_15M = buildWatchPlan("data/research/prechecks/watch-run-15m", "LIVE", "15m");
+
+  /** A genuine four-hour run whose notification arrives 14,399 s after watch start. */
+  async function lateFourHourRun() {
+    const env = await captureWatch({
+      script: [
+        { atMs: 600, data: ACK },
+        { atMs: LATE_AT_MS, data: notificationFrame() },
+      ],
+      limits: FOUR_HOUR_CREATION_WATCH_LIMITS,
+    });
+    const validation = await validate(
+      env,
+      makeMockFetch(env.sched, {
+        chainShiftMs: SHIFT,
+        marketResponse: marketResponse(START_MS + SHIFT - 300_000),
+      }),
+      { watchPolicy: FOUR_HOUR_REVIEWED_WATCH_POLICY },
+    );
+    expect(validation.outcome).toBe("TARGET_SELECTED");
+    return { env, validation };
+  }
+  const seal4h = (env: Env, validation: WatchCandidateValidationResult | null, over = {}) =>
+    seal({
+      watchResult: env.watchResult,
+      validation,
+      plan: PLAN_4H,
+      policyContext: FOUR_HOUR,
+      clock: () => START_MS + LATE_AT_MS + 60_000,
+      ...over,
+    });
+
+  it("W-13: a four-hour run seals its policy and verifies under it (selected and quiet)", async () => {
+    const { env, validation } = await lateFourHourRun();
+    const { result, dir } = seal4h(env, validation);
+    expect(result).toMatchObject({
+      ok: true,
+      status: "SEALED",
+      recordedOutcome: "TARGET_SELECTED",
+    });
+    expect(readJson(dir, WATCH_EVIDENCE_FILES.context).reviewedWatchPolicy).toEqual(
+      FOUR_HOUR_REVIEWED_WATCH_POLICY,
+    );
+    expect(readJson(dir, WATCH_EVIDENCE_FILES.watchObservations).reviewedWatchPolicy).toEqual(
+      FOUR_HOUR_REVIEWED_WATCH_POLICY,
+    );
+    expect(readJson(dir, "plan.json").policy.id).toBe("AMM_V4_WATCH_4H_V1");
+    expect(readJson(dir, WATCH_EVIDENCE_FILES.context).recomputedValidationDeadlineAtMs).toBe(
+      START_MS + LATE_AT_MS + 30_000,
+    );
+    const v = verifyWatchEvidence(dir);
+    expect(v.integrity).toEqual({ ok: true, problems: [] });
+    expect(v).toMatchObject({ verified: true, selectionConfirmed: true });
+    expect(v.rederivation.status).toBe("REPRODUCED");
+
+    // A quiet four hours (no notification) seals truthfully and is not eligible for selection.
+    const quiet = await captureWatch({
+      script: [{ atMs: 600, data: ACK }],
+      limits: FOUR_HOUR_CREATION_WATCH_LIMITS,
+    });
+    expect(quiet.watchResult.status).toBe("NO_QUALIFYING_NOTIFICATION_OBSERVED");
+    expect(quiet.watchResult.observations.durationMs).toBe(14_400_000);
+    const q = seal4h(quiet, null, {
+      terminalCause: { code: "WATCH_ENDED_WITHOUT_CAPTURE", stage: "WATCH", detail: null },
+    });
+    expect(q.result).toMatchObject({ ok: true, status: "SEALED" });
+    const qv = verifyWatchEvidence(q.dir);
+    expect(qv.integrity).toEqual({ ok: true, problems: [] });
+    expect(qv).toMatchObject({
+      verified: true,
+      selectionConfirmed: false,
+      runOutcome: "WATCH_ENDED_WITHOUT_CAPTURE",
+    });
+    expect(qv.rederivation.status).toBe("NOT_ELIGIBLE");
+
+    // The original policy still seals its original record (unchanged for Watches 01-03 and new runs).
+    const short = await selectedRun();
+    const s15 = seal({
+      watchResult: short.env.watchResult,
+      validation: short.validation,
+      plan: PLAN_15M,
+    });
+    expect(readJson(s15.dir, WATCH_EVIDENCE_FILES.context).reviewedWatchPolicy).toEqual(
+      REVIEWED_WATCH_POLICY,
+    );
+    expect(verifyWatchEvidence(s15.dir)).toMatchObject({
+      verified: true,
+      selectionConfirmed: true,
+    });
+  });
+
+  it("W-14: sealing refuses an unreviewed policy, a contradicting plan or the wrong policy for the evidence", async () => {
+    const { env, validation } = await lateFourHourRun();
+    const unreviewed = seal4h(env, validation, {
+      policyContext: {
+        watchPolicy: { ...FOUR_HOUR_REVIEWED_WATCH_POLICY, watchCeilingMs: 86_400_000 },
+      },
+    });
+    expect(unreviewed.result).toMatchObject({ ok: false, status: "SEAL_INPUT_INVALID" });
+    expect(JSON.stringify(unreviewed.result)).toContain("WATCH_POLICY_NOT_REVIEWED");
+    expect(existsSync(unreviewed.dir)).toBe(false);
+
+    const wrongPlan = seal4h(env, validation, { plan: PLAN_15M });
+    expect(wrongPlan.result).toMatchObject({ ok: false, status: "SEAL_INPUT_INVALID" });
+    expect(JSON.stringify(wrongPlan.result)).toContain("PLAN_POLICY_MISMATCH");
+    expect(existsSync(wrongPlan.dir)).toBe(false);
+
+    // The four-hour evidence under the original policy: the recorded deadline does not reproduce.
+    const asOriginal = seal4h(env, validation, { plan: PLAN_15M, policyContext: {} });
+    expect(asOriginal.result).toMatchObject({ ok: false, status: "SEAL_INPUT_INVALID" });
+    expect(JSON.stringify(asOriginal.result)).toContain(
+      "POLICY_CONTEXT_DOES_NOT_MATCH_RECORDED_DEADLINE",
+    );
+    expect(existsSync(asOriginal.dir)).toBe(false);
+  });
+
+  it("W-15: verification binds the run to its sealed record; a changed record cannot widen or narrow it", async () => {
+    const { env, validation } = await lateFourHourRun();
+    const { dir } = seal4h(env, validation);
+    const withPlanDigest = (d: string) => {
+      const digest = sha256(readFileSync(path.join(d, "plan.json")));
+      reforge(d, { [WATCH_EVIDENCE_FILES.report]: (r) => (r.planDigestSha256 = digest) });
+      editManifest(d, (m) => (m.planDigestSha256 = digest));
+      return verifyWatchEvidence(d);
+    };
+    const original = REVIEWED_WATCH_POLICY as unknown as Loose;
+    const invented = { ...FOUR_HOUR_REVIEWED_WATCH_POLICY, watchCeilingMs: 86_400_000 };
+
+    // The context alone changed: it disagrees with the observations (and the plan).
+    const contextOnly = verifyForged(dir, {
+      [WATCH_EVIDENCE_FILES.context]: (c) => (c.reviewedWatchPolicy = original),
+    });
+    expect(contextOnly.integrity.ok).toBe(false);
+    expect(contextOnly.integrity.problems).toContain("OBSERVATIONS_POLICY_MISMATCH");
+    expect(contextOnly.integrity.problems).toContain("PLAN_POLICY_MISMATCH");
+
+    // The observations alone changed.
+    const observationsOnly = verifyForged(dir, {
+      [WATCH_EVIDENCE_FILES.watchObservations]: (w) => (w.reviewedWatchPolicy = original),
+    });
+    expect(observationsOnly.integrity.problems).toEqual(["OBSERVATIONS_POLICY_MISMATCH"]);
+
+    // An invented policy recorded consistently is not a reviewed policy.
+    const inventedBoth = verifyForged(dir, {
+      [WATCH_EVIDENCE_FILES.context]: (c) => (c.reviewedWatchPolicy = invented),
+      [WATCH_EVIDENCE_FILES.watchObservations]: (w) => (w.reviewedWatchPolicy = invented),
+    });
+    expect(inventedBoth.integrity.problems).toContain("CONTEXT_POLICY_MISMATCH");
+
+    // Both records changed to the original policy: the four-hour plan contradicts them.
+    const bothRecords = verifyForged(dir, {
+      [WATCH_EVIDENCE_FILES.context]: (c) => (c.reviewedWatchPolicy = original),
+      [WATCH_EVIDENCE_FILES.watchObservations]: (w) => (w.reviewedWatchPolicy = original),
+    });
+    expect(bothRecords.integrity.problems).toEqual(["PLAN_POLICY_MISMATCH"]);
+
+    // Everything re-forged consistently to the original policy (records, plan, digests): the
+    // sealed history itself cannot have come from the original collector, so re-derivation fails.
+    const full = copyRun(dir, "forged-full-policy");
+    reforge(full, {
+      [WATCH_EVIDENCE_FILES.context]: (c) => (c.reviewedWatchPolicy = original),
+      [WATCH_EVIDENCE_FILES.watchObservations]: (w) => (w.reviewedWatchPolicy = original),
+      "plan.json": (p) => (p.policy = JSON.parse(JSON.stringify(PLAN_15M.policy))),
+    });
+    const fv = withPlanDigest(full);
+    expect(fv.integrity).toEqual({ ok: true, problems: [] });
+    expect(fv.rederivation.status).toBe("MISMATCH");
+    expect(fv).toMatchObject({ verified: false, selectionConfirmed: false });
+
+    // A short (15-minute) run re-forged to claim the four-hour policy: the plan contradicts it.
+    const short = await selectedRun();
+    const s15 = seal({
+      watchResult: short.env.watchResult,
+      validation: short.validation,
+      plan: PLAN_15M,
+    });
+    const claim4h = verifyForged(s15.dir, {
+      [WATCH_EVIDENCE_FILES.context]: (c) =>
+        (c.reviewedWatchPolicy = { ...FOUR_HOUR_REVIEWED_WATCH_POLICY }),
+      [WATCH_EVIDENCE_FILES.watchObservations]: (w) =>
+        (w.reviewedWatchPolicy = { ...FOUR_HOUR_REVIEWED_WATCH_POLICY }),
+    });
+    expect(claim4h.integrity.problems).toEqual(["PLAN_POLICY_MISMATCH"]);
   });
 });
