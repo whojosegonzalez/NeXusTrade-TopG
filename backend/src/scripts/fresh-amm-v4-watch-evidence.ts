@@ -26,7 +26,10 @@
  * - integrity: manifest schema/version, required entries, unique confined paths, regular files
  *   (no links), sizes, hashes, no unlisted files at any depth, plan/report references,
  *   exchange-index/ledger agreement and the policy context, all checked before any response file
- *   is consumed; then each response's body accounting against the resolved limits;
+ *   is consumed; then each response's body accounting against the resolved limits. The run is bound
+ *   to one reviewed watch policy: its plan states that policy in full (four-hour evidence must
+ *   state it), and its watch history, whatever the outcome, keeps that policy's ceiling, keepalive
+ *   timing and counter limits;
  * - completeness: whether the sealed evidence could support a selected target at all;
  * - re-derivation: for a recorded validation, the reviewed discovery verification and pure
  *   candidate derivation re-run on the sealed evidence and policy context and are compared with
@@ -42,6 +45,7 @@ import { buildEscapedSecretRegex } from "../candidate-scanner/SolanaTrackerBundl
 import { serializeJsonPreservingBigInts } from "../research/pilot/RaydiumAmmV4SnapshotAcquisition.js";
 import {
   PRECHECK_ROOT_SEGMENTS,
+  RAYDIUM_AMM_V4_CREATE_POOL_FEE_DESTINATION,
   RPC_URL_PLACEHOLDER,
   evaluateInitializationExchange,
   precheckExchangePath,
@@ -58,7 +62,9 @@ import {
   resolveWatchValidationLimits,
   reviewedWatchRunPolicyForRecord,
   validateWatchedDiscoveryEvidence,
+  watchHistoryPolicyViolations,
   WATCH_RUN_POLICY_15M,
+  WATCH_RUN_POLICY_4H,
   type ReviewedWatchRunPolicy,
   type WatchCandidateOutcome,
   type WatchCandidateTarget,
@@ -148,19 +154,62 @@ function canonical(v: unknown): string {
 // ---------------------------------------------------------------------------------------------
 
 /**
- * A plan that states a policy (the watch CLI's plans do) must state exactly the bound policy's
- * collector limits and validation backstop. A plan without one (synthetic fixtures) states none.
+ * The full policy a reviewed run states in its plan (the watch CLI writes exactly this): one
+ * connection and subscription, no reconnect or retry, the first qualifying notification, one
+ * transaction read and one market read, and every collector and validation limit.
+ */
+export const WATCH_PLAN_POLICY_15M = Object.freeze({
+  webSocket: Object.freeze({
+    connections: 1,
+    subscriptions: 1,
+    reconnects: 0,
+    retries: 0,
+    maxQualifyingNotifications: 1,
+    feeDestination: RAYDIUM_AMM_V4_CREATE_POOL_FEE_DESTINATION,
+    limits: WATCH_RUN_POLICY_15M.collectorLimits,
+  }),
+  validation: Object.freeze({
+    transactionRetrievals: 1,
+    marketRequests: 1,
+    signaturePages: 0,
+    limits: DEFAULT_WATCH_VALIDATION_LIMITS,
+    deadline: "min(notification receipt + 30 s, watch start + 930 s)",
+    overallSessionDeadlineMs: WATCH_RUN_POLICY_15M.overallSessionDeadlineMs,
+  }),
+});
+
+/**
+ * The four-hour plan policy (AMM_V4_WATCH_4H_V1): the same rules and reads; only the duration,
+ * keepalive and control-frame ceilings and the validation backstop differ.
+ */
+export const WATCH_PLAN_POLICY_4H = Object.freeze({
+  id: WATCH_RUN_POLICY_4H.id,
+  webSocket: Object.freeze({
+    ...WATCH_PLAN_POLICY_15M.webSocket,
+    limits: WATCH_RUN_POLICY_4H.collectorLimits,
+  }),
+  validation: Object.freeze({
+    ...WATCH_PLAN_POLICY_15M.validation,
+    deadline: "min(notification receipt + 30 s, watch start + 14,430 s)",
+    overallSessionDeadlineMs: WATCH_RUN_POLICY_4H.overallSessionDeadlineMs,
+  }),
+});
+
+/** Every reviewed run policy's plan policy, by policy id (exhaustive by type). */
+const WATCH_PLAN_POLICIES: Readonly<Record<ReviewedWatchRunPolicy["id"], unknown>> = Object.freeze({
+  AMM_V4_WATCH_15M_V1: WATCH_PLAN_POLICY_15M,
+  AMM_V4_WATCH_4H_V1: WATCH_PLAN_POLICY_4H,
+});
+
+/**
+ * The plan must state the bound run's full plan policy exactly: every field, compared by content.
+ * Four-hour evidence must state it. Only the original 15-minute policy accepts a plan that states
+ * none (synthetic fixtures; the watch CLI's plans always state the full policy).
  */
 function planPolicyMatches(plan: unknown, policy: ReviewedWatchRunPolicy): boolean {
-  const planPolicy = isRecord(plan) ? plan.policy : undefined;
-  if (planPolicy === undefined) return true;
-  const ws = isRecord(planPolicy) ? planPolicy.webSocket : undefined;
-  const validation = isRecord(planPolicy) ? planPolicy.validation : undefined;
-  return (
-    canonical(isRecord(ws) ? ws.limits : undefined) === canonical(policy.collectorLimits) &&
-    (isRecord(validation) ? validation.overallSessionDeadlineMs : undefined) ===
-      policy.overallSessionDeadlineMs
-  );
+  const stated = isRecord(plan) ? plan.policy : undefined;
+  if (stated === undefined) return policy.id === WATCH_RUN_POLICY_15M.id;
+  return canonical(stated) === canonical(WATCH_PLAN_POLICIES[policy.id]);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1554,8 +1603,10 @@ export function verifyWatchEvidence(outDir: string): WatchEvidenceVerification {
     problems.push("CONTEXT_RESOLVED_LIMITS_MISMATCH");
   }
   // The run's own policy: its sealed record must be exactly one reviewed policy (the original
-  // record selects the 15-minute policy), recorded identically with the observations; a plan that
-  // states a policy must state the same limits and backstop.
+  // record selects the 15-minute policy), recorded identically with the observations; the plan
+  // states that policy in full (four-hour evidence must state it); and the watch history keeps its
+  // ceiling, keepalive timing and limits whatever the outcome, so a quiet or disconnected run is
+  // judged before it can be reported as not eligible.
   const boundPolicy = reviewedWatchRunPolicyForRecord(pick(contextDoc, "reviewedWatchPolicy"));
   if (
     boundPolicy === null ||
@@ -1575,6 +1626,11 @@ export function verifyWatchEvidence(outDir: string): WatchEvidenceVerification {
     !planPolicyMatches(docs.get(WATCH_EVIDENCE_FILES.plan), boundPolicy)
   ) {
     problems.push("PLAN_POLICY_MISMATCH");
+  }
+  if (boundPolicy !== null) {
+    for (const v of watchHistoryPolicyViolations(watchResult, boundPolicy)) {
+      problems.push(`WATCH_OUTSIDE_POLICY:${v}`);
+    }
   }
   const recordedDeadline =
     recorded === true && isRecord(result) ? (result.validationDeadlineAtMs ?? null) : null;

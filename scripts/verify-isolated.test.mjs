@@ -33,6 +33,10 @@ test("the handoff/watch suite is an explicit offline selection with env-file loa
   assert.deepEqual(config.test.include, [
     "src/scripts/paper-pilot-handoff.test.ts",
     "src/scripts/fresh-amm-v4-watch.test.ts",
+    "src/candidate-scanner/BoundedAmmV4CreationWatch.test.ts",
+    "src/candidate-scanner/AmmV4WatchCandidateValidation.test.ts",
+    "src/scripts/fresh-amm-v4-watch-evidence.test.ts",
+    "src/scripts/paper-pilot-sequence.test.ts",
   ]);
   assert.ok(config.test.include.every((p) => !/[*?{}[\]]/.test(p)));
   assert.equal(config.test.watch, false);

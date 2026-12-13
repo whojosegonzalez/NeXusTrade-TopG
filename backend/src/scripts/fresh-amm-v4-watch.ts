@@ -35,12 +35,9 @@ import { existsSync } from "node:fs";
 import { parseArgs } from "node:util";
 import {
   BoundedAmmV4CreationWatch,
-  DEFAULT_CREATION_WATCH_LIMITS,
   type BoundedAmmV4CreationWatchResult,
 } from "../candidate-scanner/BoundedAmmV4CreationWatch.js";
 import {
-  DEFAULT_WATCH_VALIDATION_LIMITS,
-  OVERALL_SESSION_DEADLINE_MS,
   WATCH_RUN_POLICY_15M,
   WATCH_RUN_POLICY_4H,
   executeWatchCandidateValidation,
@@ -61,54 +58,26 @@ import {
   PLANNING_START_WINDOW,
   PRECHECK_APPROVAL_STATUS,
   PRECHECK_ROOT_SEGMENTS,
-  RAYDIUM_AMM_V4_CREATE_POOL_FEE_DESTINATION,
   type EvidenceFileWriter,
 } from "./fresh-amm-v4-precheck.js";
 import {
   sealWatchEvidence,
   verifyWatchEvidence,
+  WATCH_PLAN_POLICY_15M,
+  WATCH_PLAN_POLICY_4H,
   type WatchEvidenceVerification,
   type WatchRunTerminalCause,
 } from "./fresh-amm-v4-watch-evidence.js";
 
-/** The reviewed, fixed limits (never overridden by this entry point). */
-export const WATCH_RUN_POLICY = Object.freeze({
-  webSocket: Object.freeze({
-    connections: 1,
-    subscriptions: 1,
-    reconnects: 0,
-    retries: 0,
-    maxQualifyingNotifications: 1,
-    feeDestination: RAYDIUM_AMM_V4_CREATE_POOL_FEE_DESTINATION,
-    limits: DEFAULT_CREATION_WATCH_LIMITS,
-  }),
-  validation: Object.freeze({
-    transactionRetrievals: 1,
-    marketRequests: 1,
-    signaturePages: 0,
-    limits: DEFAULT_WATCH_VALIDATION_LIMITS,
-    deadline: "min(notification receipt + 30 s, watch start + 930 s)",
-    overallSessionDeadlineMs: OVERALL_SESSION_DEADLINE_MS,
-  }),
-});
+/** The reviewed, fixed limits (never overridden by this entry point); sealed runs must state them. */
+export const WATCH_RUN_POLICY = WATCH_PLAN_POLICY_15M;
 
 /**
  * The reviewed four-hour plan policy (AMM_V4_WATCH_4H_V1, selected only by `--policy 4h`): the
  * same one-connection, one-subscription, first-notification and two-read rules; only the duration,
  * keepalive and control-frame ceilings and the validation backstop differ.
  */
-export const WATCH_RUN_POLICY_FOUR_HOUR = Object.freeze({
-  id: WATCH_RUN_POLICY_4H.id,
-  webSocket: Object.freeze({
-    ...WATCH_RUN_POLICY.webSocket,
-    limits: WATCH_RUN_POLICY_4H.collectorLimits,
-  }),
-  validation: Object.freeze({
-    ...WATCH_RUN_POLICY.validation,
-    deadline: "min(notification receipt + 30 s, watch start + 14,430 s)",
-    overallSessionDeadlineMs: WATCH_RUN_POLICY_4H.overallSessionDeadlineMs,
-  }),
-});
+export const WATCH_RUN_POLICY_FOUR_HOUR = WATCH_PLAN_POLICY_4H;
 
 /** `--policy` values: the original 15-minute policy (default) and the four-hour policy. */
 export const WATCH_POLICY_NAMES = Object.freeze(["15m", "4h"] as const);

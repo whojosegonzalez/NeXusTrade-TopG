@@ -21,7 +21,10 @@ import {
   REVIEWED_WATCH_RUN_POLICIES,
   WATCH_RUN_POLICY_15M,
   WATCH_RUN_POLICY_4H,
+  WATCH_TIMING_TOLERANCE_MS,
   reviewedWatchRunPolicyForRecord,
+  watchHistoryPolicyViolations,
+  type ReviewedWatchRunPolicy,
   type WatchCandidateValidationResult,
 } from "./AmmV4WatchCandidateValidation.js";
 import {
@@ -1363,5 +1366,347 @@ describe("AmmV4WatchCandidateValidation reviewed watch policies (15 min and 4 h)
       ).rejects.toThrow(/WATCH_VALIDATION_CONFIG_INVALID/);
       expect(sent).toBe(0);
     }
+  });
+});
+
+describe("AmmV4WatchCandidateValidation: every watch history is judged by its bound policy (review of 1b24d80)", () => {
+  /** A scripted provider that can also drop, ping, refuse to answer pings or fail. */
+  class ProviderTransport implements ISolanaKeepaliveWebSocketTransport {
+    readyState = 0;
+    answerPings = true;
+    private readonly listeners: Record<string, ((...args: never[]) => void)[]> = {};
+    on = ((event: string, listener: (...args: never[]) => void) => {
+      (this.listeners[event] ??= []).push(listener);
+    }) as ISolanaKeepaliveWebSocketTransport["on"];
+    send(): void {}
+    close(): void {
+      this.readyState = 3;
+    }
+    terminate(): void {
+      this.readyState = 3;
+    }
+    ping(data?: Buffer): void {
+      if (this.answerPings) this.emit("pong", data ?? Buffer.alloc(0));
+    }
+    open(): void {
+      this.readyState = 1;
+      this.emit("open");
+    }
+    emit(event: string, ...args: unknown[]): void {
+      for (const l of this.listeners[event] ?? []) (l as (...a: unknown[]) => void)(...args);
+    }
+  }
+  type Step = { atMs: number; act: (t: ProviderTransport, abort: () => void) => void };
+  const at = (atMs: number, act: Step["act"]): Step => ({ atMs, act });
+  const send = (atMs: number, data: string) => at(atMs, (t) => t.emit("message", data));
+
+  /** The reviewed collector's genuine history for a scripted provider. */
+  async function history(
+    steps: readonly Step[],
+    o: { limits?: BoundedAmmV4CreationWatchLimits; answerPings?: boolean } = {},
+  ) {
+    const sched = new VirtualScheduler(START_MS);
+    const transport = new ProviderTransport();
+    transport.answerPings = o.answerPings ?? true;
+    const controller = new AbortController();
+    const watch = new BoundedAmmV4CreationWatch({
+      wssUrl: "wss://synthetic.invalid/watch",
+      clock: () => sched.now,
+      timers: {
+        setTimeout: (fn: () => void, ms: number) => sched.add(fn, ms, "harness"),
+        clearTimeout: (h: unknown) => sched.clear(h),
+      },
+      transportFactory: () => transport,
+      abortSignal: controller.signal,
+      ...(o.limits ? { limits: o.limits } : {}),
+    });
+    const running = watch.start();
+    transport.open();
+    for (const s of steps)
+      sched.at(START_MS + s.atMs, () => s.act(transport, () => controller.abort()));
+    return drive(sched, running);
+  }
+  const FAILED = notificationFrame({ err: { InstructionError: [0, "Custom"] } });
+  const POLICIES: readonly ReviewedWatchRunPolicy[] = [WATCH_RUN_POLICY_15M, WATCH_RUN_POLICY_4H];
+  const other = (p: ReviewedWatchRunPolicy) =>
+    p === WATCH_RUN_POLICY_15M ? WATCH_RUN_POLICY_4H : WATCH_RUN_POLICY_15M;
+  const limitsOf = (p: ReviewedWatchRunPolicy) => p.collectorLimits;
+
+  /** Every outcome the reviewed collector can reach under a reviewed policy. */
+  async function honestHistories(policy: ReviewedWatchRunPolicy) {
+    const limits = limitsOf(policy);
+    const ceiling = limits.watchCeilingMs;
+    const cases: [string, BoundedAmmV4CreationWatchResult][] = [
+      [
+        "captured early",
+        await history([send(600, ACK), send(10_000, notificationFrame())], { limits }),
+      ],
+      [
+        "captured 1 s before the ceiling",
+        await history([send(600, ACK), send(ceiling - 1_000, notificationFrame())], { limits }),
+      ],
+      ["quiet to the ceiling", await history([send(600, ACK)], { limits })],
+      [
+        "dropped by the provider",
+        await history(
+          [
+            send(600, ACK),
+            at(Math.floor(ceiling * 0.75) + 5_000, (t) => {
+              t.readyState = 3;
+              t.emit("close", 1006, "");
+            }),
+          ],
+          { limits },
+        ),
+      ],
+      [
+        "transport error",
+        await history(
+          [send(600, ACK), at(300_000, (t) => t.emit("error", new Error("SYNTHETIC reset")))],
+          { limits },
+        ),
+      ],
+      [
+        "subscription rejected",
+        await history(
+          [
+            send(
+              207,
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                error: { code: -32602, message: "SYNTHETIC" },
+              }),
+            ),
+          ],
+          { limits },
+        ),
+      ],
+      ["acknowledgement timeout", await history([], { limits })],
+      ["malformed frame", await history([send(600, ACK), send(1_000, "not json")], { limits })],
+      ["keepalive timeout", await history([send(600, ACK)], { limits, answerPings: false })],
+      [
+        "cancelled",
+        await history([send(600, ACK), at(30_000, (_t, abort) => abort())], { limits }),
+      ],
+      [
+        "failed notifications and an unsolicited pong",
+        await history(
+          [
+            send(600, ACK),
+            send(1_000, FAILED),
+            at(1_500, (t) => t.emit("pong", Buffer.from("x"))),
+            at(2_000, (t) => t.emit("ping")),
+            send(10_000, notificationFrame()),
+          ],
+          { limits },
+        ),
+      ],
+      [
+        "message limit",
+        await history(
+          [
+            send(600, ACK),
+            ...Array.from({ length: limits.maxIncomingMessages }, (_, i) =>
+              send(1_000 + i, FAILED),
+            ),
+          ],
+          { limits },
+        ),
+      ],
+      [
+        "payload ceiling",
+        await history([send(600, ACK), send(1_000, "x".repeat(limits.maxPayloadBytes + 1))], {
+          limits,
+        }),
+      ],
+      [
+        "control-frame limit",
+        await history(
+          [
+            send(600, ACK),
+            ...Array.from({ length: limits.maxIncomingControlFrames + 1 }, (_, i) =>
+              at(1_000 + i, (t) => t.emit("ping")),
+            ),
+          ],
+          { limits },
+        ),
+      ],
+    ];
+    return cases;
+  }
+
+  it("TC-V25: every honest history passes under its own policy and is refused under the other", async () => {
+    expect(WATCH_TIMING_TOLERANCE_MS).toBe(5_000);
+    const statuses = new Set<string>();
+    for (const policy of POLICIES) {
+      for (const [label, r] of await honestHistories(policy)) {
+        statuses.add(r.status);
+        expect(watchHistoryPolicyViolations(r, policy), `${policy.name} ${label}`).toEqual([]);
+        // The other policy's ceiling is recorded nowhere in this history.
+        expect(
+          watchHistoryPolicyViolations(r, other(policy)),
+          `${policy.name} ${label} as ${other(policy).name}`,
+        ).toContain("WATCH_STARTED_CEILING_MISMATCH");
+      }
+    }
+    expect([...statuses].sort()).toEqual(
+      [
+        "CONTROL_FRAME_LIMIT_EXCEEDED",
+        "KEEPALIVE_TIMEOUT",
+        "MALFORMED_FRAME",
+        "MESSAGE_LIMIT_EXCEEDED",
+        "NOTIFICATION_CAPTURED",
+        "NO_QUALIFYING_NOTIFICATION_OBSERVED",
+        "OPERATOR_CANCELLED",
+        "PAYLOAD_BYTE_CEILING_EXCEEDED",
+        "SUBSCRIBE_ACK_TIMEOUT",
+        "SUBSCRIBE_REJECTED",
+        "TRANSPORT_CLOSED",
+        "TRANSPORT_ERROR",
+      ].sort(),
+    );
+
+    // The two cases a relabel would need to hide: four quiet hours as 15 minutes, and 15 quiet
+    // minutes as four hours.
+    const quiet4h = await history([send(600, ACK)], { limits: FOUR_HOUR_CREATION_WATCH_LIMITS });
+    expect(quiet4h.observations.clientPingsSentCount).toBe(719);
+    expect(watchHistoryPolicyViolations(quiet4h, WATCH_RUN_POLICY_15M)).toEqual([
+      "WATCH_STARTED_CEILING_MISMATCH",
+      "DURATION_EXCEEDS_CEILING",
+      "CLIENT_PINGS_EXCEED_LIMIT",
+      "CONTROL_FRAMES_EXCEED_LIMIT",
+    ]);
+    const quiet15 = await history([send(600, ACK)]);
+    expect(watchHistoryPolicyViolations(quiet15, WATCH_RUN_POLICY_4H)).toEqual([
+      "WATCH_STARTED_CEILING_MISMATCH",
+      "CEILING_NOT_REACHED",
+    ]);
+  });
+
+  it("TC-V26: each timing and counter rule refuses its own contradiction", async () => {
+    const quiet = await history([send(600, ACK)]);
+    expect(quiet.observations).toMatchObject({ clientPingsSentCount: 44, durationMs: 900_000 });
+    const judge = (edit: (x: Loose) => void) =>
+      watchHistoryPolicyViolations(tamper(quiet, edit), WATCH_RUN_POLICY_15M);
+    const obs = (x: Loose) => x.observations as Loose;
+    const events = (x: Loose) => obs(x).events as Loose[];
+    const ofType = (x: Loose, type: string) => events(x).filter((e) => e.type === type);
+    const relabelStatus = (x: Loose, status: string) => {
+      x.status = status;
+      obs(x).terminationStatus = status;
+      ofType(x, "WATCH_TERMINATED")[0].details.status = status;
+    };
+
+    // Structure: only the structural problem is reported.
+    expect(watchHistoryPolicyViolations(null, WATCH_RUN_POLICY_15M)).toEqual([
+      "OBSERVATIONS_MALFORMED",
+    ]);
+    expect(judge((x) => (x.status = "NOTIFICATION_CAPTURED"))).toEqual(["STATUS_INCONSISTENT"]);
+    expect(judge((x) => relabelStatus(x, "WATCH_GAVE_UP"))).toEqual(["STATUS_INCONSISTENT"]);
+    expect(judge((x) => (obs(x).durationMs -= 1))).toEqual(["WATCH_TIMES_INVALID"]);
+    expect(judge((x) => (obs(x).clientPingsSentCount = "44"))).toEqual(["COUNTERS_MALFORMED"]);
+    expect(judge((x) => (obs(x).events = {}))).toEqual(["EVENTS_MALFORMED"]);
+    expect(judge((x) => (obs(x).applicationFrames[0].direction = "SIDEWAYS"))).toEqual([
+      "FRAMES_MALFORMED",
+    ]);
+
+    // Ceiling and duration (the tolerance is inclusive on both sides).
+    const endAt = (x: Loose, durationMs: number) => {
+      obs(x).endedAtMs = obs(x).startedAtMs + durationMs;
+      obs(x).durationMs = durationMs;
+      ofType(x, "WATCH_TERMINATED")[0].details.endedAtMs = obs(x).endedAtMs;
+    };
+    const tol = WATCH_TIMING_TOLERANCE_MS;
+    expect(judge((x) => endAt(x, 900_000 + tol))).toEqual([]);
+    expect(judge((x) => endAt(x, 900_000 + tol + 1))).toEqual(["DURATION_EXCEEDS_CEILING"]);
+    expect(judge((x) => endAt(x, 900_000 - tol))).toEqual([]);
+    expect(judge((x) => endAt(x, 900_000 - tol - 1))).toEqual(["CEILING_NOT_REACHED"]);
+    expect(judge((x) => (events(x)[0].details.watchCeilingMs = 14_400_000))).toEqual([
+      "WATCH_STARTED_CEILING_MISMATCH",
+    ]);
+    expect(judge((x) => events(x).splice(0, 1))).toEqual(["WATCH_STARTED_CEILING_MISMATCH"]);
+
+    // Counters against limits, and the limit statuses' exact overflow.
+    expect(judge((x) => (obs(x).clientPingsSentCount = 46))).toEqual([
+      "CLIENT_PINGS_EXCEED_LIMIT",
+      "PING_EVENTS_INCONSISTENT",
+    ]);
+    expect(judge((x) => (obs(x).incomingControlFramesCount += 1))).toEqual([
+      "CONTROL_FRAME_COUNT_INCONSISTENT",
+    ]);
+    expect(
+      judge((x) => {
+        obs(x).serverPingsReceivedCount += 85;
+        obs(x).incomingControlFramesCount += 85;
+      }),
+    ).toEqual(["CONTROL_FRAMES_EXCEED_LIMIT", "CONTROL_FRAME_EVENTS_INCONSISTENT"]);
+    expect(judge((x) => (obs(x).payloadBytesReceived = 1_048_577))).toEqual([
+      "PAYLOAD_BYTES_EXCEED_LIMIT",
+    ]);
+    expect(judge((x) => (obs(x).messagesReceivedCount = 101))).toEqual([
+      "MESSAGES_EXCEED_LIMIT",
+      "MESSAGE_FRAMES_INCONSISTENT",
+    ]);
+    for (const [status, code] of [
+      ["CLIENT_PING_LIMIT_EXCEEDED", "CLIENT_PING_LIMIT_INCONSISTENT"],
+      ["CONTROL_FRAME_LIMIT_EXCEEDED", "CONTROL_FRAME_LIMIT_INCONSISTENT"],
+      ["MESSAGE_LIMIT_EXCEEDED", "MESSAGE_LIMIT_INCONSISTENT"],
+      ["PAYLOAD_BYTE_CEILING_EXCEEDED", "PAYLOAD_LIMIT_INCONSISTENT"],
+    ] as const) {
+      expect(
+        judge((x) => relabelStatus(x, status)),
+        status,
+      ).toContain(code);
+    }
+
+    // Chronology and termination.
+    expect(judge((x) => ([events(x)[3], events(x)[4]] = [events(x)[4], events(x)[3]]))).toContain(
+      "EVENT_CHRONOLOGY_INVALID",
+    );
+    expect(
+      judge((x) => (ofType(x, "WATCH_TERMINATED")[0].details.status = "TRANSPORT_CLOSED")),
+    ).toEqual(["TERMINATION_EVENT_MISMATCH"]);
+    expect(judge((x) => (ofType(x, "WATCH_TERMINATED")[0].details.endedAtMs -= 1))).toEqual([
+      "TERMINATION_EVENT_MISMATCH",
+    ]);
+    expect(
+      judge((x) => (ofType(x, "CLEANUP_SETTLED")[0].type = "UNEXPECTED_METHOD_IGNORED")),
+    ).toEqual(["EVENT_AFTER_TERMINATION"]);
+
+    // Keepalive: no ping before its interval; each matched pong within the pong timeout.
+    expect(judge((x) => (ofType(x, "CLIENT_PING_SENT")[9].timestampMs -= tol + 1))).toEqual([
+      "KEEPALIVE_CADENCE_INVALID",
+    ]);
+    expect(judge((x) => (ofType(x, "CLIENT_PING_SENT")[9].timestampMs -= tol))).toEqual([]);
+    expect(judge((x) => (ofType(x, "CLIENT_PING_SENT")[9].details.pingNumber = 11))).toEqual([
+      "PING_EVENTS_INCONSISTENT",
+    ]);
+    expect(judge((x) => (ofType(x, "PONG_MATCHED")[9].timestampMs += 10_000 + tol + 1))).toEqual([
+      "PONG_TIMING_INVALID",
+    ]);
+    expect(judge((x) => (obs(x).matchedPongsCount = 43))).toEqual(["PONG_EVENTS_INCONSISTENT"]);
+    expect(
+      judge((x) => {
+        obs(x).pongsReceivedCount += 1;
+        obs(x).incomingControlFramesCount += 1;
+      }),
+    ).toEqual(["CONTROL_FRAME_EVENTS_INCONSISTENT"]);
+
+    // Acknowledgement and frames.
+    expect(
+      judge(
+        (x) =>
+          (ofType(x, "SUBSCRIBE_ACKNOWLEDGED")[0].timestampMs = obs(x).startedAtMs + 5_000 + tol),
+      ),
+    ).toEqual(["ACKNOWLEDGEMENT_INCONSISTENT"]);
+    expect(judge((x) => (obs(x).subscriptionId = 7))).toEqual(["ACKNOWLEDGEMENT_INCONSISTENT"]);
+    expect(judge((x) => (obs(x).applicationFrames[1].timestampMs = obs(x).endedAtMs + 1))).toEqual([
+      "FRAME_CHRONOLOGY_INVALID",
+    ]);
+    expect(judge((x) => (obs(x).applicationFrames[1].direction = "OUTGOING"))).toEqual([
+      "OUTGOING_FRAMES_INVALID",
+      "MESSAGE_FRAMES_INCONSISTENT",
+    ]);
   });
 });

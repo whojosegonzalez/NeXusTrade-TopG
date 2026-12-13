@@ -50,6 +50,7 @@ import {
   FOUR_HOUR_CREATION_WATCH_LIMITS,
   type BoundedAmmV4CreationWatchLimits,
   type BoundedAmmV4CreationWatchResult,
+  type BoundedWatchTerminationStatus,
 } from "./BoundedAmmV4CreationWatch.js";
 
 export const PROVISIONAL_TARGET_DISCLAIMER =
@@ -446,6 +447,284 @@ function classifyPostAckFrame(payload: string, subscriptionId: number): PostAckC
       ? value.logs.filter((l: unknown): l is string => typeof l === "string")
       : [],
   };
+}
+
+/**
+ * Timing allowance for an honest history: a timer judged on the event loop's cached time against
+ * the wall clock, two clock reads in one handler, and a wall clock running slightly faster or
+ * slower than the timers' monotonic clock (about 300 ppm over 4 h). It is a quarter of one
+ * keepalive interval and under 1% of the shortest reviewed ceiling, so it can neither hide a
+ * keepalive ping nor let a history read as the other policy.
+ */
+export const WATCH_TIMING_TOLERANCE_MS = 5_000;
+
+const WATCH_TERMINATION_STATUSES: ReadonlySet<string> = new Set<BoundedWatchTerminationStatus>([
+  "NOTIFICATION_CAPTURED",
+  "NO_QUALIFYING_NOTIFICATION_OBSERVED",
+  "SUBSCRIBE_ACK_TIMEOUT",
+  "SUBSCRIBE_REJECTED",
+  "KEEPALIVE_TIMEOUT",
+  "MESSAGE_LIMIT_EXCEEDED",
+  "PAYLOAD_BYTE_CEILING_EXCEEDED",
+  "CONTROL_FRAME_LIMIT_EXCEEDED",
+  "CLIENT_PING_LIMIT_EXCEEDED",
+  "MALFORMED_FRAME",
+  "TRANSPORT_ERROR",
+  "TRANSPORT_CLOSED",
+  "OPERATOR_CANCELLED",
+]);
+
+/** The only events the collector records after it terminates (teardown). */
+const WATCH_TEARDOWN_EVENTS: ReadonlySet<string> = new Set([
+  "CLEANUP_SETTLED",
+  "CLEANUP_FAILED",
+  "CLEANUP_FORCE_TERMINATED",
+  "TRANSPORT_TERMINATE_ERROR",
+  "TRANSPORT_CLOSE_ERROR",
+]);
+
+const WATCH_COUNTERS = [
+  "messagesReceivedCount",
+  "payloadBytesReceived",
+  "clientPingsSentCount",
+  "serverPingsReceivedCount",
+  "pongsReceivedCount",
+  "matchedPongsCount",
+  "incomingControlFramesCount",
+  "failedNotificationsCount",
+  "rejectedNotificationsCount",
+] as const;
+
+interface HistoryEvent {
+  readonly type: string;
+  readonly timestampMs: number;
+  readonly details?: Record<string, unknown> | undefined;
+}
+
+/**
+ * Judges a watch history by the reviewed run policy it is bound to, whatever its outcome: the
+ * ceiling and keepalive timing, and every counter against its limit and against the retained
+ * events and frames. A quiet, disconnected, rejected or cancelled run is held to the same policy as
+ * a captured one, so a history cannot be relabelled to the other policy (or claim another duration)
+ * and still read as an honest run that is merely not eligible for selection.
+ *
+ * Returns every violation found, or an empty list. A structurally malformed history returns only
+ * its structural problem.
+ */
+export function watchHistoryPolicyViolations(
+  watchResult: unknown,
+  policy: ReviewedWatchRunPolicy,
+): string[] {
+  const limits = policy.collectorLimits;
+  const tolerance = WATCH_TIMING_TOLERANCE_MS;
+  const obs = isRecord(watchResult) ? watchResult.observations : undefined;
+  if (!isRecord(watchResult) || !isRecord(obs)) return ["OBSERVATIONS_MALFORMED"];
+  const status = watchResult.status;
+  if (
+    typeof status !== "string" ||
+    !WATCH_TERMINATION_STATUSES.has(status) ||
+    obs.terminationStatus !== status
+  ) {
+    return ["STATUS_INCONSISTENT"];
+  }
+  const start = obs.startedAtMs;
+  const end = obs.endedAtMs;
+  if (!isSafeTime(start) || !isSafeTime(end) || end < start || obs.durationMs !== end - start) {
+    return ["WATCH_TIMES_INVALID"];
+  }
+  if (!WATCH_COUNTERS.every((k) => isSafeTime(obs[k]))) return ["COUNTERS_MALFORMED"];
+  const n = obs as Record<(typeof WATCH_COUNTERS)[number], number>;
+  const rawEvents = obs.events;
+  const rawFrames = obs.applicationFrames;
+  if (
+    !Array.isArray(rawEvents) ||
+    !rawEvents.every(
+      (e) =>
+        isRecord(e) &&
+        typeof e.type === "string" &&
+        isSafeTime(e.timestampMs) &&
+        (e.details === undefined || isRecord(e.details)),
+    )
+  ) {
+    return ["EVENTS_MALFORMED"];
+  }
+  if (
+    !Array.isArray(rawFrames) ||
+    !rawFrames.every(
+      (f) =>
+        isRecord(f) &&
+        (f.direction === "INCOMING" || f.direction === "OUTGOING") &&
+        isSafeTime(f.timestampMs),
+    )
+  ) {
+    return ["FRAMES_MALFORMED"];
+  }
+  const events = rawEvents as readonly HistoryEvent[];
+  const frames = rawFrames as readonly { direction: string; timestampMs: number }[];
+  const found: string[] = [];
+  const flag = (code: string) => {
+    if (!found.includes(code)) found.push(code);
+  };
+  const ofType = (type: string) => events.filter((e) => e.type === type);
+
+  // 1. The run started under this policy's ceiling and ended within it.
+  const started = ofType("WATCH_STARTED");
+  if (
+    started.length !== 1 ||
+    events[0] !== started[0] ||
+    started[0]?.details?.watchCeilingMs !== limits.watchCeilingMs
+  ) {
+    flag("WATCH_STARTED_CEILING_MISMATCH");
+  }
+  if (end - start > limits.watchCeilingMs + tolerance) flag("DURATION_EXCEEDS_CEILING");
+  if (
+    status === "NO_QUALIFYING_NOTIFICATION_OBSERVED" &&
+    end - start < limits.watchCeilingMs - tolerance
+  ) {
+    flag("CEILING_NOT_REACHED");
+  }
+
+  // 2. Counters against the limits. A limit status records exactly one frame over its limit.
+  if (n.clientPingsSentCount > limits.maxClientPings) flag("CLIENT_PINGS_EXCEED_LIMIT");
+  if (status === "CLIENT_PING_LIMIT_EXCEEDED" && n.clientPingsSentCount !== limits.maxClientPings) {
+    flag("CLIENT_PING_LIMIT_INCONSISTENT");
+  }
+  if (n.incomingControlFramesCount !== n.pongsReceivedCount + n.serverPingsReceivedCount) {
+    flag("CONTROL_FRAME_COUNT_INCONSISTENT");
+  }
+  if (status === "CONTROL_FRAME_LIMIT_EXCEEDED") {
+    if (n.incomingControlFramesCount !== limits.maxIncomingControlFrames + 1) {
+      flag("CONTROL_FRAME_LIMIT_INCONSISTENT");
+    }
+  } else if (n.incomingControlFramesCount > limits.maxIncomingControlFrames) {
+    flag("CONTROL_FRAMES_EXCEED_LIMIT");
+  }
+  if (status === "MESSAGE_LIMIT_EXCEEDED") {
+    if (n.messagesReceivedCount !== limits.maxIncomingMessages + 1) {
+      flag("MESSAGE_LIMIT_INCONSISTENT");
+    }
+  } else if (
+    n.messagesReceivedCount >
+    limits.maxIncomingMessages + (status === "PAYLOAD_BYTE_CEILING_EXCEEDED" ? 1 : 0)
+  ) {
+    flag("MESSAGES_EXCEED_LIMIT");
+  }
+  if (status === "PAYLOAD_BYTE_CEILING_EXCEEDED") {
+    if (n.payloadBytesReceived <= limits.maxPayloadBytes) flag("PAYLOAD_LIMIT_INCONSISTENT");
+  } else if (n.payloadBytesReceived > limits.maxPayloadBytes) {
+    flag("PAYLOAD_BYTES_EXCEED_LIMIT");
+  }
+
+  // 3. Chronology: one termination for the recorded status and end; only teardown after it.
+  if (
+    events.some(
+      (e, i) => e.timestampMs < start || (i > 0 && e.timestampMs < events[i - 1]!.timestampMs),
+    )
+  ) {
+    flag("EVENT_CHRONOLOGY_INVALID");
+  }
+  const terminations = ofType("WATCH_TERMINATED");
+  const termination = terminations[0];
+  if (
+    terminations.length !== 1 ||
+    termination?.details?.status !== status ||
+    termination.details.endedAtMs !== end
+  ) {
+    flag("TERMINATION_EVENT_MISMATCH");
+  }
+  const terminatedAt = termination === undefined ? events.length : events.indexOf(termination);
+  if (
+    events.slice(0, terminatedAt).some((e) => e.timestampMs > end) ||
+    events.slice(terminatedAt + 1).some((e) => !WATCH_TEARDOWN_EVENTS.has(e.type))
+  ) {
+    flag("EVENT_AFTER_TERMINATION");
+  }
+
+  // 4. Keepalive: one event per counted ping, none before its interval after the subscription
+  //    was dispatched; each matched pong after its ping and within the pong timeout.
+  const pings = ofType("CLIENT_PING_SENT");
+  const dispatched = ofType("SUBSCRIBE_DISPATCHED")[0];
+  if (
+    pings.length !== n.clientPingsSentCount ||
+    pings.some((p, i) => p.details?.pingNumber !== i + 1)
+  ) {
+    flag("PING_EVENTS_INCONSISTENT");
+  } else if (
+    pings.length > 0 &&
+    (dispatched === undefined ||
+      pings.some(
+        (p, i) =>
+          p.timestampMs < dispatched.timestampMs + (i + 1) * limits.pingIntervalMs - tolerance,
+      ))
+  ) {
+    flag("KEEPALIVE_CADENCE_INVALID");
+  }
+  const matched = ofType("PONG_MATCHED");
+  if (
+    matched.length !== n.matchedPongsCount ||
+    n.matchedPongsCount > n.pongsReceivedCount ||
+    matched.some((m, i) => m.details?.matchedCount !== i + 1)
+  ) {
+    flag("PONG_EVENTS_INCONSISTENT");
+  } else if (
+    matched.some((m, i) => {
+      const ping = pings[i];
+      return (
+        ping === undefined ||
+        m.timestampMs < ping.timestampMs ||
+        m.timestampMs - ping.timestampMs > limits.pongTimeoutMs + tolerance
+      );
+    })
+  ) {
+    flag("PONG_TIMING_INVALID");
+  }
+  // The control frame that ends a run (over the limit, or a pong after its deadline) is counted
+  // but not recorded as an event.
+  const missingPongs =
+    n.pongsReceivedCount - matched.length - ofType("UNSOLICITED_OR_UNMATCHED_PONG_RECEIVED").length;
+  const missingServerPings = n.serverPingsReceivedCount - ofType("SERVER_PING_RECEIVED").length;
+  const unrecordedPong =
+    status === "CONTROL_FRAME_LIMIT_EXCEEDED" || status === "KEEPALIVE_TIMEOUT" ? 1 : 0;
+  const unrecordedServerPing = status === "CONTROL_FRAME_LIMIT_EXCEEDED" ? 1 : 0;
+  if (
+    missingPongs < 0 ||
+    missingServerPings < 0 ||
+    missingPongs > unrecordedPong ||
+    missingServerPings > unrecordedServerPing ||
+    missingPongs + missingServerPings > 1
+  ) {
+    flag("CONTROL_FRAME_EVENTS_INCONSISTENT");
+  }
+
+  // 5. The acknowledgement: recorded once, before its deadline, for the recorded subscription.
+  const acks = ofType("SUBSCRIBE_ACKNOWLEDGED");
+  if (
+    obs.subscriptionId === null
+      ? acks.length !== 0
+      : acks.length !== 1 ||
+        acks[0]!.details?.subscriptionId !== obs.subscriptionId ||
+        acks[0]!.timestampMs >= start + limits.ackTimeoutMs + tolerance
+  ) {
+    flag("ACKNOWLEDGEMENT_INCONSISTENT");
+  }
+
+  // 6. Frames: in order inside the watch, at most one outgoing (first), one per counted message.
+  if (
+    frames.some(
+      (f, i) =>
+        f.timestampMs < start ||
+        f.timestampMs > end ||
+        (i > 0 && f.timestampMs < frames[i - 1]!.timestampMs),
+    )
+  ) {
+    flag("FRAME_CHRONOLOGY_INVALID");
+  }
+  const outgoing = frames.filter((f) => f.direction === "OUTGOING").length;
+  if (outgoing > 1 || (outgoing === 1 && frames[0]!.direction !== "OUTGOING")) {
+    flag("OUTGOING_FRAMES_INVALID");
+  }
+  if (frames.length - outgoing !== n.messagesReceivedCount) flag("MESSAGE_FRAMES_INCONSISTENT");
+  return found;
 }
 
 /**

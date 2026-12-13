@@ -887,11 +887,9 @@ describe("Watched-evidence handoff (offline integration)", () => {
     const { env, validation } = await selectedWatch();
     const runs: [string, string, string[]][] = [];
 
-    // A watch without capture, and operator cancellation during the watch.
-    const quiet = await captureWatch({
-      script: [{ atMs: 600, data: WATCH_ACK }],
-      limits: { watchCeilingMs: 20_000 },
-    });
+    // A watch without capture (the reviewed 15-minute policy, run to its ceiling on the virtual
+    // clock), and operator cancellation during the watch.
+    const quiet = await captureWatch({ script: [{ atMs: 600, data: WATCH_ACK }] });
     runs.push([
       "watch ended without capture",
       sealRun(root, "no-capture", {
