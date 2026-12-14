@@ -32,6 +32,7 @@ import {
 } from "./fresh-amm-v4-watch-evidence.js";
 import {
   executeWatchCandidateValidation,
+  FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY,
   FOUR_HOUR_REVIEWED_WATCH_POLICY,
   REVIEWED_WATCH_POLICY,
   type ReviewedWatchPolicy,
@@ -41,6 +42,7 @@ import {
 import {
   BoundedAmmV4CreationWatch,
   FOUR_HOUR_CREATION_WATCH_LIMITS,
+  FOUR_HOUR_RECONNECT_WATCH_LIMITS,
   type BoundedAmmV4CreationWatchLimits,
 } from "../candidate-scanner/BoundedAmmV4CreationWatch.js";
 import { buildWatchPlan } from "./fresh-amm-v4-watch.js";
@@ -103,10 +105,10 @@ class ScriptedTransport implements ISolanaKeepaliveWebSocketTransport {
   message(data: string | Buffer): void {
     for (const l of this.listeners.message ?? []) (l as (d: string | Buffer) => void)(data);
   }
-  /** The provider drops the connection (SYNTHETIC abnormal closure). */
-  drop(): void {
+  /** The provider drops the connection (SYNTHETIC abnormal closure, or the code and reason given). */
+  drop(code = 1006, reason = ""): void {
     this.readyState = 3;
-    for (const l of this.listeners.close ?? []) (l as (c: number, r: string) => void)(1006, "");
+    for (const l of this.listeners.close ?? []) (l as (c: number, r: string) => void)(code, reason);
   }
 }
 
@@ -2253,5 +2255,741 @@ describe("fresh AMM v4 watch evidence: policy binding (15 min and 4 h)", () => {
       verified: true,
       selectionConfirmed: true,
     });
+  });
+
+  // -------------------------------------------------------------------------------------------
+  // The one-reconnect policy (AMM_V4_WATCH_4H_R1_V1, `--policy 4h-r1`)
+  // -------------------------------------------------------------------------------------------
+
+  const CEILING = 14_400_000;
+  const R1 = Object.freeze({ watchPolicy: FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY });
+  const PLAN_R1 = buildWatchPlan("data/research/prechecks/watch-run-4h-r1", "LIVE", "4h-r1");
+  const ACK_2 = JSON.stringify({ jsonrpc: "2.0", id: 2, result: 42 });
+  type Step = {
+    atMs: number;
+    on: 1 | 2;
+    /** "none": nothing happens (only `before` runs, ahead of timers due at the same time). */
+    act: "open" | "drop" | "message" | "none";
+    data?: string;
+    code?: number;
+    /** Runs in the same scheduler callback, right before the action. */
+    before?: () => void;
+  };
+
+  /** A one-reconnect watch with two scripted transports (each answers its own pings). */
+  async function captureReconnectWatch(
+    script: readonly Step[],
+    o: {
+      clock?: (sched: VirtualScheduler) => () => number;
+      /** An error the factory throws on the given call. */
+      factoryError?: (call: number) => Error | undefined;
+      /** An error the given connection's send throws (the frame is then not sent). */
+      sendError?: (connection: number) => Error | undefined;
+    } = {},
+  ) {
+    const sched = new VirtualScheduler(START_MS);
+    const transports = [new ScriptedTransport(), new ScriptedTransport()];
+    /** When the factory and each send were actually called (virtual time, not a clock read). */
+    const factoryAt: number[] = [];
+    const sends: { connection: number; atMs: number; data: string; failed: boolean }[] = [];
+    let calls = 0;
+    const watch = new BoundedAmmV4CreationWatch({
+      wssUrl: "wss://synthetic.invalid/watch",
+      clock: o.clock ? o.clock(sched) : () => sched.now,
+      timers: {
+        setTimeout: (fn: () => void, ms: number) => sched.add(fn, ms, "harness"),
+        clearTimeout: (h: unknown) => sched.clear(h),
+      },
+      transportFactory: () => {
+        const connection = ++calls;
+        factoryAt.push(sched.now);
+        const err = o.factoryError?.(connection);
+        if (err !== undefined) throw err;
+        const t = transports[connection - 1]!;
+        const send = t.send.bind(t);
+        t.send = (data: string) => {
+          const failure = o.sendError?.(connection);
+          sends.push({ connection, atMs: sched.now, data, failed: failure !== undefined });
+          if (failure !== undefined) throw failure;
+          send(data);
+        };
+        return t;
+      },
+      limits: FOUR_HOUR_RECONNECT_WATCH_LIMITS,
+    });
+    const running = watch.start();
+    for (const s of script) {
+      sched.at(START_MS + s.atMs, () => {
+        const t = transports[s.on - 1]!;
+        s.before?.();
+        if (s.act === "open") t.open();
+        else if (s.act === "drop") t.drop(s.code, s.data);
+        else if (s.act === "message") t.message(s.data!);
+      });
+    }
+    const watchResult = await drive(sched, running);
+    const timers = {
+      setTimeout: (fn: () => void, ms: number) => sched.add(fn, ms, "provider"),
+      clearTimeout: (h: unknown) => sched.clear(h),
+    };
+    return { sched, timers, watchResult, factoryAt, sends, calls: () => calls };
+  }
+  type ReconnectEnv = Awaited<ReturnType<typeof captureReconnectWatch>>;
+  /**
+   * The factory and transport were called exactly when the sealed evidence says: each factory call
+   * at its attempt, each subscribe send at its frame and (when it succeeded) its dispatch; all of
+   * them strictly before the cutoff.
+   */
+  const callsMatchEvidence = (env: ReconnectEnv) => {
+    const o = env.watchResult.observations;
+    expect(env.factoryAt).toEqual(
+      o.events.filter((e) => e.type === "CONNECTION_ATTEMPT").map((e) => e.timestampMs),
+    );
+    for (const c of [1, 2]) {
+      const sent = env.sends.filter((x) => x.connection === c);
+      expect(
+        o.applicationFrames
+          .filter((fr) => fr.connection === c && fr.direction === "OUTGOING")
+          .map((fr) => [fr.timestampMs, fr.payload]),
+      ).toEqual(sent.map((x) => [x.atMs, x.data]));
+      expect(
+        o.events
+          .filter((e) => e.type === "SUBSCRIBE_DISPATCHED" && e.details?.connection === c)
+          .map((e) => e.timestampMs),
+      ).toEqual(sent.filter((x) => !x.failed).map((x) => x.atMs));
+    }
+    for (const t of [...env.factoryAt, ...env.sends.map((x) => x.atMs)]) {
+      expect(t).toBeLessThan(START_MS + CEILING);
+    }
+  };
+  /** Watch 04's first connection (ack +600 ms), dropped at +399,855 ms; reconnected after 1 s. */
+  const RECOVERED: readonly Step[] = [
+    { atMs: 0, on: 1, act: "open" },
+    { atMs: 600, on: 1, act: "message", data: ACK },
+    { atMs: 399_855, on: 1, act: "drop" },
+    { atMs: 400_975, on: 2, act: "open" },
+    { atMs: 401_155, on: 2, act: "message", data: ACK_2 },
+  ];
+  const sealR1 = (
+    env: { watchResult: SealWatchEvidenceInput["watchResult"] },
+    validation: WatchCandidateValidationResult | null,
+    over: Partial<SealWatchEvidenceInput> = {},
+  ) =>
+    seal({
+      watchResult: env.watchResult,
+      validation,
+      plan: PLAN_R1,
+      policyContext: R1,
+      terminalCause: ENDED,
+      clock: () => START_MS + CEILING + 60_000,
+      ...over,
+    });
+
+  it("RV-01: a reconnected quiet four hours seals under 4h-r1, states its gap and verifies with integrity OK, not confirmed", async () => {
+    const env = await captureReconnectWatch(RECOVERED);
+    expect(env.calls()).toBe(2);
+    expect(env.watchResult.status).toBe("NO_QUALIFYING_NOTIFICATION_OBSERVED");
+    expect(env.watchResult.observations.reconnectsUsed).toBe(1);
+    const { result, dir } = sealR1(env, null);
+    expect(result).toMatchObject({ ok: true, status: "SEALED" });
+    expect(readJson(dir, WATCH_EVIDENCE_FILES.context).reviewedWatchPolicy).toEqual(
+      FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY,
+    );
+    expect(readJson(dir, "plan.json").policy.id).toBe("AMM_V4_WATCH_4H_R1_V1");
+    expect(readJson(dir, "plan.json").policy.webSocket).toMatchObject({
+      connections: 2,
+      maxActiveConnections: 1,
+      subscriptions: 2,
+      maxActiveSubscriptions: 1,
+      reconnects: 1,
+      reconnectTrigger: "PEER_CLOSE_AFTER_ACK",
+      reconnectDelayMs: 1_000,
+      retries: 0,
+    });
+    expect(readJson(dir, WATCH_EVIDENCE_FILES.report).reconnect).toEqual({
+      reconnectsUsed: 1,
+      disconnectedMs: 1_300,
+      subscribedMs: CEILING - 600 - 1_300,
+      watchMs: CEILING,
+    });
+    const v = verifyWatchEvidence(dir);
+    expect(v.integrity).toEqual({ ok: true, problems: [] });
+    expect(v).toMatchObject({
+      verified: true,
+      selectionConfirmed: false,
+      runOutcome: "WATCH_ENDED_WITHOUT_CAPTURE",
+    });
+    expect(v.rederivation.status).toBe("NOT_ELIGIBLE");
+  });
+
+  it("RV-02: honest unsuccessful reconnect runs verify with integrity OK and selection unconfirmed", async () => {
+    const runs: Record<string, readonly Step[]> = {
+      // The replacement is lost too (terminal TRANSPORT_CLOSED).
+      secondLoss: [...RECOVERED, { atMs: 3_600_000, on: 2, act: "drop" }],
+      // The ceiling falls inside the 1,000 ms delay.
+      endedInGap: [
+        { atMs: 0, on: 1, act: "open" },
+        { atMs: 600, on: 1, act: "message", data: ACK },
+        { atMs: CEILING - 500, on: 1, act: "drop" },
+      ],
+      // The replacement never opens and is lost before it does.
+      closedBeforeOpen: [
+        { atMs: 0, on: 1, act: "open" },
+        { atMs: 600, on: 1, act: "message", data: ACK },
+        { atMs: 399_855, on: 1, act: "drop" },
+        { atMs: 401_355, on: 2, act: "drop" },
+      ],
+      // The replacement's request 2 is rejected before any acknowledgement.
+      rejected: [
+        ...RECOVERED.slice(0, 4),
+        {
+          atMs: 401_155,
+          on: 2,
+          act: "message",
+          data: JSON.stringify({ jsonrpc: "2.0", id: 2, error: { code: -32602, message: "x" } }),
+        },
+      ],
+      // The replacement is never acknowledged within 5,000 ms of its attempt.
+      ackTimeout: RECOVERED.slice(0, 4),
+    };
+    const expected: Record<string, string> = {
+      secondLoss: "TRANSPORT_CLOSED",
+      endedInGap: "NO_QUALIFYING_NOTIFICATION_OBSERVED",
+      closedBeforeOpen: "TRANSPORT_CLOSED",
+      rejected: "SUBSCRIBE_REJECTED",
+      ackTimeout: "SUBSCRIBE_ACK_TIMEOUT",
+    };
+    for (const [name, script] of Object.entries(runs)) {
+      const env = await captureReconnectWatch(script);
+      expect(env.watchResult.status, name).toBe(expected[name]);
+      const { result, dir } = sealR1(env, null, { runName: `r1-${name}` });
+      expect(result, name).toMatchObject({ ok: true, status: "SEALED" });
+      const v = verifyWatchEvidence(dir);
+      expect(v.integrity, name).toEqual({ ok: true, problems: [] });
+      expect(v, name).toMatchObject({ verified: true, selectionConfirmed: false });
+      expect(v.rederivation.status, name).toBe("NOT_ELIGIBLE");
+    }
+  });
+
+  it("RV-03: a capture on the replacement (reused subscription id) is validated, sealed and confirmed", async () => {
+    const at = 3_600_000;
+    const shift = at - 10_000;
+    const env = await captureReconnectWatch([
+      ...RECOVERED,
+      { atMs: at, on: 2, act: "message", data: notificationFrame() },
+    ]);
+    expect(env.watchResult.status).toBe("NOTIFICATION_CAPTURED");
+    const validation = await validate(
+      env,
+      makeMockFetch(env.sched, {
+        chainShiftMs: shift,
+        marketResponse: marketResponse(START_MS + shift - 300_000),
+      }),
+      { watchPolicy: FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY },
+    );
+    expect(validation.outcome).toBe("TARGET_SELECTED");
+    const { result, dir } = sealR1(env, validation, {
+      terminalCause: COMPLETED,
+      clock: () => START_MS + at + 60_000,
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      status: "SEALED",
+      recordedOutcome: "TARGET_SELECTED",
+    });
+    const v = verifyWatchEvidence(dir);
+    expect(v.integrity).toEqual({ ok: true, problems: [] });
+    expect(v).toMatchObject({ verified: true, selectionConfirmed: true });
+    expect(v.rederivation.status).toBe("REPRODUCED");
+    // The same capture is not valid under the single-connection four-hour policy.
+    const as4h = await validate(env, makeMockFetch(env.sched, { chainShiftMs: shift }), {
+      watchPolicy: FOUR_HOUR_REVIEWED_WATCH_POLICY,
+    });
+    expect(as4h.outcome).not.toBe("TARGET_SELECTED");
+  });
+
+  it("RV-04: relabelling between 4h and 4h-r1 fails integrity both ways; the stated gap cannot be rewritten", async () => {
+    // A reconnected run relabelled as the single-connection four-hour policy.
+    const env = await captureReconnectWatch(RECOVERED);
+    const r1 = sealR1(env, null);
+    const asFourHour = relabel(r1.dir, FOUR_HOUR_REVIEWED_WATCH_POLICY, PLAN_4H.policy);
+    failsClosed(asFourHour);
+    expect(outsidePolicy(asFourHour)).toContain("RECONNECT_NOT_IN_POLICY");
+
+    // A single-connection four-hour run (dropped at 3 h) relabelled as the one-reconnect policy.
+    const dropped = await captureWatch({
+      script: [{ atMs: 600, data: ACK }],
+      limits: FOUR_HOUR_CREATION_WATCH_LIMITS,
+      dropAtMs: 3 * 3_600_000 + 5_000,
+    });
+    const d4 = seal4h(dropped, null, { terminalCause: ENDED });
+    expect(verifyWatchEvidence(d4.dir).integrity).toEqual({ ok: true, problems: [] });
+    const asR1 = relabel(d4.dir, FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY, PLAN_R1.policy);
+    failsClosed(asR1);
+    expect(outsidePolicy(asR1)).toContain("RECONNECT_RECORD_MALFORMED");
+    expect(asR1.integrity.problems).toContain("REPORT_RECONNECT_SUMMARY_MISMATCH");
+
+    // A record that claims two reconnects binds no reviewed policy at all.
+    const twoReconnects = relabel(
+      r1.dir,
+      {
+        ...FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY,
+        reconnect: { ...FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY.reconnect, maxReconnects: 2 },
+      },
+      PLAN_R1.policy,
+    );
+    failsClosed(twoReconnects);
+    expect(JSON.stringify(twoReconnects.integrity.problems)).toContain("POLICY");
+
+    // The report's gap summary rewritten (digests recomputed): it must equal the observations.
+    const hidden = verifyForged(r1.dir, {
+      [WATCH_EVIDENCE_FILES.report]: (r) => (r.reconnect.disconnectedMs = 0),
+    });
+    failsClosed(hidden);
+    expect(hidden.integrity.problems).toContain("REPORT_RECONNECT_SUMMARY_MISMATCH");
+    // A reconnect summary added to a single-connection report is refused as well.
+    const added = verifyForged(d4.dir, {
+      [WATCH_EVIDENCE_FILES.report]: (r) =>
+        (r.reconnect = { reconnectsUsed: 0, disconnectedMs: 0, subscribedMs: 0, watchMs: 0 }),
+    });
+    failsClosed(added);
+    expect(added.integrity.problems).toContain("REPORT_RECONNECT_SUMMARY_MISMATCH");
+    // The gap hidden inside the sealed observations (subscribed time) is a history violation.
+    const subscribed = verifyForged(r1.dir, {
+      [WATCH_EVIDENCE_FILES.watchObservations]: (w) =>
+        (w.watchResult.observations.subscribedMs += 1_300),
+    });
+    failsClosed(subscribed);
+    expect(outsidePolicy(subscribed)).toContain("RECONNECT_RECORD_MISMATCH");
+  });
+
+  /** A SYNTHETIC 7-byte credential (supplied for redaction); "[REDACTED]" is 10 bytes. */
+  const CLOSE_SECRET = "Zq7Xw4p";
+  /** A close reason of exactly 123 bytes on the wire that carries the credential. */
+  const reasonWith = (label: string) => {
+    const head = `${label}; token=${CLOSE_SECRET}; `;
+    return head + "x".repeat(123 - Buffer.byteLength(head));
+  };
+
+  it("RV-05: a close reason redacted when sealed is recorded as redacted and still verifies, not confirmed; only a recorded reason earns the marker allowance; the wire-length check and record agreement hold", async () => {
+    const first = reasonWith("going away");
+    const second = reasonWith("internal error");
+    expect([Buffer.byteLength(first), Buffer.byteLength(second)]).toEqual([123, 123]);
+    const env = await captureReconnectWatch([
+      { atMs: 0, on: 1, act: "open" },
+      { atMs: 600, on: 1, act: "message", data: ACK },
+      { atMs: 399_855, on: 1, act: "drop", code: 1001, data: first },
+      { atMs: 400_975, on: 2, act: "open" },
+      { atMs: 401_155, on: 2, act: "message", data: ACK_2 },
+      { atMs: 3 * 3_600_000, on: 2, act: "drop", code: 1011, data: second },
+    ]);
+    expect(env.watchResult.status).toBe("TRANSPORT_CLOSED");
+    expect(env.watchResult.observations.connections?.map((c) => c.closeReason)).toEqual([
+      first,
+      second,
+    ]);
+    const credentials = { ...CREDENTIALS, additional: [CLOSE_SECRET] };
+    const { result, dir } = sealR1(env, null, { credentials });
+    expect(result).toMatchObject({ ok: true, status: "SEALED" });
+
+    // The credential is absent from every stored file (as are the endpoint credentials).
+    for (const file of listFiles(dir)) {
+      const text = readFileSync(path.join(dir, ...file.split("/")), "utf8");
+      expect(text.includes(CLOSE_SECRET), file).toBe(false);
+    }
+    expectNoSecrets(dir);
+
+    // Stored: each reason redacted (126 bytes), identical in the loss event and the record, and
+    // recorded as redacted with its original wire length.
+    const doc = readJson(dir, WATCH_EVIDENCE_FILES.watchObservations);
+    const stored = doc.watchResult.observations;
+    const lossIndexes = (stored.events as Loose[]).flatMap((e, i) =>
+      e.type === "TRANSPORT_LOST" ? [i] : [],
+    );
+    const redactedFirst = first.replace(CLOSE_SECRET, "[REDACTED]");
+    const redactedSecond = second.replace(CLOSE_SECRET, "[REDACTED]");
+    expect(lossIndexes.map((i) => stored.events[i].details.reason)).toEqual([
+      redactedFirst,
+      redactedSecond,
+    ]);
+    expect(lossIndexes.map((i) => Buffer.byteLength(stored.events[i].details.reason))).toEqual([
+      126, 126,
+    ]);
+    expect((stored.connections as Loose[]).map((c) => c.closeReason)).toEqual([
+      redactedFirst,
+      redactedSecond,
+    ]);
+    expect(doc.closeReasonRedactions).toEqual([
+      { eventIndex: lossIndexes[0], connection: 1, originalByteLength: 123 },
+      { eventIndex: lossIndexes[1], connection: 2, originalByteLength: 123 },
+    ]);
+
+    // The unsuccessful watch verifies: integrity OK, not eligible, selection unconfirmed.
+    const verified = {
+      integrity: { ok: true, problems: [] },
+      verified: true,
+      selectionConfirmed: false,
+      confirmedTarget: null,
+      rederivation: { status: "NOT_ELIGIBLE" },
+      runOutcome: "WATCH_ENDED_WITHOUT_CAPTURE",
+    };
+    expect(verifyWatchEvidence(dir)).toMatchObject(verified);
+
+    // A genuine 123-byte reason whose own text contains "[REDACTED]" (no credential in it): stored
+    // as sent, not recorded as redacted, and it verifies.
+    const literal = "server said [REDACTED]; ";
+    const literalReason = literal + "z".repeat(123 - Buffer.byteLength(literal));
+    const plain = await captureReconnectWatch([
+      { atMs: 0, on: 1, act: "open" },
+      { atMs: 600, on: 1, act: "message", data: ACK },
+      { atMs: 399_855, on: 1, act: "drop", code: 1001, data: literalReason },
+      { atMs: 400_975, on: 2, act: "open" },
+      { atMs: 401_155, on: 2, act: "message", data: ACK_2 },
+      { atMs: 3 * 3_600_000, on: 2, act: "drop", code: 1011, data: "going away" },
+    ]);
+    const plainSealed = sealR1(plain, null, { credentials, runName: "r1-literal-marker" });
+    expect(plainSealed.result).toMatchObject({ ok: true, status: "SEALED" });
+    const plainDoc = readJson(plainSealed.dir, WATCH_EVIDENCE_FILES.watchObservations);
+    expect(plainDoc.closeReasonRedactions).toEqual([]);
+    expect(plainDoc.watchResult.observations.connections[0].closeReason).toBe(literalReason);
+    expect(verifyWatchEvidence(plainSealed.dir)).toMatchObject(verified);
+
+    // Forged (digests recomputed). A reason is judged by its stored bytes unless recorded as
+    // redacted: a 126-byte reason containing a literal "[REDACTED]" fails without a record.
+    const setFirstReason = (reason: string) => ({
+      [WATCH_EVIDENCE_FILES.watchObservations]: (w: Loose) => {
+        const o = w.watchResult.observations;
+        (o.events as Loose[]).find((e) => e.type === "TRANSPORT_LOST").details.reason = reason;
+        o.connections[0].closeReason = reason;
+      },
+    });
+    const outside = (
+      v: ReturnType<typeof verifyWatchEvidence>,
+      expected: string[],
+      label: string,
+    ) => {
+      failsClosed(v);
+      expect(outsidePolicy(v), label).toEqual(expected);
+    };
+    const literal126 = "y".repeat(116) + "[REDACTED]";
+    expect(Buffer.byteLength(literal126)).toBe(126);
+    outside(
+      verifyForged(plainSealed.dir, setFirstReason(literal126)),
+      ["RECONNECT_SEQUENCE_INVALID"],
+      "126 bytes with a literal marker, no record",
+    );
+    outside(
+      verifyForged(plainSealed.dir, setFirstReason("y".repeat(124))),
+      ["RECONNECT_SEQUENCE_INVALID"],
+      "124 plain bytes",
+    );
+    expect(verifyForged(plainSealed.dir, setFirstReason("y".repeat(123))).integrity).toEqual({
+      ok: true,
+      problems: [],
+    });
+    // The redacted run with its records removed: its 126-byte reasons are judged as sent.
+    const setRecords = (edit: (records: Loose[]) => void) => ({
+      [WATCH_EVIDENCE_FILES.watchObservations]: (w: Loose) => edit(w.closeReasonRedactions),
+    });
+    outside(
+      verifyForged(
+        dir,
+        setRecords((r) => r.splice(0, 2)),
+      ),
+      ["RECONNECT_SEQUENCE_INVALID"],
+      "records removed",
+    );
+    // A record that states an original over the limit, or one its stored text cannot come from.
+    outside(
+      verifyForged(
+        dir,
+        setRecords((r) => (r[0].originalByteLength = 124)),
+      ),
+      ["RECONNECT_SEQUENCE_INVALID"],
+      "original over 123 bytes",
+    );
+    outside(
+      verifyForged(
+        dir,
+        setRecords((r) => (r[0].originalByteLength = 100)),
+      ),
+      ["RECONNECT_SEQUENCE_INVALID"],
+      "original shorter than its stored text allows",
+    );
+    // A record naming an event that is not a loss.
+    outside(
+      verifyForged(
+        dir,
+        setRecords((r) => (r[0].eventIndex = 1)),
+      ),
+      ["RECONNECT_SEQUENCE_INVALID"],
+      "record on a non-loss event",
+    );
+    // A record added for a reason that carries no marker at all.
+    const noMarker = verifyForged(plainSealed.dir, {
+      [WATCH_EVIDENCE_FILES.watchObservations]: (w: Loose) => {
+        const events = w.watchResult.observations.events as Loose[];
+        const i = events.map((e) => e.type).lastIndexOf("TRANSPORT_LOST");
+        w.closeReasonRedactions.push({ eventIndex: i, connection: 2, originalByteLength: 10 });
+      },
+    });
+    outside(noMarker, ["RECONNECT_SEQUENCE_INVALID"], "record on a reason without a marker");
+    // A record on the literal-marker reason, which the redaction accounting does not support.
+    const unsupported = verifyForged(
+      plainSealed.dir,
+      setRecords((r) =>
+        r.push({ eventIndex: lossIndexes[0], connection: 1, originalByteLength: 123 }),
+      ),
+    );
+    failsClosed(unsupported);
+    expect(unsupported.integrity.problems).toEqual(["REDACTION_CLAIM_MISMATCH:closeReasons"]);
+    // Malformed records: missing, out of order, an extra field, the wrong connection.
+    for (const [label, edits] of Object.entries({
+      missing: {
+        [WATCH_EVIDENCE_FILES.watchObservations]: (w: Loose) => delete w.closeReasonRedactions,
+      },
+      order: setRecords((r) => r.reverse()),
+      extra: setRecords((r) => (r[0].originalSha256 = "0".repeat(64))),
+      connection: setRecords((r) => (r[0].connection = 2)),
+    })) {
+      const v = verifyForged(dir, edits);
+      failsClosed(v);
+      expect(v.integrity.problems, label).toContain("CLOSE_REASON_REDACTIONS_MALFORMED");
+    }
+    // The loss event and its connection record must agree.
+    const disagree = verifyForged(dir, {
+      [WATCH_EVIDENCE_FILES.watchObservations]: (w) =>
+        (w.watchResult.observations.connections[0].closeReason = "going away"),
+    });
+    failsClosed(disagree);
+    expect(outsidePolicy(disagree)).toEqual(["RECONNECT_RECORD_MISMATCH"]);
+
+    // Records exist only under the one-reconnect policy.
+    const fourHour = await captureWatch({
+      script: [{ atMs: 600, data: ACK }],
+      limits: FOUR_HOUR_CREATION_WATCH_LIMITS,
+      dropAtMs: 3 * 3_600_000,
+    });
+    const d4 = seal4h(fourHour, null, { terminalCause: ENDED, runName: "4h-no-records" });
+    expect(
+      "closeReasonRedactions" in readJson(d4.dir, WATCH_EVIDENCE_FILES.watchObservations),
+    ).toBe(false);
+    const added = verifyForged(d4.dir, {
+      [WATCH_EVIDENCE_FILES.watchObservations]: (w: Loose) => (w.closeReasonRedactions = []),
+    });
+    failsClosed(added);
+    expect(added.integrity.problems).toContain("CLOSE_REASON_REDACTIONS_MALFORMED");
+  });
+
+  it("RV-06: the clock reaching the cutoff inside a callback seals honestly: no factory call or subscribe send at or after it, each recorded when it was made; a bundle with an operation at or after the cutoff, or a frame that disagrees with its dispatch, never verifies; honest factory and send failures verify", async () => {
+    const cutoff = START_MS + CEILING;
+    /**
+     * A clock that moves on 1 ms (to the cutoff) at its `read`-th read once armed: "before" returns
+     * the later time, "after" returns the earlier time and moves on at once (work the handler does
+     * after that read, such as preparing a call). `jumpedAt` is the virtual time it moved on from.
+     */
+    const jumping = () => {
+      let armed: { read: number; when: "before" | "after" } | null = null;
+      let reads = 0;
+      let jumpedAt: number | null = null;
+      return {
+        arm:
+          (read: number, when: "before" | "after" = "before") =>
+          () => {
+            armed = { read, when };
+            reads = 0;
+          },
+        jumpedAt: () => jumpedAt,
+        clock: (sched: VirtualScheduler) => () => {
+          if (armed === null || ++reads !== armed.read) return sched.now;
+          const when = armed.when;
+          armed = null;
+          jumpedAt = sched.now;
+          if (when === "before") sched.now += 1;
+          const t = sched.now;
+          if (when === "after") sched.now += 1;
+          return t;
+        },
+      };
+    };
+    const verifiesUnconfirmed = (env: ReconnectEnv, label: string) => {
+      callsMatchEvidence(env);
+      const { result, dir } = sealR1(env, null, { runName: `r1-${label}` });
+      expect(result, label).toMatchObject({ ok: true, status: "SEALED" });
+      expect(verifyWatchEvidence(dir), label).toMatchObject({
+        integrity: { ok: true, problems: [] },
+        verified: true,
+        selectionConfirmed: false,
+      });
+      return dir;
+    };
+    const of2 = (env: ReconnectEnv, type: string) =>
+      env.watchResult.observations.events.filter(
+        (e) => e.type === type && e.details?.connection === 2,
+      );
+    /**
+     * Runs `step` (at cutoff - 1 ms) with the clock moving on before each of its reads, then without,
+     * then right after its first read (while the handler prepares its call).
+     */
+    const atEachRead = async (base: readonly Step[], step: Omit<Step, "before">, reads: number) => {
+      const runs: ReconnectEnv[] = [];
+      for (let read = 1; read <= reads + 2; read++) {
+        const j = jumping();
+        const arm =
+          read <= reads ? j.arm(read) : read === reads + 2 ? j.arm(1, "after") : undefined;
+        const env = await captureReconnectWatch([...base, arm ? { ...step, before: arm } : step], {
+          clock: j.clock,
+        });
+        expect(j.jumpedAt(), `run ${read}`).toBe(arm ? cutoff - 1 : null);
+        runs.push(env);
+      }
+      return runs;
+    };
+    const acked: Step[] = [
+      { atMs: 0, on: 1, act: "open" },
+      { atMs: 600, on: 1, act: "message", data: ACK },
+    ];
+
+    // The attempt: the reconnect timer fires 1 ms before the cutoff (two reads: the deadline check,
+    // then the factory-call boundary). A step at the same time arms the clock just before it.
+    const attempts = await atEachRead(
+      [...acked, { atMs: CEILING - 1_001, on: 1, act: "drop" }],
+      { atMs: CEILING - 1, on: 1, act: "none" },
+      2,
+    );
+    // Runs: the clock moving on before read 1, before read 2, not at all, after read 1.
+    attempts.forEach((env, k) => {
+      const called = k === 2;
+      expect(env.calls(), `attempt run ${k + 1}`).toBe(called ? 2 : 1);
+      expect(env.factoryAt.at(-1)).toBe(called ? cutoff - 1 : START_MS);
+      verifiesUnconfirmed(env, `attempt-${k + 1}`);
+    });
+
+    // The open: the replacement opens 1 ms before the cutoff (two reads: the open, then the
+    // subscribe-call boundary after the frame is prepared).
+    const opens = await atEachRead(
+      [...acked, { atMs: CEILING - 2_000, on: 1, act: "drop" }],
+      { atMs: CEILING - 1, on: 2, act: "open" },
+      2,
+    );
+    const sealedOpen: string[] = [];
+    opens.forEach((env, k) => {
+      const sent2 = env.sends.filter((x) => x.connection === 2);
+      const sentAt = k === 2 ? [cutoff - 1] : [];
+      expect(of2(env, "TRANSPORT_OPENED").map((e) => e.timestampMs)).toEqual(
+        k === 0 ? [] : [cutoff - 1],
+      );
+      expect(sent2.map((x) => x.atMs)).toEqual(sentAt);
+      expect(of2(env, "SUBSCRIBE_DISPATCHED").map((e) => e.timestampMs)).toEqual(sentAt);
+      sealedOpen.push(verifiesUnconfirmed(env, `open-${k + 1}`));
+    });
+
+    // The acknowledgement arrives 1 ms before the cutoff (one read).
+    const acks = await atEachRead(
+      [
+        ...acked,
+        { atMs: CEILING - 3_000, on: 1, act: "drop" },
+        { atMs: CEILING - 1_500, on: 2, act: "open" },
+      ],
+      { atMs: CEILING - 1, on: 2, act: "message", data: ACK_2 },
+      1,
+    );
+    const sealedAck: string[] = [];
+    acks.forEach((env, k) => {
+      expect(of2(env, "SUBSCRIBE_ACKNOWLEDGED").map((e) => e.timestampMs)).toEqual(
+        k === 0 ? [] : [cutoff - 1],
+      );
+      sealedAck.push(verifiesUnconfirmed(env, `ack-${k + 1}`));
+    });
+
+    // Honest factory and send failures, on the replacement and on the first connection.
+    const boom = new Error("socket gone");
+    const failures = {
+      factory2: await captureReconnectWatch(RECOVERED.slice(0, 3), {
+        factoryError: (c) => (c === 2 ? new Error("dns failure") : undefined),
+      }),
+      send2: await captureReconnectWatch(RECOVERED.slice(0, 4), {
+        sendError: (c) => (c === 2 ? boom : undefined),
+      }),
+      send1: await captureReconnectWatch(RECOVERED.slice(0, 1), {
+        sendError: (c) => (c === 1 ? boom : undefined),
+      }),
+    };
+    for (const [name, env] of Object.entries(failures)) {
+      expect(env.watchResult.status, name).toBe("TRANSPORT_ERROR");
+      verifiesUnconfirmed(env, name);
+    }
+    // The failed send was made at the open (the frame records it there); nothing was dispatched.
+    const failedSend = failures.send2.sends.filter((x) => x.connection === 2);
+    expect(failedSend).toMatchObject([{ connection: 2, atMs: START_MS + 400_975, failed: true }]);
+    expect(JSON.parse(failedSend[0]!.data)).toMatchObject({ id: 2, method: "logsSubscribe" });
+
+    // Re-forged consistently (records and digests recomputed): each fails integrity.
+    const obsOf = (w: Loose) => w.watchResult.observations;
+    const evOf = (w: Loose, type: string) =>
+      (obsOf(w).events as Loose[]).find((e) => e.type === type && e.details?.connection === 2);
+    const frameOf = (w: Loose, direction: string, connection = 2) =>
+      (obsOf(w).applicationFrames as Loose[]).find(
+        (fr) => fr.connection === connection && fr.direction === direction,
+      );
+    const sent = sealedOpen[2]!;
+    const forgedObs = (d: string, edit: (w: Loose) => void) =>
+      verifyForged(d, { [WATCH_EVIDENCE_FILES.watchObservations]: edit });
+    const outside = (v: ReturnType<typeof verifyWatchEvidence>) => {
+      failsClosed(v);
+      return [...outsidePolicy(v)].sort();
+    };
+    // The subscribe frame alone at the cutoff (its dispatch 1 ms before it).
+    expect(outside(forgedObs(sent, (w) => (frameOf(w, "OUTGOING").timestampMs = cutoff)))).toEqual([
+      "OUTGOING_FRAMES_INVALID",
+    ]);
+    // A first-connection frame 1 ms after its dispatch.
+    expect(outside(forgedObs(sent, (w) => (frameOf(w, "OUTGOING", 1).timestampMs += 1)))).toEqual([
+      "OUTGOING_FRAMES_INVALID",
+    ]);
+    // The dispatch with its frame and record at the cutoff.
+    expect(
+      outside(
+        forgedObs(sent, (w) => {
+          evOf(w, "SUBSCRIBE_DISPATCHED").timestampMs = cutoff;
+          frameOf(w, "OUTGOING").timestampMs = cutoff;
+          obsOf(w).connections[1].subscribeDispatchedAtMs = cutoff;
+        }),
+      ),
+    ).toEqual(["OUTGOING_FRAMES_INVALID", "RECONNECT_SEQUENCE_INVALID"]);
+    // The attempt moved with its open and dispatch (an attempt cannot follow them).
+    expect(
+      outside(
+        forgedObs(sent, (w) => {
+          for (const type of ["CONNECTION_ATTEMPT", "TRANSPORT_OPENED", "SUBSCRIBE_DISPATCHED"]) {
+            evOf(w, type).timestampMs = cutoff;
+          }
+          frameOf(w, "OUTGOING").timestampMs = cutoff;
+          Object.assign(obsOf(w).connections[1], {
+            attemptedAtMs: cutoff,
+            openedAtMs: cutoff,
+            subscribeDispatchedAtMs: cutoff,
+          });
+        }),
+      ),
+    ).toContain("RECONNECT_SEQUENCE_INVALID");
+    // The acknowledgement at the cutoff.
+    const ackAtCutoff = verifyForged(sealedAck[1]!, {
+      [WATCH_EVIDENCE_FILES.watchObservations]: (w) => {
+        const o = obsOf(w);
+        evOf(w, "SUBSCRIBE_ACKNOWLEDGED").timestampMs = cutoff;
+        frameOf(w, "INCOMING").timestampMs = cutoff;
+        o.connections[1].acknowledgedAtMs = cutoff;
+        o.disconnectedIntervals[0].toMs = cutoff;
+        o.disconnectedIntervals[0].durationMs += 1;
+        o.subscribedMs -= 1;
+      },
+      [WATCH_EVIDENCE_FILES.report]: (r) => {
+        r.reconnect.disconnectedMs += 1;
+        r.reconnect.subscribedMs -= 1;
+      },
+    });
+    expect(outside(ackAtCutoff)).toEqual(["ACKNOWLEDGEMENT_INCONSISTENT"]);
+    expect(ackAtCutoff.integrity.problems).not.toContain("REPORT_RECONNECT_SUMMARY_MISMATCH");
   });
 });

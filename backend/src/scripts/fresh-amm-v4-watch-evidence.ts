@@ -63,8 +63,10 @@ import {
   reviewedWatchRunPolicyForRecord,
   validateWatchedDiscoveryEvidence,
   watchHistoryPolicyViolations,
+  WATCH_EVIDENCE_REDACTION_MARKER,
   WATCH_RUN_POLICY_15M,
   WATCH_RUN_POLICY_4H,
+  WATCH_RUN_POLICY_4H_R1,
   type ReviewedWatchRunPolicy,
   type WatchCandidateOutcome,
   type WatchCandidateTarget,
@@ -121,7 +123,8 @@ const RESPONSE_PATH = /^exchanges\/\d{4}\.json$/;
 const SAFE_PATH = /^[A-Za-z0-9][A-Za-z0-9._-]*(\/[A-Za-z0-9][A-Za-z0-9._-]*)?$/;
 const RUN_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
-const REDACTED = "[REDACTED]";
+/** The redaction marker; the watch verifier bounds a redacted close reason's wire length by it. */
+const REDACTED = WATCH_EVIDENCE_REDACTION_MARKER;
 const REDACTED_PARTIAL = "[REDACTED_PARTIAL]";
 /** A partial body ending in at least this many leading bytes of a credential is redacted. */
 const MIN_TRAILING_FRAGMENT = 4;
@@ -147,6 +150,31 @@ function canonical(v: unknown): string {
       .join(",")}}`;
   }
   return JSON.stringify(v) ?? "null";
+}
+
+/**
+ * One-reconnect policy only: the gap summary the report states, from the sealed observations
+ * (whose reconnect record the history rules recompute from the events).
+ */
+function reconnectSummary(watchResult: unknown): {
+  reconnectsUsed: unknown;
+  disconnectedMs: number;
+  subscribedMs: unknown;
+  watchMs: unknown;
+} {
+  const obs = isRecord(watchResult) ? watchResult.observations : undefined;
+  const o = isRecord(obs) ? obs : {};
+  const intervals = Array.isArray(o.disconnectedIntervals) ? o.disconnectedIntervals : [];
+  return {
+    reconnectsUsed: o.reconnectsUsed ?? null,
+    disconnectedMs: intervals.reduce(
+      (sum: number, g: unknown) =>
+        sum + (isRecord(g) && isSafeInt(g.durationMs) ? g.durationMs : 0),
+      0,
+    ),
+    subscribedMs: o.subscribedMs ?? null,
+    watchMs: o.durationMs ?? null,
+  };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -195,10 +223,34 @@ export const WATCH_PLAN_POLICY_4H = Object.freeze({
   }),
 });
 
+/**
+ * The one-reconnect four-hour plan policy (AMM_V4_WATCH_4H_R1_V1): the four-hour limits and reads,
+ * at most two connections and two subscriptions, never more than one active, one reconnect only
+ * after the peer closes the acknowledged first connection, after a fixed 1,000 ms delay.
+ */
+export const WATCH_PLAN_POLICY_4H_R1 = Object.freeze({
+  id: WATCH_RUN_POLICY_4H_R1.id,
+  webSocket: Object.freeze({
+    connections: 2,
+    maxActiveConnections: 1,
+    subscriptions: 2,
+    maxActiveSubscriptions: 1,
+    reconnects: 1,
+    reconnectTrigger: "PEER_CLOSE_AFTER_ACK",
+    reconnectDelayMs: 1_000,
+    retries: 0,
+    maxQualifyingNotifications: 1,
+    feeDestination: RAYDIUM_AMM_V4_CREATE_POOL_FEE_DESTINATION,
+    limits: WATCH_RUN_POLICY_4H_R1.collectorLimits,
+  }),
+  validation: WATCH_PLAN_POLICY_4H.validation,
+});
+
 /** Every reviewed run policy's plan policy, by policy id (exhaustive by type). */
 const WATCH_PLAN_POLICIES: Readonly<Record<ReviewedWatchRunPolicy["id"], unknown>> = Object.freeze({
   AMM_V4_WATCH_15M_V1: WATCH_PLAN_POLICY_15M,
   AMM_V4_WATCH_4H_V1: WATCH_PLAN_POLICY_4H,
+  AMM_V4_WATCH_4H_R1_V1: WATCH_PLAN_POLICY_4H_R1,
 });
 
 /**
@@ -431,6 +483,42 @@ function byteSanitizer(secrets: readonly string[]) {
       bytes,
     };
   };
+}
+
+/**
+ * The sealed close-reason redaction records as a map from loss-event index to original wire length,
+ * or null when malformed: required (a list, in event order, each naming a loss event of its
+ * connection) under the one-reconnect policy and absent under every other.
+ */
+function closeReasonRedactionsOf(
+  watchDoc: unknown,
+  watchResult: unknown,
+  reconnectPolicy: boolean,
+): Map<number, number> | null {
+  const records = pick(watchDoc, "closeReasonRedactions");
+  if (!reconnectPolicy)
+    return isRecord(watchDoc) && !("closeReasonRedactions" in watchDoc) ? new Map() : null;
+  if (!Array.isArray(records)) return null;
+  const events = pick(pick(watchResult, "observations"), "events");
+  const map = new Map<number, number>();
+  let previous = -1;
+  for (const r of records) {
+    if (
+      !isRecord(r) ||
+      canonical(Object.keys(r).sort()) !==
+        canonical(["connection", "eventIndex", "originalByteLength"]) ||
+      !isSafeInt(r.eventIndex) ||
+      r.eventIndex <= previous ||
+      !isSafeInt(r.originalByteLength) ||
+      !Array.isArray(events) ||
+      pick(pick(events[r.eventIndex], "details"), "connection") !== r.connection
+    ) {
+      return null;
+    }
+    previous = r.eventIndex;
+    map.set(r.eventIndex, r.originalByteLength);
+  }
+  return map;
 }
 
 /** Literal (value-based) redaction of strings; key names are never used to redact. */
@@ -952,6 +1040,23 @@ export function sealWatchEvidence(input: SealWatchEvidenceInput): SealWatchEvide
       });
       return { ...f, payload: s.stored };
     });
+    // One-reconnect policy: each close reason the literal redaction below changes is recorded with
+    // its original wire length (the verifier allows for the marker only on a recorded reason).
+    const closeReasonRedactions: Record<string, unknown>[] = [];
+    const reconnectPolicy =
+      (boundPolicy as { readonly reconnect?: unknown }).reconnect !== undefined;
+    if (reconnectPolicy && Array.isArray(obs.events)) {
+      (obs.events as unknown[]).forEach((e, eventIndex) => {
+        if (!isRecord(e) || e.type !== "TRANSPORT_LOST" || !isRecord(e.details)) return;
+        const reason = e.details.reason;
+        if (typeof reason !== "string" || text.redact(reason) === reason) return;
+        closeReasonRedactions.push({
+          eventIndex,
+          connection: e.details.connection,
+          originalByteLength: Buffer.byteLength(reason, "utf8"),
+        });
+      });
+    }
     add(
       WATCH_EVIDENCE_FILES.watchObservations,
       {
@@ -959,6 +1064,7 @@ export function sealWatchEvidence(input: SealWatchEvidenceInput): SealWatchEvide
         discoveryMode: WATCH_DISCOVERY_MODE,
         reviewedWatchPolicy: boundPolicy,
         frameRedactions,
+        ...(reconnectPolicy ? { closeReasonRedactions } : {}),
         watchResult: w,
       },
       "EVIDENCE",
@@ -1083,6 +1189,9 @@ export function sealWatchEvidence(input: SealWatchEvidenceInput): SealWatchEvide
         credentialsRecorded: false,
         requestHeadersRecorded: false,
         redaction,
+        ...((boundPolicy as { reconnect?: unknown }).reconnect !== undefined
+          ? { reconnect: reconnectSummary(input.watchResult) }
+          : {}),
         disclaimer: PROVISIONAL_TARGET_DISCLAIMER,
         scope:
           "Offline sealing of supplied evidence only. Handoff integration, CLI activation and live execution are not implemented here.",
@@ -1627,9 +1736,35 @@ export function verifyWatchEvidence(outDir: string): WatchEvidenceVerification {
   ) {
     problems.push("PLAN_POLICY_MISMATCH");
   }
+  let redactedCloseReasonCount = 0;
   if (boundPolicy !== null) {
-    for (const v of watchHistoryPolicyViolations(watchResult, boundPolicy)) {
+    // Frames whose payload redaction changed are not compared by payload (they never confirm).
+    const redactedFrameIndexes = Array.isArray(pick(watchDoc, "frameRedactions"))
+      ? (pick(watchDoc, "frameRedactions") as unknown[])
+          .map((r) => pick(r, "index"))
+          .filter((i): i is number => isSafeInt(i))
+      : [];
+    // Close reasons the sealer redacted (one-reconnect policy only; absent otherwise).
+    const redactedCloseReasons = closeReasonRedactionsOf(
+      watchDoc,
+      watchResult,
+      boundPolicy.sealed.reconnect !== undefined,
+    );
+    if (redactedCloseReasons === null) problems.push("CLOSE_REASON_REDACTIONS_MALFORMED");
+    else redactedCloseReasonCount = redactedCloseReasons.size;
+    for (const v of watchHistoryPolicyViolations(watchResult, boundPolicy, {
+      redactedFrameIndexes,
+      redactedCloseReasons: redactedCloseReasons ?? undefined,
+    })) {
       problems.push(`WATCH_OUTSIDE_POLICY:${v}`);
+    }
+    // One-reconnect policy only: the report states the gap, exactly as the observations show it.
+    if (
+      boundPolicy.sealed.reconnect !== undefined
+        ? canonical(pick(report, "reconnect")) !== canonical(reconnectSummary(watchResult))
+        : isRecord(report) && "reconnect" in report
+    ) {
+      problems.push("REPORT_RECONNECT_SUMMARY_MISMATCH");
     }
   }
   const recordedDeadline =
@@ -1744,6 +1879,10 @@ export function verifyWatchEvidence(outDir: string): WatchEvidenceVerification {
   const literalDerivation = [...literalCount.keys()].filter(
     (p) => DERIVATION_FILES.includes(p) || RESPONSE_PATH.test(p),
   );
+  // Every recorded close-reason redaction was a literal redaction of the observations file.
+  if (redactedCloseReasonCount > (literalCount.get(WATCH_EVIDENCE_FILES.watchObservations) ?? 0)) {
+    problems.push("REDACTION_CLAIM_MISMATCH:closeReasons");
+  }
   const claimedApplied =
     redactedBodies.length > 0 || (redactedFrames?.length ?? 0) > 0 || literalCount.size > 0;
   const claimedReproducible =

@@ -48,6 +48,8 @@ import {
 import {
   DEFAULT_CREATION_WATCH_LIMITS,
   FOUR_HOUR_CREATION_WATCH_LIMITS,
+  FOUR_HOUR_RECONNECT_WATCH_LIMITS,
+  MAX_CLOSE_REASON_BYTES,
   type BoundedAmmV4CreationWatchLimits,
   type BoundedAmmV4CreationWatchResult,
   type BoundedWatchTerminationStatus,
@@ -66,6 +68,31 @@ export const REVIEWED_SUBSCRIPTION_PAYLOAD = JSON.stringify({
 });
 
 /**
+ * The reviewed subscription frame for one connection's request id: identical to the reviewed
+ * payload except the id (1 for the first connection, 2 after the one reconnect).
+ */
+export function reviewedSubscriptionPayload(requestId: number): string {
+  return JSON.stringify({
+    jsonrpc: "2.0",
+    id: requestId,
+    method: "logsSubscribe",
+    params: [
+      { mentions: [RAYDIUM_AMM_V4_CREATE_POOL_FEE_DESTINATION] },
+      { commitment: "confirmed" },
+    ],
+  });
+}
+
+/** The reconnect part of a sealed record (only the one-reconnect policy has one). */
+export interface ReviewedWatchReconnectPolicy {
+  readonly maxReconnects: number;
+  /** The only reconnect trigger: the peer closed the current, acknowledged connection. */
+  readonly trigger: "PEER_CLOSE_AFTER_ACK";
+  readonly delayMs: number;
+  readonly secondRequestId: number;
+}
+
+/**
  * The collector limits a retained history is judged by. Every sealed run records the policy it was
  * bound to as `reviewedWatchPolicy`; only the reviewed policies below are accepted.
  */
@@ -76,6 +103,8 @@ export interface ReviewedWatchPolicy {
   readonly ackTimeoutMs: number;
   readonly maxIncomingMessages: number;
   readonly maxPayloadBytes: number;
+  /** Present only in the one-reconnect policy's record. */
+  readonly reconnect?: ReviewedWatchReconnectPolicy | undefined;
 }
 
 /**
@@ -98,6 +127,24 @@ export const FOUR_HOUR_REVIEWED_WATCH_POLICY = Object.freeze({
   ackTimeoutMs: FOUR_HOUR_CREATION_WATCH_LIMITS.ackTimeoutMs,
   maxIncomingMessages: FOUR_HOUR_CREATION_WATCH_LIMITS.maxIncomingMessages,
   maxPayloadBytes: FOUR_HOUR_CREATION_WATCH_LIMITS.maxPayloadBytes,
+});
+
+/**
+ * The reviewed one-reconnect four-hour policy (AMM_V4_WATCH_4H_R1_V1): the four-hour record plus
+ * its reconnect rule, so it can never be mistaken for either earlier record.
+ */
+export const FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY = Object.freeze({
+  policyId: "AMM_V4_WATCH_4H_R1_V1" as const,
+  watchCeilingMs: FOUR_HOUR_RECONNECT_WATCH_LIMITS.watchCeilingMs,
+  ackTimeoutMs: FOUR_HOUR_RECONNECT_WATCH_LIMITS.ackTimeoutMs,
+  maxIncomingMessages: FOUR_HOUR_RECONNECT_WATCH_LIMITS.maxIncomingMessages,
+  maxPayloadBytes: FOUR_HOUR_RECONNECT_WATCH_LIMITS.maxPayloadBytes,
+  reconnect: Object.freeze({
+    maxReconnects: FOUR_HOUR_RECONNECT_WATCH_LIMITS.maxReconnects as number,
+    trigger: "PEER_CLOSE_AFTER_ACK" as const,
+    delayMs: FOUR_HOUR_RECONNECT_WATCH_LIMITS.reconnectDelayMs as number,
+    secondRequestId: 2,
+  }),
 });
 
 /**
@@ -229,8 +276,8 @@ export const OVERALL_SESSION_DEADLINE_MS =
 /** A reviewed watch run policy: what is sealed, what the collector runs with, and the backstop. */
 export interface ReviewedWatchRunPolicy {
   /** Operator-facing name (the watch CLI's `--policy`). */
-  readonly name: "15m" | "4h";
-  readonly id: "AMM_V4_WATCH_15M_V1" | "AMM_V4_WATCH_4H_V1";
+  readonly name: "15m" | "4h" | "4h-r1";
+  readonly id: "AMM_V4_WATCH_15M_V1" | "AMM_V4_WATCH_4H_V1" | "AMM_V4_WATCH_4H_R1_V1";
   /** Exactly the record sealed as `reviewedWatchPolicy` (and the one a history is judged by). */
   readonly sealed: ReviewedWatchPolicy;
   /** Exactly the limits the collector runs with (also stated in the run plan). */
@@ -259,10 +306,29 @@ export const WATCH_RUN_POLICY_4H: ReviewedWatchRunPolicy = Object.freeze({
     DEFAULT_WATCH_VALIDATION_LIMITS.validationWindowMs,
 });
 
-/** The closed set of reviewed policies; nothing else is accepted for acquisition or evidence. */
+/**
+ * The one-reconnect four-hour policy: the four-hour limits applied cumulatively, the original
+ * 14,400 s deadline and 14,430 s backstop, and at most one reconnect (fixed 1,000 ms delay, request
+ * id 2) after the peer closes the acknowledged first connection.
+ */
+export const WATCH_RUN_POLICY_4H_R1: ReviewedWatchRunPolicy = Object.freeze({
+  name: "4h-r1",
+  id: "AMM_V4_WATCH_4H_R1_V1",
+  sealed: FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY,
+  collectorLimits: FOUR_HOUR_RECONNECT_WATCH_LIMITS,
+  overallSessionDeadlineMs:
+    FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY.watchCeilingMs +
+    DEFAULT_WATCH_VALIDATION_LIMITS.validationWindowMs,
+});
+
+/**
+ * The closed set of reviewed policies; nothing else is accepted for acquisition or evidence. The
+ * two earlier entries are unchanged.
+ */
 export const REVIEWED_WATCH_RUN_POLICIES: readonly ReviewedWatchRunPolicy[] = Object.freeze([
   WATCH_RUN_POLICY_15M,
   WATCH_RUN_POLICY_4H,
+  WATCH_RUN_POLICY_4H_R1,
 ]);
 
 /** Key-sorted JSON, so records compare by content and not by key order. */
@@ -458,6 +524,52 @@ function classifyPostAckFrame(payload: string, subscriptionId: number): PostAckC
  */
 export const WATCH_TIMING_TOLERANCE_MS = 5_000;
 
+/**
+ * One-reconnect policy only: the allowance for the reconnect delay (1,000 ms), the lower bound
+ * between a loss and the next attempt (a timer may fire marginally early against the wall clock).
+ * The four-hour drift allowance above does not apply: it would exceed the delay and void the check.
+ * The deadlines take no allowance: each attempt, open, dispatch and acknowledgement is recorded at
+ * the timestamp the collector judged it by, and must lie strictly before its deadline (its
+ * connection's acknowledgement deadline, never later than the absolute cutoff).
+ */
+export const RECONNECT_TIMING_TOLERANCE_MS = 250;
+
+/** The marker the sealer writes in place of a credential in a stored string (`[REDACTED]`). */
+export const WATCH_EVIDENCE_REDACTION_MARKER = "[REDACTED]";
+
+/**
+ * A lower bound on a redacted close reason's wire length in bytes, counting each redaction marker as
+ * the one byte it replaced at least. Applied only to a reason the sealer recorded as redacted.
+ */
+export function closeReasonWireBytesLowerBound(reason: string): number {
+  const markers = reason.split(WATCH_EVIDENCE_REDACTION_MARKER).length - 1;
+  return (
+    Buffer.byteLength(reason, "utf8") -
+    markers * (Buffer.byteLength(WATCH_EVIDENCE_REDACTION_MARKER, "utf8") - 1)
+  );
+}
+
+/**
+ * Whether a recorded close reason fits the wire limit (at most 123 bytes; null when none was sent).
+ * Without a redaction record for that reason its stored bytes are its wire bytes, so a marker in it
+ * is literal text and earns no allowance. With one, the reason must carry a marker, the recorded
+ * original wire length must be within the limit, and the stored text must be able to come from it.
+ */
+export function closeReasonFitsWire(reason: unknown, redactedOriginalByteLength?: number): boolean {
+  if (reason === null) return redactedOriginalByteLength === undefined;
+  if (typeof reason !== "string" || reason.length === 0) return false;
+  if (redactedOriginalByteLength === undefined) {
+    return Buffer.byteLength(reason, "utf8") <= MAX_CLOSE_REASON_BYTES;
+  }
+  return (
+    reason.includes(WATCH_EVIDENCE_REDACTION_MARKER) &&
+    isSafeTime(redactedOriginalByteLength) &&
+    redactedOriginalByteLength > 0 &&
+    redactedOriginalByteLength <= MAX_CLOSE_REASON_BYTES &&
+    closeReasonWireBytesLowerBound(reason) <= redactedOriginalByteLength
+  );
+}
+
 const WATCH_TERMINATION_STATUSES: ReadonlySet<string> = new Set<BoundedWatchTerminationStatus>([
   "NOTIFICATION_CAPTURED",
   "NO_QUALIFYING_NOTIFICATION_OBSERVED",
@@ -501,22 +613,48 @@ interface HistoryEvent {
   readonly details?: Record<string, unknown> | undefined;
 }
 
-/**
- * Judges a watch history by the reviewed run policy it is bound to, whatever its outcome: the
- * ceiling and keepalive timing, and every counter against its limit and against the retained
- * events and frames. A quiet, disconnected, rejected or cancelled run is held to the same policy as
- * a captured one, so a history cannot be relabelled to the other policy (or claim another duration)
- * and still read as an honest run that is merely not eligible for selection.
- *
- * Returns every violation found, or an empty list. A structurally malformed history returns only
- * its structural problem.
- */
-export function watchHistoryPolicyViolations(
-  watchResult: unknown,
-  policy: ReviewedWatchRunPolicy,
-): string[] {
-  const limits = policy.collectorLimits;
-  const tolerance = WATCH_TIMING_TOLERANCE_MS;
+interface HistoryFrame {
+  readonly direction: string;
+  readonly timestampMs: number;
+  readonly byteLength?: unknown;
+  readonly payload?: unknown;
+  readonly isComplete?: unknown;
+  readonly overflow?: unknown;
+  readonly overflowReason?: unknown;
+  readonly connection?: unknown;
+}
+
+/** A structurally sound history, with the flag list every rule appends to. */
+interface ParsedWatchHistory {
+  readonly obs: Record<string, unknown>;
+  readonly status: string;
+  readonly start: number;
+  readonly end: number;
+  readonly n: Record<(typeof WATCH_COUNTERS)[number], number>;
+  readonly events: readonly HistoryEvent[];
+  readonly frames: readonly HistoryFrame[];
+  readonly found: string[];
+  readonly flag: (code: string) => void;
+  readonly ofType: (type: string) => HistoryEvent[];
+}
+
+/** Options for judging a sealed history. */
+export interface WatchHistoryCheckOptions {
+  /**
+   * Indexes of frames whose payload credential redaction changed when sealing. Their payloads are
+   * not compared (only the one-reconnect rules compare payloads); such evidence never confirms a
+   * selection anyway.
+   */
+  readonly redactedFrameIndexes?: readonly number[] | undefined;
+  /**
+   * Close reasons the sealer redacted: the TRANSPORT_LOST event index mapped to the reason's
+   * original wire length in bytes. Only these reasons are judged with the redaction allowance.
+   */
+  readonly redactedCloseReasons?: ReadonlyMap<number, number> | undefined;
+}
+
+/** The structural part shared by every policy; returns a structural problem as a list. */
+function parseWatchHistory(watchResult: unknown): ParsedWatchHistory | string[] {
   const obs = isRecord(watchResult) ? watchResult.observations : undefined;
   if (!isRecord(watchResult) || !isRecord(obs)) return ["OBSERVATIONS_MALFORMED"];
   const status = watchResult.status;
@@ -560,12 +698,25 @@ export function watchHistoryPolicyViolations(
     return ["FRAMES_MALFORMED"];
   }
   const events = rawEvents as readonly HistoryEvent[];
-  const frames = rawFrames as readonly { direction: string; timestampMs: number }[];
+  const frames = rawFrames as readonly HistoryFrame[];
   const found: string[] = [];
   const flag = (code: string) => {
     if (!found.includes(code)) found.push(code);
   };
   const ofType = (type: string) => events.filter((e) => e.type === type);
+  return { obs, status, start, end, n, events, frames, found, flag, ofType };
+}
+
+/**
+ * Sections 1-3, the same for every policy: the ceiling and duration, every counter against its
+ * limit (cumulative across connections), and one termination with only teardown after it.
+ */
+function commonHistoryViolations(
+  h: ParsedWatchHistory,
+  limits: BoundedAmmV4CreationWatchLimits,
+): void {
+  const { status, start, end, n, events, flag, ofType } = h;
+  const tolerance = WATCH_TIMING_TOLERANCE_MS;
 
   // 1. The run started under this policy's ceiling and ended within it.
   const started = ofType("WATCH_STARTED");
@@ -639,6 +790,37 @@ export function watchHistoryPolicyViolations(
   ) {
     flag("EVENT_AFTER_TERMINATION");
   }
+}
+
+/**
+ * Control frames the history counts but does not record: the frame that ends a run (over the
+ * limit, or a pong after its deadline).
+ */
+function controlFrameEventViolation(h: ParsedWatchHistory, matchedEvents: number): boolean {
+  const { status, n, ofType } = h;
+  const missingPongs =
+    n.pongsReceivedCount - matchedEvents - ofType("UNSOLICITED_OR_UNMATCHED_PONG_RECEIVED").length;
+  const missingServerPings = n.serverPingsReceivedCount - ofType("SERVER_PING_RECEIVED").length;
+  const unrecordedPong =
+    status === "CONTROL_FRAME_LIMIT_EXCEEDED" || status === "KEEPALIVE_TIMEOUT" ? 1 : 0;
+  const unrecordedServerPing = status === "CONTROL_FRAME_LIMIT_EXCEEDED" ? 1 : 0;
+  return (
+    missingPongs < 0 ||
+    missingServerPings < 0 ||
+    missingPongs > unrecordedPong ||
+    missingServerPings > unrecordedServerPing ||
+    missingPongs + missingServerPings > 1
+  );
+}
+
+/** Sections 4-6 of the single-connection policies (15-minute and four-hour), unchanged. */
+function singleConnectionHistoryViolations(
+  h: ParsedWatchHistory,
+  limits: BoundedAmmV4CreationWatchLimits,
+): void {
+  const { obs, start, n, frames, flag, ofType } = h;
+  const tolerance = WATCH_TIMING_TOLERANCE_MS;
+  const end = h.end;
 
   // 4. Keepalive: one event per counted ping, none before its interval after the subscription
   //    was dispatched; each matched pong after its ping and within the pong timeout.
@@ -680,21 +862,7 @@ export function watchHistoryPolicyViolations(
   }
   // The control frame that ends a run (over the limit, or a pong after its deadline) is counted
   // but not recorded as an event.
-  const missingPongs =
-    n.pongsReceivedCount - matched.length - ofType("UNSOLICITED_OR_UNMATCHED_PONG_RECEIVED").length;
-  const missingServerPings = n.serverPingsReceivedCount - ofType("SERVER_PING_RECEIVED").length;
-  const unrecordedPong =
-    status === "CONTROL_FRAME_LIMIT_EXCEEDED" || status === "KEEPALIVE_TIMEOUT" ? 1 : 0;
-  const unrecordedServerPing = status === "CONTROL_FRAME_LIMIT_EXCEEDED" ? 1 : 0;
-  if (
-    missingPongs < 0 ||
-    missingServerPings < 0 ||
-    missingPongs > unrecordedPong ||
-    missingServerPings > unrecordedServerPing ||
-    missingPongs + missingServerPings > 1
-  ) {
-    flag("CONTROL_FRAME_EVENTS_INCONSISTENT");
-  }
+  if (controlFrameEventViolation(h, matched.length)) flag("CONTROL_FRAME_EVENTS_INCONSISTENT");
 
   // 5. The acknowledgement: recorded once, before its deadline, for the recorded subscription.
   const acks = ofType("SUBSCRIBE_ACKNOWLEDGED");
@@ -724,7 +892,737 @@ export function watchHistoryPolicyViolations(
     flag("OUTGOING_FRAMES_INVALID");
   }
   if (frames.length - outgoing !== n.messagesReceivedCount) flag("MESSAGE_FRAMES_INCONSISTENT");
-  return found;
+}
+
+/** Events only the one-reconnect collector records. */
+const RECONNECT_EVENT_TYPES: ReadonlySet<string> = new Set([
+  "CONNECTION_ATTEMPT",
+  "TRANSPORT_LOST",
+  "PING_ABANDONED",
+  "RECONNECT_SCHEDULED",
+]);
+
+/** Observation fields only the one-reconnect collector records. */
+const RECONNECT_OBSERVATION_FIELDS = [
+  "reconnectsUsed",
+  "connections",
+  "disconnectedIntervals",
+  "subscribedMs",
+  "staleTransportEventsIgnored",
+] as const;
+
+/** Any trace of the one-reconnect collector: its events, fields or per-connection frame tags. */
+function hasReconnectShape(h: ParsedWatchHistory): boolean {
+  return (
+    h.events.some((e) => RECONNECT_EVENT_TYPES.has(e.type)) ||
+    RECONNECT_OBSERVATION_FIELDS.some((k) => k in h.obs) ||
+    h.frames.some((f) => "connection" in f)
+  );
+}
+
+/**
+ * Judges a watch history by the reviewed run policy it is bound to, whatever its outcome: the
+ * ceiling and keepalive timing, and every counter against its limit and against the retained
+ * events and frames. A quiet, disconnected, rejected or cancelled run is held to the same policy as
+ * a captured one, so a history cannot be relabelled to the other policy (or claim another duration)
+ * and still read as an honest run that is merely not eligible for selection.
+ *
+ * The two single-connection policies keep their rules exactly; a history that shows any trace of
+ * a reconnect (its events, fields or frame tags) additionally fails RECONNECT_NOT_IN_POLICY there.
+ * The one-reconnect policy is judged per connection segment by its own rules (R1-R11).
+ *
+ * Returns every violation found, or an empty list. A structurally malformed history returns only
+ * its structural problem.
+ */
+export function watchHistoryPolicyViolations(
+  watchResult: unknown,
+  policy: ReviewedWatchRunPolicy,
+  options: WatchHistoryCheckOptions = {},
+): string[] {
+  const h = parseWatchHistory(watchResult);
+  if (Array.isArray(h)) return h;
+  if (policy.sealed.reconnect !== undefined) {
+    return reconnectHistoryViolations(h, policy, options);
+  }
+  commonHistoryViolations(h, policy.collectorLimits);
+  singleConnectionHistoryViolations(h, policy.collectorLimits);
+  if (hasReconnectShape(h)) h.flag("RECONNECT_NOT_IN_POLICY");
+  return h.found;
+}
+
+/** What the collector does with the first frame on a connection awaiting its acknowledgement. */
+type PreAckClass =
+  | { readonly kind: "ACK"; readonly subscriptionId: number }
+  | { readonly kind: "REJECTED" }
+  | { readonly kind: "MALFORMED" };
+
+/** Mirrors the reviewed collector's acknowledgement handling, without side effects. */
+function classifyPreAckFrame(payload: string, requestId: number): PreAckClass {
+  let msg: unknown;
+  try {
+    msg = JSON.parse(payload);
+  } catch {
+    return { kind: "MALFORMED" };
+  }
+  if (!isRecord(msg) || msg.jsonrpc !== "2.0" || msg.id !== requestId) return { kind: "MALFORMED" };
+  if ("error" in msg && msg.error !== null && msg.error !== undefined) return { kind: "REJECTED" };
+  if (typeof msg.result !== "number" || !Number.isSafeInteger(msg.result) || msg.result <= 0) {
+    return { kind: "MALFORMED" };
+  }
+  return { kind: "ACK", subscriptionId: msg.result };
+}
+
+/** Events a connection segment may contain before its loss (or the end of the watch). */
+const SEGMENT_EVENT_TYPES: ReadonlySet<string> = new Set([
+  "TRANSPORT_OPENED",
+  "SUBSCRIBE_DISPATCHED",
+  "SUBSCRIBE_ACKNOWLEDGED",
+  "TRANSPORT_LOST",
+  "CLIENT_PING_SENT",
+  "PONG_MATCHED",
+  "UNSOLICITED_OR_UNMATCHED_PONG_RECEIVED",
+  "SERVER_PING_RECEIVED",
+  "UNEXPECTED_METHOD_IGNORED",
+  "NOTIFICATION_REJECTED",
+  "NOTIFICATION_FAILED",
+  "NOTIFICATION_QUALIFYING",
+]);
+
+/** Events the collector records only after the connection's acknowledgement. */
+const POST_ACK_EVENT_TYPES: ReadonlySet<string> = new Set([
+  "UNEXPECTED_METHOD_IGNORED",
+  "NOTIFICATION_REJECTED",
+  "NOTIFICATION_FAILED",
+  "NOTIFICATION_QUALIFYING",
+]);
+
+/** Statuses a terminal frame on the wire can produce (the frame is then the last one retained). */
+const OVERFLOW_STATUSES: ReadonlySet<string> = new Set([
+  "PAYLOAD_BYTE_CEILING_EXCEEDED",
+  "MESSAGE_LIMIT_EXCEEDED",
+]);
+
+/** One connection segment of a one-reconnect history, as the event list shows it. */
+interface ConnectionSegment {
+  readonly connection: number;
+  readonly attempt: HistoryEvent;
+  readonly from: number;
+  /** The next segment's attempt, or the termination (exclusive). */
+  readonly to: number;
+  opened: number;
+  dispatched: number;
+  acked: number;
+  lost: number;
+  abandoned: number;
+  scheduled: number;
+  readonly pings: number[];
+  readonly matched: number[];
+  readonly notifications: Map<string, number>;
+}
+
+/**
+ * The one-reconnect policy's rules (AMM_V4_WATCH_4H_R1_V1), on top of sections 1-3: every
+ * connection is a segment that starts with its sealed CONNECTION_ATTEMPT, and its frames are tagged
+ * with its connection number.
+ *
+ * R1  RECONNECTS_EXCEED_POLICY: at most maxReconnects + 1 attempts and maxReconnects schedules;
+ *     the sealed count equals the schedules.
+ * R2  RECONNECT_TRIGGER_INVALID: a reconnect only after the peer closed the first connection after
+ *     its acknowledgement, with no capture before it; an acknowledged first connection lost before
+ *     the deadline must reconnect; a new attempt only after a scheduled reconnect.
+ * R3  RECONNECT_SEQUENCE_INVALID: per segment, attempt -> opened -> dispatched -> acknowledged ->
+ *     traffic -> lost or terminated; the schedule right after the loss (and the abandoned ping);
+ *     the second attempt no earlier than loss + delay - RECONNECT_TIMING_TOLERANCE_MS and strictly
+ *     before the cutoff; each open and dispatch strictly before its connection's acknowledgement
+ *     deadline (never later than the cutoff); a close reason within 123 bytes on the wire: its
+ *     stored bytes, or the recorded original length of a reason the sealer redacted
+ *     (closeReasonFitsWire); a redaction record names a loss event.
+ * R4  ACKNOWLEDGEMENT_INCONSISTENT: each acknowledgement once per connection, for that connection's
+ *     request id, from its first incoming frame, strictly before its own deadline
+ *     min(attempt + ack, cutoff).
+ * R5  OUTGOING_FRAMES_INVALID / TRAFFIC_IN_DISCONNECTED_INTERVAL: one reviewed subscribe frame per
+ *     opened connection (none for one that never opened), first in its segment, strictly before its
+ *     acknowledgement deadline (never at or after the cutoff) and stamped exactly as its dispatch
+ *     event (without a dispatch only a send failure, TRANSPORT_ERROR, may follow); an opened
+ *     connection sends none only when a deadline ended the watch at its send boundary; no frame outside
+ *     its connection's open interval and no event between a loss and the next attempt but the
+ *     abandoned ping and the schedule. Pre-acknowledgement traffic and a terminal frame on the
+ *     replacement are allowed and checked (PRE_ACK_TRAFFIC_INVALID).
+ * R6  KEEPALIVE_CADENCE_INVALID / PONG_EVENTS_INCONSISTENT: cadence restarts per segment from its
+ *     dispatch; pongs pair with the pings of their own segment; a ping outstanding at the loss is
+ *     abandoned (exactly that ping, at most one) and never matched.
+ * R7  SUBSCRIPTION_BINDING_INVALID: notifications in a segment are judged against that segment's
+ *     acknowledged subscription; a qualifying one only in the last segment, last.
+ * R8  RECONNECT_RECORD_MISMATCH: connections, disconnected intervals, subscribed time, reconnects
+ *     and the bound subscription recomputed from the events equal the sealed values.
+ * R9  The original deadline (sections 1-3): one start, the duration within the ceiling, a quiet
+ *     run reaches it even when it ends disconnected; a reopen, send or acknowledgement after the
+ *     deadline is refused (R3, R4).
+ * R10 SECOND_LOSS_NOT_TERMINAL: every loss is followed by the reconnect schedule or by the
+ *     TRANSPORT_CLOSED termination, and TRANSPORT_CLOSED only follows a loss.
+ * R11 Counters cumulative against the limits (section 2) and equal to the events and frames.
+ */
+function reconnectHistoryViolations(
+  h: ParsedWatchHistory,
+  policy: ReviewedWatchRunPolicy,
+  options: WatchHistoryCheckOptions,
+): string[] {
+  const limits = policy.collectorLimits;
+  const reconnect = policy.sealed.reconnect as ReviewedWatchReconnectPolicy;
+  const tolerance = WATCH_TIMING_TOLERANCE_MS;
+  const { obs, status, start, end, n, events, frames, flag, ofType } = h;
+  const deadline = start + limits.watchCeilingMs;
+  const redacted = new Set(options.redactedFrameIndexes ?? []);
+  const redactedReasons = options.redactedCloseReasons ?? new Map<number, number>();
+  // A redaction record names a loss event (its reason is then judged with the allowance).
+  for (const i of redactedReasons.keys()) {
+    if (events[i]?.type !== "TRANSPORT_LOST") flag("RECONNECT_SEQUENCE_INVALID");
+  }
+
+  // Structure of the reconnect record and the frame tags.
+  const connectionsRecord = obs.connections;
+  const intervalsRecord = obs.disconnectedIntervals;
+  if (
+    !isSafeTime(obs.reconnectsUsed) ||
+    !Array.isArray(connectionsRecord) ||
+    !Array.isArray(intervalsRecord) ||
+    !isSafeTime(obs.subscribedMs) ||
+    !isSafeTime(obs.staleTransportEventsIgnored)
+  ) {
+    return ["RECONNECT_RECORD_MALFORMED"];
+  }
+  if (!frames.every((f) => f.connection === 1 || f.connection === 2)) {
+    return ["FRAME_CONNECTION_INVALID"];
+  }
+
+  commonHistoryViolations(h, limits);
+
+  const terminations = ofType("WATCH_TERMINATED");
+  const termIdx = terminations.length === 1 ? events.indexOf(terminations[0]!) : events.length;
+  const conn = (e: HistoryEvent | undefined) => e?.details?.connection;
+
+  // R1 / R3: the attempts, in order, each sealed before its factory call.
+  const attemptIdx = events.flatMap((e, i) => (e.type === "CONNECTION_ATTEMPT" ? [i] : []));
+  const scheduleCount = ofType("RECONNECT_SCHEDULED").length;
+  if (
+    attemptIdx.length > reconnect.maxReconnects + 1 ||
+    scheduleCount > reconnect.maxReconnects ||
+    obs.reconnectsUsed !== scheduleCount
+  ) {
+    flag("RECONNECTS_EXCEED_POLICY");
+  }
+  if (attemptIdx.length === 0) {
+    // Only an abort before anything was attempted ends a watch without an attempt.
+    if (status !== "OPERATOR_CANCELLED" || termIdx !== 1 || frames.length > 0) {
+      flag("RECONNECT_SEQUENCE_INVALID");
+    }
+  } else if (attemptIdx[0] !== 1 || attemptIdx.some((i) => i > termIdx)) {
+    flag("RECONNECT_SEQUENCE_INVALID");
+  }
+
+  // Walk each segment.
+  const segments: ConnectionSegment[] = [];
+  for (const [k, from] of attemptIdx.entries()) {
+    const c = k + 1;
+    const attempt = events[from]!;
+    const to = Math.min(attemptIdx[k + 1] ?? termIdx, termIdx);
+    const expectedAckDeadline = Math.min(attempt.timestampMs + limits.ackTimeoutMs, deadline);
+    if (conn(attempt) !== c || attempt.details?.requestId !== c) {
+      flag("RECONNECT_SEQUENCE_INVALID");
+    }
+    if (attempt.details?.ackDeadlineAtMs !== expectedAckDeadline) {
+      flag("ACKNOWLEDGEMENT_INCONSISTENT");
+    }
+    // No attempt at or after the absolute cutoff.
+    if (attempt.timestampMs >= deadline) flag("RECONNECT_SEQUENCE_INVALID");
+    const s: ConnectionSegment = {
+      connection: c,
+      attempt,
+      from,
+      to,
+      opened: -1,
+      dispatched: -1,
+      acked: -1,
+      lost: -1,
+      abandoned: -1,
+      scheduled: -1,
+      pings: [],
+      matched: [],
+      notifications: new Map(),
+    };
+    for (let i = from + 1; i < to; i++) {
+      const e = events[i]!;
+      if (s.lost >= 0) {
+        // Between a loss and the next attempt (or the end): only the abandoned ping (directly after
+        // the loss) and the schedule.
+        if (
+          e.type === "PING_ABANDONED" &&
+          s.abandoned < 0 &&
+          s.scheduled < 0 &&
+          i === s.lost + 1 &&
+          conn(e) === c
+        ) {
+          s.abandoned = i;
+        } else if (e.type === "RECONNECT_SCHEDULED" && s.scheduled < 0) {
+          s.scheduled = i;
+          if (
+            conn(e) !== c + 1 ||
+            e.details?.delayMs !== reconnect.delayMs ||
+            e.details?.reconnectsUsed !== 1
+          ) {
+            flag("RECONNECT_SEQUENCE_INVALID");
+          }
+        } else {
+          flag("TRAFFIC_IN_DISCONNECTED_INTERVAL");
+        }
+        continue;
+      }
+      if (!SEGMENT_EVENT_TYPES.has(e.type)) {
+        flag(
+          RECONNECT_EVENT_TYPES.has(e.type)
+            ? "RECONNECT_SEQUENCE_INVALID"
+            : "EVENT_SEQUENCE_INVALID",
+        );
+        continue;
+      }
+      if (POST_ACK_EVENT_TYPES.has(e.type)) {
+        if (s.acked < 0) flag("SUBSCRIPTION_BINDING_INVALID");
+        s.notifications.set(e.type, (s.notifications.get(e.type) ?? 0) + 1);
+      }
+      switch (e.type) {
+        case "TRANSPORT_OPENED":
+          if (s.opened >= 0 || conn(e) !== c) flag("RECONNECT_SEQUENCE_INVALID");
+          // Judged at its own reading: before the acknowledgement deadline (and the cutoff).
+          if (e.timestampMs >= expectedAckDeadline) flag("RECONNECT_SEQUENCE_INVALID");
+          s.opened = i;
+          break;
+        case "SUBSCRIBE_DISPATCHED":
+          if (
+            s.dispatched >= 0 ||
+            s.opened < 0 ||
+            i !== s.opened + 1 ||
+            conn(e) !== c ||
+            e.details?.requestId !== c ||
+            e.details?.feeDestination !== RAYDIUM_AMM_V4_CREATE_POOL_FEE_DESTINATION ||
+            // No dispatch at or after this connection's acknowledgement deadline or the cutoff.
+            e.timestampMs >= expectedAckDeadline
+          ) {
+            flag("RECONNECT_SEQUENCE_INVALID");
+          }
+          s.dispatched = i;
+          break;
+        case "SUBSCRIBE_ACKNOWLEDGED":
+          if (
+            s.acked >= 0 ||
+            s.dispatched < 0 ||
+            conn(e) !== c ||
+            !isSafeTime(e.details?.subscriptionId) ||
+            (e.details?.subscriptionId as number) <= 0 ||
+            // No acknowledgement at or after its deadline (never later than the cutoff).
+            e.timestampMs >= expectedAckDeadline
+          ) {
+            flag("ACKNOWLEDGEMENT_INCONSISTENT");
+          }
+          s.acked = i;
+          break;
+        case "TRANSPORT_LOST":
+          if (
+            conn(e) !== c ||
+            !isSafeTime(e.details?.code) ||
+            // At most 123 bytes on the wire; a marker earns an allowance only when the sealer
+            // recorded this reason as redacted.
+            !closeReasonFitsWire(e.details?.reason, redactedReasons.get(i)) ||
+            e.details?.subscriptionId !==
+              (s.acked >= 0 ? events[s.acked]!.details?.subscriptionId : null) ||
+            e.details?.sinceAckMs !==
+              (s.acked >= 0 ? e.timestampMs - events[s.acked]!.timestampMs : null)
+          ) {
+            flag("RECONNECT_SEQUENCE_INVALID");
+          }
+          s.lost = i;
+          break;
+        case "CLIENT_PING_SENT":
+          if (s.dispatched < 0) flag("KEEPALIVE_CADENCE_INVALID");
+          s.pings.push(i);
+          break;
+        case "PONG_MATCHED":
+          s.matched.push(i);
+          break;
+        default:
+          break;
+      }
+    }
+
+    // The end of the segment.
+    if (s.lost >= 0) {
+      const lossAt = events[s.lost]!.timestampMs;
+      if (s.scheduled >= 0) {
+        // R2: the one reconnect, only after the acknowledged first connection was lost.
+        const qualifiedBefore = events
+          .slice(0, s.lost)
+          .some((e) => e.type === "NOTIFICATION_QUALIFYING");
+        if (c !== 1 || s.acked < 0 || qualifiedBefore || lossAt >= deadline) {
+          flag("RECONNECT_TRIGGER_INVALID");
+        }
+        if (s.abandoned >= 0) {
+          // R6: exactly the outstanding ping, the segment's last, never matched.
+          const lastPing = s.pings[s.pings.length - 1];
+          const lastPingNumber =
+            lastPing === undefined ? undefined : events[lastPing]!.details?.pingNumber;
+          if (
+            events[s.abandoned]!.details?.pingNumber !== lastPingNumber ||
+            lastPingNumber === undefined ||
+            s.matched.length >= s.pings.length
+          ) {
+            flag("PONG_EVENTS_INCONSISTENT");
+          }
+        } else if (s.pings.length > s.matched.length) {
+          // An outstanding ping at a reconnect is always recorded as abandoned.
+          flag("PONG_EVENTS_INCONSISTENT");
+        }
+        if (to === termIdx) {
+          // The watch ended during the delay: only the ceiling or an operator cancellation.
+          if (
+            !(status === "NO_QUALIFYING_NOTIFICATION_OBSERVED" || status === "OPERATOR_CANCELLED")
+          ) {
+            flag("RECONNECT_SEQUENCE_INVALID");
+          }
+        } else {
+          const next = events[to]!;
+          if (
+            next.timestampMs < lossAt + reconnect.delayMs - RECONNECT_TIMING_TOLERANCE_MS ||
+            next.timestampMs >= deadline
+          ) {
+            flag("RECONNECT_SEQUENCE_INVALID");
+          }
+        }
+      } else {
+        // R10: a loss without a reconnect ends the watch at once, as TRANSPORT_CLOSED.
+        if (to !== termIdx || s.lost !== termIdx - 1 || status !== "TRANSPORT_CLOSED") {
+          flag("SECOND_LOSS_NOT_TERMINAL");
+        }
+        if (s.abandoned >= 0) flag("PONG_EVENTS_INCONSISTENT");
+        // R2: an acknowledged first connection lost before the deadline must have reconnected.
+        if (c === 1 && s.acked >= 0 && reconnect.maxReconnects > 0 && lossAt < deadline) {
+          flag("RECONNECT_TRIGGER_INVALID");
+        }
+      }
+    } else if (to !== termIdx) {
+      // R2: a new attempt without a loss and a schedule.
+      flag("RECONNECT_TRIGGER_INVALID");
+    }
+    segments.push(s);
+  }
+  // R10: TRANSPORT_CLOSED only directly after a loss.
+  if (status === "TRANSPORT_CLOSED" && events[termIdx - 1]?.type !== "TRANSPORT_LOST") {
+    flag("SECOND_LOSS_NOT_TERMINAL");
+  }
+  const last = segments[segments.length - 1];
+  // A watch that ended in the gap after the last segment's loss.
+  const endedInGap = last !== undefined && last.scheduled >= 0;
+
+  // R6: pings and pongs, cumulative numbering; cadence restarts per segment.
+  const pings = ofType("CLIENT_PING_SENT");
+  if (
+    pings.length !== n.clientPingsSentCount ||
+    pings.some((p, i) => p.details?.pingNumber !== i + 1)
+  ) {
+    flag("PING_EVENTS_INCONSISTENT");
+  } else {
+    for (const s of segments) {
+      const dispatchedAt = s.dispatched >= 0 ? events[s.dispatched]!.timestampMs : null;
+      if (
+        s.pings.length > 0 &&
+        (dispatchedAt === null ||
+          s.pings.some(
+            (pi, k) =>
+              events[pi]!.timestampMs < dispatchedAt + (k + 1) * limits.pingIntervalMs - tolerance,
+          ))
+      ) {
+        flag("KEEPALIVE_CADENCE_INVALID");
+      }
+    }
+  }
+  const matched = ofType("PONG_MATCHED");
+  if (
+    matched.length !== n.matchedPongsCount ||
+    n.matchedPongsCount > n.pongsReceivedCount ||
+    matched.some((m, i) => m.details?.matchedCount !== i + 1) ||
+    ofType("PING_ABANDONED").length > scheduleCount
+  ) {
+    flag("PONG_EVENTS_INCONSISTENT");
+  } else {
+    // Pair matched pongs with the pings in order, skipping abandoned ones; each pair in one segment.
+    const abandonedNumbers = new Set(
+      segments.filter((s) => s.abandoned >= 0).map((s) => events[s.abandoned]!.details?.pingNumber),
+    );
+    const pairable = events
+      .map((e, i) => ({ e, i }))
+      .filter(
+        (x) => x.e.type === "CLIENT_PING_SENT" && !abandonedNumbers.has(x.e.details?.pingNumber),
+      );
+    const segmentOf = (i: number) => segments.findIndex((s) => i > s.from && i < s.to);
+    const pongIdx = events.flatMap((e, i) => (e.type === "PONG_MATCHED" ? [i] : []));
+    if (
+      pongIdx.some((mi, k) => {
+        const ping = pairable[k];
+        const m = events[mi]!;
+        return (
+          ping === undefined ||
+          segmentOf(ping.i) !== segmentOf(mi) ||
+          mi < ping.i ||
+          m.timestampMs < ping.e.timestampMs ||
+          m.timestampMs - ping.e.timestampMs > limits.pongTimeoutMs + tolerance
+        );
+      })
+    ) {
+      flag("PONG_TIMING_INVALID");
+    }
+  }
+  if (controlFrameEventViolation(h, matched.length)) flag("CONTROL_FRAME_EVENTS_INCONSISTENT");
+
+  // Frames: in order inside the watch, tags non-decreasing, one per counted message.
+  if (
+    frames.some(
+      (f, i) =>
+        f.timestampMs < start ||
+        f.timestampMs > end ||
+        (i > 0 && f.timestampMs < frames[i - 1]!.timestampMs),
+    )
+  ) {
+    flag("FRAME_CHRONOLOGY_INVALID");
+  }
+  if (
+    frames.some(
+      (f, i) =>
+        (f.connection as number) > segments.length ||
+        (i > 0 && (f.connection as number) < (frames[i - 1]!.connection as number)),
+    )
+  ) {
+    flag("FRAME_CONNECTION_INVALID");
+  }
+  const outgoingCount = frames.filter((f) => f.direction === "OUTGOING").length;
+  if (frames.length - outgoingCount !== n.messagesReceivedCount) {
+    flag("MESSAGE_FRAMES_INCONSISTENT");
+  }
+
+  // R4 / R5 / R7 per segment.
+  for (const s of segments) {
+    const c = s.connection;
+    const own = frames.map((f, i) => ({ f, i })).filter((x) => x.f.connection === c);
+    const openedAt = s.opened >= 0 ? events[s.opened]!.timestampMs : null;
+    const endAt = s.lost >= 0 ? events[s.lost]!.timestampMs : end;
+    // R5: frames only while this connection was open; none at all if it never opened.
+    if (
+      own.some(({ f }) => openedAt === null || f.timestampMs < openedAt || f.timestampMs > endAt)
+    ) {
+      flag("TRAFFIC_IN_DISCONNECTED_INTERVAL");
+    }
+    if (openedAt === null) continue;
+    const outgoing = own.filter(({ f }) => f.direction === "OUTGOING");
+    const first = own[0];
+    const segmentAckDeadline = Math.min(s.attempt.timestampMs + limits.ackTimeoutMs, deadline);
+    const dispatch = s.dispatched >= 0 ? events[s.dispatched]! : null;
+    const endsAtOpen = s.opened === termIdx - 1;
+    if (outgoing.length === 0) {
+      // Refused at the send boundary: the open was the last event and a deadline ended the watch.
+      if (
+        own.length > 0 ||
+        dispatch !== null ||
+        !endsAtOpen ||
+        !(status === "NO_QUALIFYING_NOTIFICATION_OBSERVED" || status === "SUBSCRIBE_ACK_TIMEOUT")
+      ) {
+        flag("OUTGOING_FRAMES_INVALID");
+      }
+    } else if (
+      outgoing.length !== 1 ||
+      first === undefined ||
+      first.f.direction !== "OUTGOING" ||
+      (!redacted.has(first.i) && first.f.payload !== reviewedSubscriptionPayload(c)) ||
+      // Sent strictly before the deadline (never at or after the cutoff), at exactly the checked
+      // timestamp its dispatch states; without a dispatch only an honest send failure follows.
+      first.f.timestampMs >= segmentAckDeadline ||
+      (dispatch !== null
+        ? first.f.timestampMs !== dispatch.timestampMs
+        : !(endsAtOpen && status === "TRANSPORT_ERROR"))
+    ) {
+      flag("OUTGOING_FRAMES_INVALID");
+    }
+    const incoming = own.filter(({ f }) => f.direction === "INCOMING");
+    const lastFrameIndex = frames.length - 1;
+    const isCheckable = (x: { f: HistoryFrame; i: number }) =>
+      !redacted.has(x.i) && x.f.isComplete === true && typeof x.f.payload === "string";
+    if (s.acked >= 0) {
+      // R4: the first incoming frame is this connection's acknowledgement.
+      const ackEvent = events[s.acked]!;
+      const ackFrame = incoming[0];
+      if (
+        ackFrame === undefined ||
+        ackFrame.f.timestampMs > ackEvent.timestampMs ||
+        (isCheckable(ackFrame) &&
+          (() => {
+            const k = classifyPreAckFrame(ackFrame.f.payload as string, c);
+            return k.kind !== "ACK" || k.subscriptionId !== ackEvent.details?.subscriptionId;
+          })())
+      ) {
+        flag("ACKNOWLEDGEMENT_INCONSISTENT");
+      }
+      // R7: every later frame judged against this connection's own subscription.
+      const subscriptionId = ackEvent.details?.subscriptionId as number;
+      const counts = new Map<string, number>();
+      let checkable = true;
+      for (const x of incoming.slice(1)) {
+        if (x.f.overflow === true || x.f.isComplete !== true) {
+          if (x.i !== lastFrameIndex || !OVERFLOW_STATUSES.has(status)) {
+            flag("SUBSCRIPTION_BINDING_INVALID");
+          }
+          continue;
+        }
+        if (!isCheckable(x)) {
+          checkable = false;
+          continue;
+        }
+        const k = classifyPostAckFrame(x.f.payload as string, subscriptionId);
+        if (k.kind === "TERMINATES") {
+          if (x.i !== lastFrameIndex || status !== "MALFORMED_FRAME") {
+            flag("SUBSCRIPTION_BINDING_INVALID");
+          }
+        } else if (k.kind === "QUALIFYING") {
+          if (x.i !== lastFrameIndex || status !== "NOTIFICATION_CAPTURED" || s !== last) {
+            flag("SUBSCRIPTION_BINDING_INVALID");
+          }
+        } else {
+          const type =
+            k.kind === "IGNORED"
+              ? "UNEXPECTED_METHOD_IGNORED"
+              : k.kind === "REJECTED"
+                ? "NOTIFICATION_REJECTED"
+                : "NOTIFICATION_FAILED";
+          counts.set(type, (counts.get(type) ?? 0) + 1);
+        }
+      }
+      if (
+        checkable &&
+        ["UNEXPECTED_METHOD_IGNORED", "NOTIFICATION_REJECTED", "NOTIFICATION_FAILED"].some(
+          (t) => (counts.get(t) ?? 0) !== (s.notifications.get(t) ?? 0),
+        )
+      ) {
+        flag("SUBSCRIPTION_BINDING_INVALID");
+      }
+      // A wrong-subscription rejection names this connection's subscription as the expected one.
+      if (
+        events
+          .slice(s.acked + 1, s.lost >= 0 ? s.lost : s.to)
+          .some(
+            (e) =>
+              e.type === "NOTIFICATION_REJECTED" &&
+              e.details?.reason === "WRONG_SUBSCRIPTION_ID" &&
+              e.details?.expected !== subscriptionId,
+          )
+      ) {
+        flag("SUBSCRIPTION_BINDING_INVALID");
+      }
+    } else if (incoming.length > 0) {
+      // Pre-acknowledgement traffic on the wire: one terminal frame, the last retained.
+      const x = incoming[0]!;
+      let ok = incoming.length === 1 && x.i === lastFrameIndex && s === last;
+      if (ok && (x.f.overflow === true || x.f.isComplete !== true)) {
+        ok = OVERFLOW_STATUSES.has(status);
+      } else if (ok && isCheckable(x)) {
+        const k = classifyPreAckFrame(x.f.payload as string, c);
+        ok =
+          (k.kind === "REJECTED" && status === "SUBSCRIBE_REJECTED") ||
+          (k.kind === "MALFORMED" && status === "MALFORMED_FRAME");
+      } else if (ok) {
+        ok = status === "SUBSCRIBE_REJECTED" || status === "MALFORMED_FRAME";
+      }
+      if (!ok) flag("PRE_ACK_TRAFFIC_INVALID");
+    }
+  }
+  if (
+    n.rejectedNotificationsCount !== ofType("NOTIFICATION_REJECTED").length ||
+    n.failedNotificationsCount !== ofType("NOTIFICATION_FAILED").length
+  ) {
+    flag("NOTIFICATION_COUNTS_INCONSISTENT");
+  }
+
+  // R7: one qualifying notification at most, in the last segment, ending the watch.
+  const qualifying = ofType("NOTIFICATION_QUALIFYING");
+  if (
+    (status === "NOTIFICATION_CAPTURED") !== (qualifying.length === 1) ||
+    qualifying.length > 1 ||
+    (qualifying.length === 1 &&
+      (last === undefined ||
+        endedInGap ||
+        events.indexOf(qualifying[0]!) <= last.acked ||
+        events.indexOf(qualifying[0]!) !== termIdx - 1))
+  ) {
+    flag("SUBSCRIPTION_BINDING_INVALID");
+  }
+
+  // The termination agrees with the phase it ended in.
+  const lastAckDeadline =
+    last === undefined ? null : Math.min(last.attempt.timestampMs + limits.ackTimeoutMs, deadline);
+  if (
+    ((status === "SUBSCRIBE_ACK_TIMEOUT" || status === "SUBSCRIBE_REJECTED") &&
+      (last === undefined || last.acked >= 0 || endedInGap)) ||
+    (status === "SUBSCRIBE_ACK_TIMEOUT" && lastAckDeadline !== null && end < lastAckDeadline)
+  ) {
+    flag("TERMINATION_PHASE_INCONSISTENT");
+  }
+
+  // R8: the sealed reconnect record equals its recomputation from the events.
+  const recomputedConnections = segments.map((s) => {
+    const ack = s.acked >= 0 ? events[s.acked]! : null;
+    const lost = s.lost >= 0 ? events[s.lost]! : null;
+    return {
+      index: s.connection,
+      attemptedAtMs: s.attempt.timestampMs,
+      ackDeadlineAtMs: Math.min(s.attempt.timestampMs + limits.ackTimeoutMs, deadline),
+      requestId: s.connection,
+      openedAtMs: s.opened >= 0 ? events[s.opened]!.timestampMs : null,
+      subscribeDispatchedAtMs: s.dispatched >= 0 ? events[s.dispatched]!.timestampMs : null,
+      acknowledgedAtMs: ack?.timestampMs ?? null,
+      subscriptionId: (ack?.details?.subscriptionId as number | undefined) ?? null,
+      endedAtMs: lost?.timestampMs ?? end,
+      endedBy: lost ? "PEER_CLOSE" : "WATCH_TERMINATED",
+      closeCode: (lost?.details?.code as number | undefined) ?? null,
+      closeReason: (lost?.details?.reason as string | null | undefined) ?? null,
+    };
+  });
+  const recomputedIntervals = segments
+    .filter((s) => s.scheduled >= 0)
+    .map((s) => {
+      const fromMs = events[s.lost]!.timestampMs;
+      const next = segments[segments.indexOf(s) + 1];
+      const reack = next !== undefined && next.acked >= 0 ? events[next.acked]! : null;
+      const toMs = reack?.timestampMs ?? end;
+      return {
+        fromMs,
+        toMs,
+        durationMs: toMs - fromMs,
+        endedBy: reack ? "REACKNOWLEDGED" : "WATCH_ENDED",
+      };
+    });
+  const recomputedSubscribedMs = recomputedConnections.reduce(
+    (sum, c) => (c.acknowledgedAtMs === null ? sum : sum + (c.endedAtMs - c.acknowledgedAtMs)),
+    0,
+  );
+  const boundSubscription =
+    last === undefined || endedInGap || last.acked < 0
+      ? null
+      : (events[last.acked]!.details?.subscriptionId ?? null);
+  if (
+    canonicalJson(connectionsRecord) !== canonicalJson(recomputedConnections) ||
+    canonicalJson(intervalsRecord) !== canonicalJson(recomputedIntervals) ||
+    obs.subscribedMs !== recomputedSubscribedMs ||
+    obs.reconnectsUsed !== scheduleCount ||
+    (scheduleCount === 0 && obs.staleTransportEventsIgnored !== 0)
+  ) {
+    flag("RECONNECT_RECORD_MISMATCH");
+  }
+  if (obs.subscriptionId !== boundSubscription) flag("ACKNOWLEDGEMENT_INCONSISTENT");
+  return h.found;
 }
 
 /**
@@ -756,7 +1654,11 @@ export function validateWatchedDiscoveryEvidence(
     readonly watchPolicy?: ReviewedWatchPolicy | undefined;
   } = {},
 ): WatchedDiscoveryVerificationResult {
-  const policy = reviewedRunPolicyOrThrow(options.watchPolicy).sealed;
+  const runPolicy = reviewedRunPolicyOrThrow(options.watchPolicy);
+  if (runPolicy.sealed.reconnect !== undefined) {
+    return validateReconnectDiscoveryEvidence(watchResult, runPolicy, options.nowMs);
+  }
+  const policy = runPolicy.sealed;
   const invalid = (reason: string): WatchedDiscoveryVerificationResult => ({
     ok: false,
     status: "DISCOVERY_EVIDENCE_INVALID",
@@ -934,6 +1836,258 @@ export function validateWatchedDiscoveryEvidence(
 
   // 6. Capture and termination events must agree with the evidence.
   const events = Array.isArray(obs.events) ? obs.events : [];
+  const qualifying = events.filter((e) => e.type === "NOTIFICATION_QUALIFYING");
+  const terminated = events.filter((e) => e.type === "WATCH_TERMINATED");
+  const q = qualifying[0]?.details;
+  const t = terminated[0]?.details;
+  if (
+    qualifying.length !== 1 ||
+    terminated.length !== 1 ||
+    q?.signature !== notification.signature ||
+    q?.slot !== notification.slot ||
+    q?.receivedAtMs !== notification.receivedAtMs ||
+    t?.status !== "NOTIFICATION_CAPTURED" ||
+    t?.endedAtMs !== obs.endedAtMs
+  ) {
+    return tampered("Capture or termination events do not match the evidence");
+  }
+
+  return {
+    ok: true,
+    discovery: Object.freeze({
+      signature: last.signature,
+      slot: last.slot,
+      subscriptionId,
+      notificationReceivedAtMs: receivedAtMs,
+      watchStartedAtMs: obs.startedAtMs,
+      logs: Object.freeze([...last.logs]),
+    }),
+  };
+}
+
+/**
+ * The discovery proof chain under the one-reconnect policy, per connection segment (frames carry
+ * their connection number; each connection's acknowledgement deadline comes from its sealed
+ * CONNECTION_ATTEMPT event):
+ * - every segment starts with its own reviewed subscribe frame (request id = connection number),
+ *   then its acknowledgement for that id before its own deadline;
+ * - a segment before the last holds only frames the collector survives without capturing, judged
+ *   against that segment's subscription;
+ * - the last segment satisfies the single-connection chain with its own request id and
+ *   subscription, ending with the qualifying notification;
+ * - counters, the bound subscription, the notification metadata and the capture and termination
+ *   events agree, exactly as for the single-connection policies.
+ */
+function validateReconnectDiscoveryEvidence(
+  watchResult: BoundedAmmV4CreationWatchResult,
+  runPolicy: ReviewedWatchRunPolicy,
+  nowMs: number | undefined,
+): WatchedDiscoveryVerificationResult {
+  const policy = runPolicy.sealed;
+  const invalid = (reason: string): WatchedDiscoveryVerificationResult => ({
+    ok: false,
+    status: "DISCOVERY_EVIDENCE_INVALID",
+    reason,
+  });
+  const tampered = (reason: string): WatchedDiscoveryVerificationResult => ({
+    ok: false,
+    status: "DISCOVERY_TAMPERED",
+    reason,
+  });
+
+  if (watchResult.status !== "NOTIFICATION_CAPTURED") {
+    return invalid(`Collector status was ${watchResult.status}, expected NOTIFICATION_CAPTURED`);
+  }
+  const notification = watchResult.notification;
+  if (notification === null) return invalid("Collector notification data was null");
+  const obs = watchResult.observations;
+  if (obs.terminationStatus !== watchResult.status) {
+    return tampered("Observation termination status does not match the result status");
+  }
+  if (!obs.cleanupSettled) return invalid("Collector teardown did not settle within bounds");
+  if (obs.cleanupFailed) {
+    return invalid(
+      `Collector teardown failed: ${obs.cleanupFailureReason ?? "unknown cleanup failure"}`,
+    );
+  }
+  if (
+    !isSafeTime(obs.startedAtMs) ||
+    !isSafeTime(obs.endedAtMs) ||
+    obs.endedAtMs < obs.startedAtMs
+  ) {
+    return invalid("Watch start/end times are invalid or out of order");
+  }
+  if (obs.durationMs !== obs.endedAtMs - obs.startedAtMs) {
+    return tampered("Watch duration does not equal end minus start");
+  }
+  if (nowMs !== undefined && obs.endedAtMs > nowMs) {
+    return invalid("Watch end time lies in the future");
+  }
+  const deadline = obs.startedAtMs + policy.watchCeilingMs;
+
+  const frames = obs.applicationFrames;
+  if (!Array.isArray(frames) || frames.length < 3) {
+    return invalid(
+      "Retained frames cannot contain a subscription, acknowledgement and notification",
+    );
+  }
+  let previousTs = obs.startedAtMs;
+  let previousConnection = 1;
+  for (const [i, f] of frames.entries()) {
+    if (!f.isComplete || typeof f.payload !== "string" || f.overflow === true) {
+      return invalid(
+        `Frame #${i} is incomplete or overflowed; the collector would have terminated`,
+      );
+    }
+    if (f.direction !== "INCOMING" && f.direction !== "OUTGOING") {
+      return invalid(`Frame #${i} has an invalid direction`);
+    }
+    if (f.byteLength !== Buffer.byteLength(f.payload, "utf8")) {
+      return invalid(`Frame #${i} byte length does not match its retained payload`);
+    }
+    if (!isSafeTime(f.timestampMs) || f.timestampMs < previousTs) {
+      return invalid(`Frame #${i} timestamp is invalid or out of order`);
+    }
+    if (f.timestampMs > obs.endedAtMs || f.timestampMs >= deadline) {
+      return invalid(`Frame #${i} timestamp lies outside the watch interval`);
+    }
+    if (
+      (f.connection !== 1 && f.connection !== 2) ||
+      f.connection < previousConnection ||
+      f.connection > previousConnection + 1
+    ) {
+      return invalid(`Frame #${i} does not carry a consistent connection number`);
+    }
+    previousTs = f.timestampMs;
+    previousConnection = f.connection;
+  }
+
+  // Each connection's acknowledgement deadline comes from its sealed attempt event.
+  const events = Array.isArray(obs.events) ? obs.events : [];
+  const attempts = events.filter((e) => e.type === "CONNECTION_ATTEMPT");
+  const lastConnection = frames[frames.length - 1]!.connection as number;
+  if (attempts.length !== lastConnection) {
+    return invalid(
+      "The capturing connection is not the last connection attempt sealed in the history",
+    );
+  }
+
+  let subscriptionId = 0;
+  let rejected = 0;
+  let failed = 0;
+  let last: Extract<PostAckClass, { kind: "QUALIFYING" }> | null = null;
+  for (let c = 1; c <= lastConnection; c++) {
+    const own = frames.filter((f) => f.connection === c);
+    const attempt = attempts[c - 1]!;
+    if (attempt.details?.connection !== c || !isSafeTime(attempt.timestampMs)) {
+      return invalid(`Connection ${c} has no sealed attempt event`);
+    }
+    // 1. Exactly one outgoing frame, first in the segment, the reviewed payload with this id.
+    if (
+      own.filter((f) => f.direction === "OUTGOING").length !== 1 ||
+      own[0]?.direction !== "OUTGOING"
+    ) {
+      return invalid(
+        `Expected exactly one outgoing subscription frame, first in connection ${c}'s history`,
+      );
+    }
+    if (own[0].payload !== reviewedSubscriptionPayload(c)) {
+      return tampered(
+        `Outgoing subscription frame of connection ${c} differs from the reviewed policy (request id ${c}, mentions only ${RAYDIUM_AMM_V4_CREATE_POOL_FEE_DESTINATION}, commitment confirmed)`,
+      );
+    }
+    // 2. The acknowledgement for this connection's request id, before its own deadline.
+    const ackFrame = own[1];
+    if (ackFrame === undefined) {
+      return invalid(`Connection ${c} has no acknowledgement frame`);
+    }
+    const ack = classifyPreAckFrame(ackFrame.payload as string, c);
+    if (ack.kind !== "ACK") {
+      return invalid(`Frame after connection ${c}'s subscription is not a valid acknowledgement`);
+    }
+    const ackDeadline = Math.min(attempt.timestampMs + policy.ackTimeoutMs, deadline);
+    if (ackFrame.timestampMs >= ackDeadline) {
+      return invalid(
+        `Connection ${c}'s acknowledgement arrived after its acknowledgement deadline`,
+      );
+    }
+    subscriptionId = ack.subscriptionId;
+    // 3. Later frames: survivable, judged against this connection's own subscription.
+    const later = own.slice(2);
+    const isLast = c === lastConnection;
+    for (const [j, f] of later.entries()) {
+      const k = classifyPostAckFrame(f.payload as string, subscriptionId);
+      if (isLast && j === later.length - 1) {
+        if (k.kind !== "QUALIFYING") {
+          return invalid("Last retained frame is not a qualifying creation notification");
+        }
+        last = k;
+        continue;
+      }
+      if (k.kind === "TERMINATES") {
+        return invalid(`A frame of connection ${c} would have terminated the collector (${k.why})`);
+      }
+      if (k.kind === "QUALIFYING") {
+        return invalid(
+          `A frame of connection ${c} would already have been captured; later frames are impossible`,
+        );
+      }
+      if (k.kind === "REJECTED") rejected++;
+      if (k.kind === "FAILED") failed++;
+    }
+  }
+  if (last === null) {
+    return invalid("Last retained frame is not a qualifying creation notification");
+  }
+  if (obs.subscriptionId !== subscriptionId) {
+    return tampered(
+      `Derived subscription ID (${subscriptionId}) does not match collector observation metadata (${String(obs.subscriptionId)})`,
+    );
+  }
+
+  // 4. Counters and byte accounting (cumulative across connections).
+  const incoming = frames.filter((f) => f.direction === "INCOMING");
+  const incomingBytes = incoming.reduce((n, f) => n + f.byteLength, 0);
+  if (
+    obs.messagesReceivedCount !== incoming.length ||
+    obs.payloadBytesReceived !== incomingBytes ||
+    obs.rejectedNotificationsCount !== rejected ||
+    obs.failedNotificationsCount !== failed
+  ) {
+    return tampered("Collector counters do not match the retained frames");
+  }
+  if (incoming.length > policy.maxIncomingMessages || incomingBytes > policy.maxPayloadBytes) {
+    return invalid("Retained frames exceed the reviewed collector ceilings");
+  }
+
+  // 5. Notification metadata, with the receipt time taken from the retained frame.
+  const lastFrame = frames[frames.length - 1]!;
+  const receivedAtMs = lastFrame.timestampMs;
+  if (notification.signature !== last.signature) {
+    return tampered(
+      `Derived signature (${last.signature}) does not match collector notification signature (${notification.signature})`,
+    );
+  }
+  if (notification.slot !== last.slot) {
+    return tampered(
+      `Derived slot (${last.slot}) does not match collector notification slot (${notification.slot})`,
+    );
+  }
+  if (JSON.stringify(notification.logs) !== JSON.stringify(last.logs)) {
+    return tampered("Collector notification logs do not match the retained frame");
+  }
+  if (
+    !isSafeTime(notification.receivedAtMs) ||
+    notification.receivedAtMs < receivedAtMs ||
+    notification.receivedAtMs > obs.endedAtMs ||
+    obs.endedAtMs - receivedAtMs > MAX_CAPTURE_SKEW_MS
+  ) {
+    return tampered(
+      "Notification receipt time is inconsistent with its retained frame and the termination time",
+    );
+  }
+
+  // 6. Capture and termination events must agree with the evidence.
   const qualifying = events.filter((e) => e.type === "NOTIFICATION_QUALIFYING");
   const terminated = events.filter((e) => e.type === "WATCH_TERMINATED");
   const q = qualifying[0]?.details;

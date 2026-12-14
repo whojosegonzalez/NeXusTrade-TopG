@@ -40,12 +40,15 @@ import {
 import {
   DEFAULT_CREATION_WATCH_LIMITS,
   FOUR_HOUR_CREATION_WATCH_LIMITS,
+  FOUR_HOUR_RECONNECT_WATCH_LIMITS,
 } from "../candidate-scanner/BoundedAmmV4CreationWatch.js";
 import {
   DEFAULT_WATCH_VALIDATION_LIMITS,
+  FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY,
   FOUR_HOUR_REVIEWED_WATCH_POLICY,
   OVERALL_SESSION_DEADLINE_MS,
   REVIEWED_WATCH_POLICY,
+  reviewedSubscriptionPayload,
 } from "../candidate-scanner/AmmV4WatchCandidateValidation.js";
 import type { ISolanaKeepaliveWebSocketTransport } from "../candidate-scanner/RaydiumTransportObservationProbe.js";
 import {
@@ -1214,5 +1217,205 @@ describe("fresh AMM v4 watch entry point: four-hour policy (offline rehearsals)"
     const lr = await late.run(["--out-dir", RUN, "--live"]);
     expect(lr.watchStatus).toBe("NO_QUALIFYING_NOTIFICATION_OBSERVED");
     expect(late.calls).toEqual([]);
+  });
+
+  // -------------------------------------------------------------------------------------------
+  // The one-reconnect policy (`--policy 4h-r1`, AMM_V4_WATCH_4H_R1_V1)
+  // -------------------------------------------------------------------------------------------
+
+  const LIVE_R1 = ["--out-dir", RUN, "--policy", "4h-r1", "--live"];
+  const ACK_2 = JSON.stringify({ jsonrpc: "2.0", id: 2, result: 42 });
+  /** Drops connection 1 at `dropAtMs`; the replacement (opened at once) is acknowledged 300 ms later. */
+  function dropAndReacknowledge(h: Harness, dropAtMs: number) {
+    h.sched.at(START_MS + dropAtMs, () => h.transports[0]!.drop());
+    h.sched.at(START_MS + dropAtMs + 1_300, () => h.transports[1]?.message(ACK_2));
+  }
+
+  it("E-18: --policy 4h-r1 selects the one-reconnect plan; the 15-minute and four-hour plans are unchanged", async () => {
+    const h = harness();
+    const W05 = [...PRECHECK_ROOT_SEGMENTS, "fresh-amm-v4-watch-05"].join("/");
+    const dry = await h.run(["--out-dir", W05, "--policy", "4h-r1"]);
+    expect(dry).toMatchObject({ mode: "DRY_RUN", exitCode: 0 });
+    expect(h.lines).toContain("[DRY_RUN] Watch policy: AMM_V4_WATCH_4H_R1_V1");
+    const planR1 = JSON.parse(h.lines[h.lines.length - 1]!) as Loose;
+    expect(planR1.policy.id).toBe("AMM_V4_WATCH_4H_R1_V1");
+    expect(planR1.policy.webSocket).toMatchObject({
+      connections: 2,
+      maxActiveConnections: 1,
+      subscriptions: 2,
+      maxActiveSubscriptions: 1,
+      reconnects: 1,
+      reconnectTrigger: "PEER_CLOSE_AFTER_ACK",
+      reconnectDelayMs: 1_000,
+      retries: 0,
+      maxQualifyingNotifications: 1,
+    });
+    expect(planR1.policy.webSocket.limits).toEqual({ ...FOUR_HOUR_RECONNECT_WATCH_LIMITS });
+    expect(planR1.sequence.join("\n")).toContain("at most one reconnect");
+    expect(planR1.boundaries.join("\n")).toContain("no second reconnect");
+
+    // Against the four-hour plan for the same directory: only the policy id, the connection
+    // budget, the two reconnect limits and the two reconnect sentences differ.
+    const dry4h = await h.run(["--out-dir", W05, "--policy", "4h"]);
+    const plan4h = JSON.parse(h.lines[h.lines.length - 1]!) as Loose;
+    expect(dry4h.planDigestSha256).not.toBe(dry.planDigestSha256);
+    const strip = (p: Loose) => {
+      const c = JSON.parse(JSON.stringify(p)) as Loose;
+      delete c.policy.id;
+      for (const k of [
+        "connections",
+        "maxActiveConnections",
+        "subscriptions",
+        "maxActiveSubscriptions",
+        "reconnects",
+        "reconnectTrigger",
+        "reconnectDelayMs",
+      ]) {
+        delete c.policy.webSocket[k];
+      }
+      delete c.policy.webSocket.limits.maxReconnects;
+      delete c.policy.webSocket.limits.reconnectDelayMs;
+      c.sequence.splice(1, 1);
+      c.boundaries.splice(0, 1);
+      return c;
+    };
+    expect(strip(planR1)).toEqual(strip(plan4h));
+    expect(planR1.policy.validation).toEqual(plan4h.policy.validation);
+
+    // The reviewed digests of the two earlier plans still hold.
+    const W03 = [...PRECHECK_ROOT_SEGMENTS, "fresh-amm-v4-watch-03"].join("/");
+    const W04 = [...PRECHECK_ROOT_SEGMENTS, "fresh-amm-v4-watch-04"].join("/");
+    expect((await h.run(["--out-dir", W03])).planDigestSha256).toBe(
+      "05d4604ede05f4c86df373b93791303f99ebbc3259e2beae1e74de1d90764d87",
+    );
+    expect((await h.run(["--out-dir", W04, "--policy", "4h"])).planDigestSha256).toBe(
+      "a817eb86627a52e6bb465c0a52ea30af7a71587eddc7b87a60cfef5217b5bad5",
+    );
+    for (const args of [
+      ["--out-dir", RUN, "--policy", "4h-r2"],
+      ["--out-dir", RUN, "--policy", "4H-R1"],
+      ["--out-dir", RUN, "--policy", "4h-r1", "--policy", "4h-r1"],
+      ["--verify", RUN, "--policy", "4h-r1"],
+    ]) {
+      await expect(h.run(args), args.join(" ")).rejects.toThrow(/^\[CLI_INVALID_ARG\]/);
+    }
+    expect(WATCH_USAGE).toContain("--policy 15m|4h|4h-r1");
+    expect(h.loads()).toBe(0);
+    expect(h.transports).toEqual([]);
+    expect(h.calls).toEqual([]);
+  });
+
+  it("E-19: rehearsal - a drop at 3 h reconnects once, the gap is reported, the quiet run seals under 4h-r1 and is not handed off", async () => {
+    const h = harness({ script: [{ atMs: 600, data: ACK }] });
+    // Off the 20 s ping grid (no tie with a keepalive ping).
+    const dropAt = 3 * 3_600_000 + 5_000;
+    dropAndReacknowledge(h, dropAt);
+    const r = await h.run(LIVE_R1);
+    expect(r).toMatchObject({
+      exitCode: WATCH_EXIT_CODES.NOT_CONFIRMED,
+      watchStatus: "NO_QUALIFYING_NOTIFICATION_OBSERVED",
+      validationOutcome: null,
+      terminalCause: { code: "WATCH_ENDED_WITHOUT_CAPTURE", stage: "WATCH" },
+      seal: { ok: true },
+      verification: { integrity: { ok: true, problems: [] }, selectionConfirmed: false },
+      cleanup: { transportsOpened: 2, transportsStillOpen: 0 },
+    });
+    expect(h.lines).toContain("[LIVE] Watch policy: AMM_V4_WATCH_4H_R1_V1");
+    expect(h.lines).toContain(
+      "[LIVE] Reconnect: 1 (disconnected 1300 ms; subscribed 14398100 ms of the 14400000 ms watch)",
+    );
+    expect(h.transports).toHaveLength(2);
+    expect(h.transports[1]!.sent).toEqual([reviewedSubscriptionPayload(2)]);
+    expect(h.calls).toEqual([]);
+    const watch = readJson(h, WATCH_EVIDENCE_FILES.watchObservations);
+    expect(watch.reviewedWatchPolicy).toEqual(FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY);
+    expect(watch.watchResult.observations).toMatchObject({
+      durationMs: 14_400_000,
+      reconnectsUsed: 1,
+      subscribedMs: 14_398_100,
+      disconnectedIntervals: [
+        { fromMs: START_MS + dropAt, toMs: START_MS + dropAt + 1_300, durationMs: 1_300 },
+      ],
+    });
+    expect(readJson(h, WATCH_EVIDENCE_FILES.report).reconnect).toEqual({
+      reconnectsUsed: 1,
+      disconnectedMs: 1_300,
+      subscribedMs: 14_398_100,
+      watchMs: 14_400_000,
+    });
+    expect((await h.run(["--verify", RUN])).exitCode).toBe(WATCH_EXIT_CODES.NOT_CONFIRMED);
+    const handoff = handoffAt(h, START_MS, 300);
+    expect(handoff.decision).toBe("REFUSED");
+    expect(handoff.refusals).toContain("WATCH_SELECTION_NOT_CONFIRMED");
+    expectNoSecrets(h);
+    expectCleanedUp(h, r);
+  });
+
+  it("E-20: rehearsal - a capture on the replacement is validated, sealed, confirmed and handed off", async () => {
+    const at = 3 * 3_600_000 + 15_000;
+    const shift = at - 10_000;
+    const h = harness({ script: [{ atMs: 600, data: ACK }], fetch: { chainShiftMs: shift } });
+    dropAndReacknowledge(h, 3 * 3_600_000 + 5_000);
+    // The provider reuses subscription id 42 on the new connection.
+    h.sched.at(START_MS + at, () => h.transports[1]?.message(NOTIFICATION));
+    const r = await h.run(LIVE_R1);
+    expect(r).toMatchObject({
+      exitCode: WATCH_EXIT_CODES.OK,
+      watchStatus: "NOTIFICATION_CAPTURED",
+      validationOutcome: "TARGET_SELECTED",
+      verification: {
+        integrity: { ok: true, problems: [] },
+        rederivation: "REPRODUCED",
+        selectionConfirmed: true,
+        confirmedTarget: { poolId: POOL, mintAddress: MINT },
+      },
+      cleanup: { transportsOpened: 2, transportsStillOpen: 0 },
+    });
+    expect(h.lines).toContain(
+      `[LIVE] Reconnect: 1 (disconnected 1300 ms; subscribed ${at - 600 - 1_300} ms of the ${at} ms watch)`,
+    );
+    expect(rpcMethods(h)).toEqual(["getTransaction"]);
+    expect((await h.run(["--verify", RUN])).exitCode).toBe(WATCH_EXIT_CODES.OK);
+    const allowed = handoffAt(h, START_MS + shift - 300_000, 330);
+    expect(allowed).toMatchObject({
+      decision: "ALLOWED",
+      poolId: POOL,
+      mintAddress: MINT,
+      evidenceSource: "WATCH_EVIDENCE",
+    });
+    // An altered copy (the stated gap removed) is refused by the same handoff.
+    const reportPath = path.join(h.abs(RUN), WATCH_EVIDENCE_FILES.report);
+    const report = JSON.parse(readFileSync(reportPath, "utf8")) as Loose;
+    report.reconnect.disconnectedMs = 0;
+    writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n");
+    expect(handoffAt(h, START_MS + shift - 300_000, 330).decision).toBe("REFUSED");
+    expectNoSecrets(h);
+    expectCleanedUp(h, r);
+  });
+
+  it("E-21: rehearsal - a second drop ends the watch at once with no third connection and no request", async () => {
+    const h = harness({ script: [{ atMs: 600, data: ACK }] });
+    dropAndReacknowledge(h, 600_005);
+    h.sched.at(START_MS + 7_200_005, () => h.transports[1]!.drop());
+    const r = await h.run(LIVE_R1);
+    expect(r).toMatchObject({
+      exitCode: WATCH_EXIT_CODES.NOT_CONFIRMED,
+      watchStatus: "TRANSPORT_CLOSED",
+      verification: { integrity: { ok: true, problems: [] }, selectionConfirmed: false },
+      cleanup: { transportsOpened: 2, transportsStillOpen: 0 },
+    });
+    expect(h.transports).toHaveLength(2);
+    expect(h.calls).toEqual([]);
+    expect(h.lines).toContain(
+      `[LIVE] Reconnect: 1 (disconnected 1300 ms; subscribed ${7_200_005 - 600 - 1_300} ms of the 7200005 ms watch)`,
+    );
+    // The four-hour policy prints no reconnect line (and never reconnects: E-14).
+    const h4 = harness({ script: [{ atMs: 600, data: ACK }] });
+    h4.sched.at(START_MS + 600_005, () => h4.transports[0]!.drop());
+    await h4.run(["--out-dir", RUN, "--policy", "4h", "--live"]);
+    expect(h4.lines.some((l) => l.includes("Reconnect"))).toBe(false);
+    expect(h4.transports).toHaveLength(1);
+    expectNoSecrets(h);
+    expectCleanedUp(h, r);
   });
 });

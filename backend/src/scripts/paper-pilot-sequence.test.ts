@@ -513,6 +513,35 @@ function scenarios(): Scenario[] {
     fourHour({ name: "unknown watch policy", watchPolicy: "2h", children: happy() }),
     { name: "15m explicit", watchPolicy: "15m", clock: [CLOCK_FAIL], children: happy() },
   );
+  // The one-reconnect four-hour policy: --policy 4h-r1 and the same two clock checks.
+  const reconnect = (s: Scenario): Scenario => fourHour({ ...s, watchPolicy: "4h-r1" });
+  list.push(
+    reconnect({ name: "4h-r1 inert", execute: false, children: happy() }),
+    reconnect({ name: "4h-r1 success", clock: [CLOCK_PASS, CLOCK_PASS], children: happy() }),
+    reconnect({ name: "4h-r1 preflight fails", clock: [CLOCK_FAIL], children: happy() }),
+    reconnect({
+      name: "4h-r1 watch not confirmed (exit 3)",
+      clock: [CLOCK_PASS, CLOCK_PASS],
+      children: withChildren({ DISCOVERY_LIVE: exit(3) }),
+    }),
+    reconnect({
+      name: "4h-r1 recheck fails",
+      clock: [CLOCK_PASS, CLOCK_FAIL],
+      children: happy(),
+    }),
+    reconnect({
+      name: "4h-r1 in precheck mode",
+      mode: "PRECHECK",
+      clock: [CLOCK_PASS, CLOCK_PASS],
+      children: happy("PRECHECK"),
+    }),
+    reconnect({
+      name: "4h-r1 without a clock server",
+      clockServer: null,
+      clock: [CLOCK_PASS],
+      children: happy(),
+    }),
+  );
   for (const [label, answer] of MALFORMED) {
     list.push({
       name: `malformed first: ${label}`,
@@ -648,7 +677,7 @@ runOn("paper pilot sequence wrapper (offline orchestration, stubbed children)", 
     // The watch policy: watch mode only, optional, 15m by default, and only the reviewed values.
     expect([p.WatchPolicy!.sets].flat()).toEqual(["Watch"]);
     expect(p.WatchPolicy!.mandatory).toBe(false);
-    expect([p.WatchPolicy!.validateSet].flat()).toEqual(["15m", "4h"]);
+    expect([p.WatchPolicy!.validateSet].flat()).toEqual(["15m", "4h", "4h-r1"]);
     expect(p.WatchPolicy!.default).toBe("'15m'");
     for (const n of ["PrecheckOutDir", "Watch", "WatchOutDir", "PinnedCommit", "PilotOutDir"]) {
       expect(p[n]!.mandatory, n).toBe(true);
@@ -1022,6 +1051,52 @@ runOn("paper pilot sequence wrapper (offline orchestration, stubbed children)", 
     expect(m.result.Outcome).toBe("COMPLETE");
     expect(m.calls.map((c) => c.step)).toEqual(get("success").calls.map((c) => c.step));
     expect(m.calls).toEqual(get("success").calls);
+  });
+
+  it("P-13: the one-reconnect policy passes --policy 4h-r1 with exactly the four-hour clock gates and steps", () => {
+    // The same steps, outcomes and arguments as the four-hour policy, except the policy name.
+    const asFourHour = (calls: Outcome["calls"]) =>
+      calls.map((c) => ({ ...c, args: c.args.map((a) => (a === "4h-r1" ? "4h" : a)) }));
+    for (const [r1, fourHourName] of [
+      ["4h-r1 inert", "4h inert"],
+      ["4h-r1 success", "4h success"],
+      ["4h-r1 preflight fails", "4h preflight fails"],
+      ["4h-r1 watch not confirmed (exit 3)", "4h watch not confirmed (exit 3)"],
+      ["4h-r1 recheck fails", "4h recheck fails"],
+    ] as const) {
+      const a = get(r1);
+      const b = get(fourHourName);
+      expect(a.result.Outcome, r1).toBe(b.result.Outcome);
+      expect(a.result.Steps, r1).toEqual(b.result.Steps);
+      expect(asFourHour(a.calls), r1).toEqual(b.calls);
+      expect(
+        a.calls.some((c) => c.args.includes("4h")),
+        r1,
+      ).toBe(false);
+    }
+    expect(get("4h-r1 success").calls.find((c) => c.step === "DISCOVERY_LIVE")).toEqual({
+      step: "DISCOVERY_LIVE",
+      args: [SCRIPTS.Watch, "--out-dir", WATCH_DIR, "--policy", "4h-r1", "--live"],
+    });
+    expect(get("4h-r1 success").calls.filter((c) => c.step === "CLOCK")).toHaveLength(2);
+    const inert = get("4h-r1 inert").logs.join("\n");
+    expect(inert).toContain(
+      "watch --policy 4h-r1 --live (one bounded four-hour watch, at most one reconnect after an acknowledged connection closes; validation; sealing)",
+    );
+    expect(inert).toContain("clock recheck only after a confirmed watch");
+    // The four-hour plan line is unchanged.
+    expect(get("4h inert").logs.join("\n")).toContain(
+      "watch --policy 4h --live (one bounded four-hour watch; validation; sealing)",
+    );
+    for (const [name, why] of [
+      ["4h-r1 in precheck mode", "WATCH mode only"],
+      ["4h-r1 without a clock server", "needs a clock server and a ClockCheck hook"],
+    ] as const) {
+      const r = get(name);
+      expect(r.result.Outcome, name).toBe("DRIVER_ERROR");
+      expect(r.result.Failure, name).toContain(why);
+      expect(r.calls, name).toEqual([]);
+    }
   });
 
   it("P-09: a real PowerShell pipeline stop still reports the cancellation and every final-check failure, and no later step runs", async () => {

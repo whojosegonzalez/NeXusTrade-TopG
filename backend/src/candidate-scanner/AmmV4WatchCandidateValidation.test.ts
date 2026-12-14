@@ -21,6 +21,7 @@ import {
   REVIEWED_WATCH_RUN_POLICIES,
   WATCH_RUN_POLICY_15M,
   WATCH_RUN_POLICY_4H,
+  WATCH_RUN_POLICY_4H_R1,
   WATCH_TIMING_TOLERANCE_MS,
   reviewedWatchRunPolicyForRecord,
   watchHistoryPolicyViolations,
@@ -1208,7 +1209,12 @@ describe("AmmV4WatchCandidateValidation reviewed watch policies (15 min and 4 h)
       maxIncomingMessages: 100,
       maxPayloadBytes: 1_048_576,
     });
-    expect(REVIEWED_WATCH_RUN_POLICIES).toEqual([WATCH_RUN_POLICY_15M, WATCH_RUN_POLICY_4H]);
+    // The one-reconnect policy joins as a third entry; the two earlier entries are unchanged.
+    expect(REVIEWED_WATCH_RUN_POLICIES).toEqual([
+      WATCH_RUN_POLICY_15M,
+      WATCH_RUN_POLICY_4H,
+      WATCH_RUN_POLICY_4H_R1,
+    ]);
     expect(Object.isFrozen(REVIEWED_WATCH_RUN_POLICIES)).toBe(true);
     expect(WATCH_RUN_POLICY_15M).toMatchObject({
       id: "AMM_V4_WATCH_15M_V1",
