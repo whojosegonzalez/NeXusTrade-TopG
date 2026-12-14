@@ -633,13 +633,19 @@ function exchangeRecord(
   };
 }
 
+/**
+ * SEND and PING_SENT are frames the socket accepted (its send or ping call returned). A call that
+ * threw is SEND_FAILED or PING_FAILED with its redacted error: that frame never left.
+ */
 type WsObservationKind =
   | "OPEN"
   | "MESSAGE"
   | "SEND"
+  | "SEND_FAILED"
   | "CLOSE"
   | "ERROR"
   | "PING_SENT"
+  | "PING_FAILED"
   | "PONG"
   | "PING_RECEIVED";
 
@@ -672,6 +678,8 @@ export interface WsObservationCaps {
  * incoming payload the flow accepts is retained. A payload that does not fit is counted as omitted
  * (and its event still recorded); an event beyond the record ceiling is counted as dropped. Either
  * makes the capture incomplete. Payloads are redacted at byte level before text or base64 storage.
+ * An outgoing frame is recorded before the call (so the log keeps event order) and relabelled
+ * SEND_FAILED or PING_FAILED, with the redacted error, if the call throws; the error is rethrown.
  * Every member of the transport is passed through.
  */
 function observeWebSocket(
@@ -684,10 +692,14 @@ function observeWebSocket(
   redact: (text: string) => string,
   sanitizeBytes: (bytes: Buffer, truncated: boolean) => SanitizedBytes,
 ): ISolanaKeepaliveWebSocketTransport {
-  const record = (kind: WsObservationKind, data?: string | Buffer, extra: object = {}) => {
+  const record = (
+    kind: WsObservationKind,
+    data?: string | Buffer,
+    extra: object = {},
+  ): Record<string, unknown> | null => {
     if (log.observations.length >= caps.maxRecords) {
       log.recordsDropped++;
-      return;
+      return null;
     }
     const raw =
       data === undefined ? null : typeof data === "string" ? Buffer.from(data, "utf8") : data;
@@ -711,7 +723,7 @@ function observeWebSocket(
         log.outgoingPayloadsOmitted++;
       }
     }
-    log.observations.push({
+    const observation: Record<string, unknown> = {
       seq: log.observations.length + 1,
       transportIndex: index,
       kind,
@@ -724,7 +736,19 @@ function observeWebSocket(
       dataRedacted: payload?.redacted ?? false,
       data: payload?.stored ?? null,
       ...extra,
-    });
+    };
+    log.observations.push(observation);
+    return observation;
+  };
+  /** Relabels a recorded outgoing frame whose call threw; the frame never left the socket. */
+  const markFailed = (
+    observation: Record<string, unknown> | null,
+    kind: "SEND_FAILED" | "PING_FAILED",
+    err: unknown,
+  ) => {
+    if (observation === null) return; // beyond the record ceiling: already counted as dropped
+    observation.kind = kind;
+    observation.error = redact(err instanceof Error ? err.message : String(err));
   };
   inner.on("open", () => record("OPEN"));
   inner.on("message", (data: string | Buffer) => record("MESSAGE", data));
@@ -740,8 +764,13 @@ function observeWebSocket(
   );
   const wrapped: Record<string, unknown> = {
     send: (data: string) => {
-      record("SEND", data);
-      return inner.send(data);
+      const observation = record("SEND", data);
+      try {
+        return inner.send(data);
+      } catch (err) {
+        markFailed(observation, "SEND_FAILED", err);
+        throw err;
+      }
     },
     close: (code?: number, reason?: string) => inner.close(code, reason),
     on: (event: string, listener: (...args: never[]) => void) =>
@@ -749,8 +778,13 @@ function observeWebSocket(
   };
   if (typeof inner.ping === "function") {
     wrapped.ping = (data?: Buffer, cb?: (err?: Error) => void) => {
-      record("PING_SENT", undefined, { bytes: data?.length ?? 0 });
-      return inner.ping!(data, cb);
+      const observation = record("PING_SENT", undefined, { bytes: data?.length ?? 0 });
+      try {
+        return inner.ping!(data, cb);
+      } catch (err) {
+        markFailed(observation, "PING_FAILED", err);
+        throw err;
+      }
     };
   }
   if (typeof inner.terminate === "function") wrapped.terminate = () => inner.terminate!();

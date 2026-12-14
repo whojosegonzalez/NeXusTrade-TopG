@@ -96,6 +96,8 @@ Written to the new output directory with exclusive-create writes:
 | `ws-observations.json`   | bounded WebSocket observations: receipt time, transport, epoch state at receipt and size of each event; incoming and outgoing payloads with separate allowances (each the flow's message-byte ceiling, so every incoming payload the flow accepts is kept); counts of omitted payloads and dropped records |
 | `evidence-manifest.json` | kind and version, SHA-256 and size of every file, the report reference, the plan digest, the approval label and the request ledger                                                                                                                                                                         |
 
+**WebSocket observations** (`ws-observations.json`): `SEND` and `PING_SENT` are frames the socket accepted. A send or ping the socket refused is recorded in the same position as `SEND_FAILED` or `PING_FAILED`, with its redacted error, and never as `SEND` or `PING_SENT`. The flow sends one subscription per connection, only once the socket is open; a refused subscription is still a `SUBSCRIPTION_ERROR` gap.
+
 **Response evidence** (`exchanges/NNNN.json`) comes from the request session's own bounded read; the runner sends nothing extra. Each file holds:
 
 - **Request identity**: lane, owner, purpose, requested identity, JSON-RPC id, method, URL (the RPC URL is a placeholder), and for JSON-RPC the method and public parameters.

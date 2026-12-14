@@ -47,7 +47,15 @@ import {
   createHarness,
   drive,
   sig,
+  type MockWs,
 } from "../candidate-scanner/PaperRollingCandidateFlowProvider.test-support.js";
+import {
+  SYNTHETIC_PING_FAILURE,
+  SYNTHETIC_SEND_FAILURE,
+  WS_OPEN,
+  createWsContractFactory,
+  type WsContractOptions,
+} from "../candidate-scanner/WsOpenContractTransport.test-support.js";
 import { SYNTHETIC_QUALIFIED_RAW_PAYLOAD } from "../candidate-scanner/fixtures/CapturedRaydiumAmmV4SnapshotFixture.js";
 import {
   syntheticMintAccountResponse,
@@ -1241,6 +1249,170 @@ describe("PAPER single-candidate diagnostic evidence retention (offline)", () =>
       ws.incomingPayloadsOmitted,
     );
     expect(env.lines.some((l) => l.startsWith("[LIVE] Evidence INCOMPLETE:"))).toBe(true);
+  });
+});
+
+describe("PAPER single-candidate WebSocket send evidence under the ws open contract (offline)", () => {
+  /**
+   * The live run with SYNTHETIC transports that keep WsWebSocketTransport's open contract (CONNECTING
+   * until one `open`; send and ping throw unless OPEN). `onCreate` may schedule events per connection.
+   */
+  const contractEnv = (
+    o: Omit<WsContractOptions, "sched" | "inner"> & {
+      readonly onCreate?: (connection: number, t: MockWs, env: ReturnType<typeof liveEnv>) => void;
+    } = {},
+  ) => {
+    const env = liveEnv();
+    const contract = createWsContractFactory({
+      ...o,
+      sched: env.h.sched,
+      inner: () => {
+        const t = env.h.createWebSocketTransport();
+        o.onCreate?.(env.h.transports.length, t, env);
+        return t;
+      },
+    });
+    const deps = { ...env.deps, createWebSocketTransport: () => contract.create() };
+    return { env, contract, deps };
+  };
+  const byTransport = (ws: Loose, t: number) =>
+    (ws.observations as Loose[]).filter((o) => o.transportIndex === t);
+  const kinds = (obs: Loose[]) =>
+    obs.map((o) => o.kind as string).filter((k) => k !== "PING_SENT" && k !== "PONG");
+  const frameId = (o: Loose) => (JSON.parse(o.data as string) as { id: number }).id;
+  const gapReasons = (dir: string) =>
+    (readJson(dir, "flow-evidence.json").recordedGaps as Loose[]).map((g) => g.reason as string);
+
+  it("W-03: SEND is a frame the socket accepted: one subscription per connection, after OPEN, on the first connection and the reconnect; no SUBSCRIPTION_ERROR gap", async () => {
+    const c = contractEnv({
+      onCreate: (n, t, env) => {
+        if (n === 1) env.h.sched.add(() => t.emitClose(), 20_000, "harness"); // a genuine disconnect
+      },
+    });
+    const r = await drive(
+      c.env.h.sched,
+      runPaperSingleCandidateDiagnostic([...outArgs("ws-open-contract"), "--live"], c.deps),
+    );
+    const dir = r.outDir!;
+    expect(verifyPaperSingleCandidateEvidence(dir).ok).toBe(true);
+    const ws = readJson(dir, "ws-observations.json");
+    expect(ws.transportsCreated).toBe(2);
+    expect((ws.observations as Loose[]).some((o) => String(o.kind).endsWith("_FAILED"))).toBe(
+      false,
+    );
+    for (const t of [1, 2]) {
+      const obs = byTransport(ws, t);
+      const sends = obs.filter((o) => o.kind === "SEND");
+      expect(sends, `transport ${t}`).toHaveLength(1);
+      expect(kinds(obs).slice(0, 3), `transport ${t}`).toEqual(["OPEN", "SEND", "MESSAGE"]);
+      expect(String(sends[0].data)).toContain('"method":"logsSubscribe"');
+      expect(frameId(sends[0])).toBe(t); // no request id spent on a refused send
+    }
+    // The genuine disconnect is recorded, on the wire and as a flow gap.
+    expect(byTransport(ws, 1).find((o) => o.kind === "CLOSE")).toMatchObject({ code: 1006 });
+    const reasons = gapReasons(dir);
+    expect(reasons.some((g) => g.includes("SUBSCRIPTION_DISCONNECT"))).toBe(true);
+    expect(reasons.some((g) => g.includes("SUBSCRIPTION_ERROR"))).toBe(false);
+    expect(c.contract.attempts.every((a) => a.readyState === WS_OPEN)).toBe(true);
+    expectNoSecrets(dir);
+  });
+
+  it("W-04: a send the socket refuses is SEND_FAILED with its error, never SEND; it is still a SUBSCRIPTION_ERROR gap; the reconnect subscribes", async () => {
+    const c = contractEnv({ failSendOn: (n) => n === 1 });
+    const r = await drive(
+      c.env.h.sched,
+      runPaperSingleCandidateDiagnostic([...outArgs("ws-send-failed"), "--live"], c.deps),
+    );
+    const dir = r.outDir!;
+    expect(verifyPaperSingleCandidateEvidence(dir).ok).toBe(true);
+    const ws = readJson(dir, "ws-observations.json");
+    expect(ws.transportsCreated).toBe(2);
+    const first = byTransport(ws, 1);
+    expect(first.filter((o) => o.kind === "SEND")).toEqual([]);
+    const failed = first.filter((o) => o.kind === "SEND_FAILED");
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toMatchObject({ error: SYNTHETIC_SEND_FAILURE, dataRetained: true });
+    expect(frameId(failed[0])).toBe(1);
+    expect(kinds(first).slice(0, 2)).toEqual(["OPEN", "SEND_FAILED"]);
+    const second = byTransport(ws, 2);
+    expect(second.filter((o) => o.kind === "SEND")).toHaveLength(1);
+    expect(kinds(second).slice(0, 3)).toEqual(["OPEN", "SEND", "MESSAGE"]);
+    expect(frameId(second.find((o) => o.kind === "SEND"))).toBe(2);
+    expect(gapReasons(dir).filter((g) => g.includes("SUBSCRIPTION_ERROR"))).toHaveLength(1);
+    expectNoSecrets(dir);
+  });
+
+  it("W-05: a ping the socket refuses is PING_FAILED; a transport error and its close are still recorded as ERROR and CLOSE", async () => {
+    const c = contractEnv({
+      failPingOn: (n) => n === 1,
+      onCreate: (n, _t, env) => {
+        if (n === 2) {
+          env.h.sched.add(
+            () => c.contract.connections[1]!.transport.failWith("SYNTHETIC reset"),
+            30_000,
+            "harness",
+          );
+        }
+      },
+    });
+    const r = await drive(
+      c.env.h.sched,
+      runPaperSingleCandidateDiagnostic([...outArgs("ws-ping-failed"), "--live"], c.deps),
+    );
+    const dir = r.outDir!;
+    expect(verifyPaperSingleCandidateEvidence(dir).ok).toBe(true);
+    const ws = readJson(dir, "ws-observations.json");
+    expect(ws.transportsCreated).toBe(2);
+    const first = byTransport(ws, 1);
+    expect(first.filter((o) => o.kind === "PING_SENT")).toEqual([]);
+    expect(first.filter((o) => o.kind === "PING_FAILED")).toEqual([
+      expect.objectContaining({ error: SYNTHETIC_PING_FAILURE, bytes: 8 }),
+    ]);
+    const second = byTransport(ws, 2);
+    expect(second.find((o) => o.kind === "ERROR")).toMatchObject({ error: "SYNTHETIC reset" });
+    expect(second.find((o) => o.kind === "CLOSE")).toMatchObject({ code: 1006 });
+    expect(gapReasons(dir).some((g) => g.includes("SUBSCRIPTION_ERROR"))).toBe(true);
+    expect(
+      c.contract.attempts.filter((a) => a.kind === "SEND").every((a) => a.readyState === WS_OPEN),
+    ).toBe(true);
+    expectNoSecrets(dir);
+  });
+
+  it("W-06: a socket that opens after its acknowledgement deadline is retired: its late OPEN is recorded, it never sends, and the replacement subscribes once", async () => {
+    // Connection 1 opens 50 ms after its 5,000 ms acknowledgement deadline, while the replacement's
+    // 100 ms prior-anchor read is in flight; its close is ignored, so the late open still arrives (the
+    // strictest case). Connection 2 opens 50 ms after creation.
+    const c = contractEnv({
+      openDelayMs: (n) => (n === 1 ? 5_050 : 50),
+      ignoreCloseOn: (n) => n === 1,
+    });
+    const r = await drive(
+      c.env.h.sched,
+      runPaperSingleCandidateDiagnostic([...outArgs("ws-late-open"), "--live"], c.deps),
+    );
+    const dir = r.outDir!;
+    expect(verifyPaperSingleCandidateEvidence(dir).ok).toBe(true);
+    const ws = readJson(dir, "ws-observations.json");
+    expect(ws.transportsCreated).toBe(2);
+    const [conn1, conn2] = c.contract.connections;
+    const deadline = conn1!.createdAtMs + 5_000;
+    const first = byTransport(ws, 1);
+    expect(first.map((o) => [o.kind, (o.atMs as number) - deadline])).toEqual([["OPEN", 50]]);
+    expect(c.contract.attempts.filter((a) => a.connection === 1)).toEqual([]);
+    // Retired at the deadline, before connection 2 was created.
+    expect(c.contract.closeRequests[0]).toMatchObject({
+      connection: 1,
+      atMs: deadline,
+      reason: "RETIRED: SUBSCRIPTION_ACK_TIMEOUT",
+    });
+    // Connection 2 was created after the late open, so the open arrived during the anchor read.
+    expect(conn2!.createdAtMs - deadline).toBe(100);
+    const second = byTransport(ws, 2);
+    expect(kinds(second).slice(0, 3)).toEqual(["OPEN", "SEND", "MESSAGE"]);
+    expect(second.filter((o) => o.kind === "SEND")).toHaveLength(1);
+    expect(frameId(second.find((o) => o.kind === "SEND"))).toBe(1);
+    expect(gapReasons(dir).some((g) => g.includes("SUBSCRIPTION_ERROR"))).toBe(false);
+    expectNoSecrets(dir);
   });
 });
 

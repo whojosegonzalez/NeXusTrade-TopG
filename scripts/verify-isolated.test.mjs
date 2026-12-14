@@ -37,6 +37,7 @@ test("the handoff/watch suite is an explicit offline selection with env-file loa
     "src/candidate-scanner/AmmV4WatchCandidateValidation.test.ts",
     "src/scripts/fresh-amm-v4-watch-evidence.test.ts",
     "src/scripts/paper-pilot-sequence.test.ts",
+    "src/scripts/paper-single-candidate-diagnostic.test.ts",
   ]);
   assert.ok(config.test.include.every((p) => !/[*?{}[\]]/.test(p)));
   assert.equal(config.test.watch, false);

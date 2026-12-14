@@ -237,6 +237,10 @@ export const ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER = Object.freeze([
   "backend/src/scripts/cpmm-paper-evidence-handoff.ts",
   "backend/src/scripts/cpmm-paper-evidence-handoff.test.ts",
   "backend/src/scripts/cpmm-paper-evidence-handoff-sealed.test.ts",
+  // The Stage B open-contract regression tests and their synthetic transport, which keeps the ws
+  // open contract (CONNECTING until one open; send and ping throw unless OPEN). Test code only.
+  "backend/src/candidate-scanner/WsOpenContractTransport.test-support.ts",
+  "backend/src/candidate-scanner/PaperRollingCandidateFlowProvider.open-contract.test.ts",
 ]);
 
 export interface ReviewedTreeEntry {
@@ -247,19 +251,21 @@ export interface ReviewedTreeEntry {
 
 /**
  * Exact-version exceptions for the two modified endpoint files reviewed at
- * 83a320a38a00b3ac868e1472e1d07b6379acee51. Both must be ordinary files with mode 100644.
+ * 83a320a38a00b3ac868e1472e1d07b6379acee51, revised by the Stage B send-evidence change (a send or
+ * ping the socket refuses is recorded as SEND_FAILED or PING_FAILED, never as SEND or PING_SENT)
+ * and its open-contract tests. Both must be ordinary files with mode 100644.
  */
 export const REVIEWED_ENDPOINT_MODIFICATIONS: Readonly<Record<string, ReviewedTreeEntry>> =
   Object.freeze({
     "backend/src/scripts/paper-single-candidate-diagnostic.ts": Object.freeze({
       mode: "100644",
       type: "blob",
-      oid: "42435317b0817f5463fcac804847faefee35c69b",
+      oid: "7228d4953bbcf7873be3807df69f2ee82aff3c74",
     }),
     "backend/src/scripts/paper-single-candidate-diagnostic.test.ts": Object.freeze({
       mode: "100644",
       type: "blob",
-      oid: "e5cf0d3dfe1c71e1cebfea46c24ab0bd516120ab",
+      oid: "9faab0c645a75d5e8538c5832f731cec8dd453b2",
     }),
   });
 /**
@@ -313,6 +319,19 @@ export const REVIEWED_TREE_MODIFICATIONS: Readonly<Record<string, ReviewedTreeEn
       mode: "100644",
       type: "blob",
       oid: "cda4cc2a5457a307623537fc6bfe19d244b494da",
+    }),
+    // The Stage B flow provider subscribing once per connection, only on an open socket (from the
+    // coordinator's open handler, or at attach when the socket is already open), instead of also
+    // sending while CONNECTING; retiring a socket whose acknowledgement deadline passed or whose
+    // epoch ended before any replacement work (a retired socket cannot send and none of its events
+    // reach the coordinator); and treating an open or a frame at the earlier of the acknowledgement
+    // and lifetime deadlines as late, whichever callback runs first at that millisecond. Deadlines,
+    // ack timeout, reconnect limit and request ceilings are unchanged. The file stays under the runner pin; only this exact blob, as an ordinary file
+    // with mode 100644, is accepted.
+    "backend/src/candidate-scanner/PaperRollingCandidateFlowProvider.ts": Object.freeze({
+      mode: "100644",
+      type: "blob",
+      oid: "5edb8568e44d0eda474df6171c9d639ee8169411",
     }),
   });
 /** One wait at most, never longer than the window's lower bound. */

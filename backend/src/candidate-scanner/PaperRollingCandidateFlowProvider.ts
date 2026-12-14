@@ -90,6 +90,8 @@ export const PAPER_ROLLING_FLOW_FIXED_RULES = Object.freeze({
 });
 
 const PROVIDER_NAME = "SOLANA_RPC";
+/** WebSocket readyState OPEN (the `ws` and WHATWG value). */
+const WEBSOCKET_OPEN = 1;
 
 /** Requests that belong to an established subscription epoch (aborted when the epoch is lost). */
 const EPOCH_SCOPED_PURPOSES: ReadonlySet<string> = new Set([
@@ -442,6 +444,18 @@ export class PaperRollingCandidateFlowProvider implements CandidateFlowProvider 
   private notificationSeq = 0;
   private transportSeq = 0;
   private currentTransport: ISolanaKeepaliveWebSocketTransport | null = null;
+  /**
+   * The one transport whose events may reach the coordinator. Every other transport is retired: it
+   * cannot send, and its open, message, close and error events are dropped (messages still count
+   * toward the message ceilings).
+   */
+  private liveTransportId: number | null = null;
+  /**
+   * While the live transport awaits its acknowledgement: the earlier of its acknowledgement deadline and
+   * the lifetime deadline. An open or an incoming frame at or after it is late, whichever callback runs
+   * first at that millisecond. Null once the epoch is established or the transport is retired.
+   */
+  private ackBoundaryMs: number | null = null;
 
   // Gaps
   private knownGapKeys = new Set<string>();
@@ -849,6 +863,9 @@ export class PaperRollingCandidateFlowProvider implements CandidateFlowProvider 
           first = false;
           if (!(await this.openEpoch())) continue;
           await this.runEpoch();
+          // The epoch ended (lost or stopping): no event of this socket may reach the coordinator
+          // while the replacement's prior-anchor read runs.
+          this.retireTransport("EPOCH_ENDED");
         }
       }
     } catch (err) {
@@ -866,6 +883,7 @@ export class PaperRollingCandidateFlowProvider implements CandidateFlowProvider 
     this.sessionAbort?.abort();
     this.epochEstablished = false;
     this.outstandingPing = null;
+    this.retireTransport("PROVIDER_STOPPED");
     try {
       this.coordinator?.close();
     } catch {
@@ -998,16 +1016,26 @@ export class PaperRollingCandidateFlowProvider implements CandidateFlowProvider 
     const transportId = ++this.transportSeq;
     const wrapped = this.wrapTransport(inner, transportId);
     this.currentTransport = inner;
-    inner.on("pong", (data: Buffer) => this.onPong(transportId, data));
-    inner.on("ping", () => this.onControlFrame());
-    this.coordinator!.attachTransport(wrapped);
-    this.coordinator!.sendSubscriptionRequest();
-
-    // Ack wait: bounded by the ack timeout AND the absolute lifetime deadline (sleep is capped).
+    this.liveTransportId = transportId;
+    // Ack wait: bounded by the ack timeout AND the absolute lifetime deadline (sleep is capped). The
+    // same boundary guards the socket's open and incoming frames (wrapTransport, inspectMessage).
     const ackDeadline = Math.min(
       this.clock() + this.limits.subscriptionAckTimeoutMs,
       this.deadlineMs!,
     );
+    this.ackBoundaryMs = ackDeadline;
+    inner.on("pong", (data: Buffer) => this.onPong(transportId, data));
+    inner.on("ping", () => this.onControlFrame());
+    this.coordinator!.attachTransport(wrapped);
+    // One subscription per connection, sent only on an open socket. The coordinator sends it from its
+    // own `open` handler (registered by attachTransport); a socket that is already open emits no
+    // `open`, so it is subscribed here. A send before `open` would throw on a CONNECTING socket
+    // (WsWebSocketTransport) and record a spurious SUBSCRIPTION_ERROR gap. The ack wait below is
+    // unchanged: it starts now, so connecting time counts against the same ack timeout.
+    if (inner.readyState === WEBSOCKET_OPEN && !this.ackBoundaryReached()) {
+      this.coordinator!.sendSubscriptionRequest();
+    }
+
     while (
       this.coordinator!.getStatus() !== "SUBSCRIBED" &&
       this.clock() < ackDeadline &&
@@ -1017,11 +1045,15 @@ export class PaperRollingCandidateFlowProvider implements CandidateFlowProvider 
         Math.min(PAPER_ROLLING_FLOW_FIXED_RULES.ackPollMs, ackDeadline - this.clock()),
       );
     }
-    if (this.isStopping()) return false;
-    if (this.coordinator!.getStatus() !== "SUBSCRIBED") {
-      // Counts as a lost epoch; the caller decides whether a reconnect is still allowed.
+    if (this.isStopping() || this.coordinator!.getStatus() !== "SUBSCRIBED") {
+      // Not subscribed by the acknowledgement deadline (or stopping): retire the socket now, before
+      // the caller starts a replacement, so a late open cannot send and a late acknowledgement or
+      // notification cannot reach the coordinator. Counts as a lost epoch; the caller decides
+      // whether a reconnect is still allowed.
+      this.retireTransport(this.isStopping() ? "PROVIDER_STOPPED" : "SUBSCRIPTION_ACK_TIMEOUT");
       return false;
     }
+    this.ackBoundaryMs = null;
     this.currentEpoch = this.coordinator!.getConnectionEpoch();
     this.observationStartMs = this.clock();
     this.firstRefreshNotBeforeMs =
@@ -1043,6 +1075,45 @@ export class PaperRollingCandidateFlowProvider implements CandidateFlowProvider 
           : "COORDINATOR_CLOSED",
       );
     }
+  }
+
+  /**
+   * Retires the live transport: from now on it cannot send and none of its events reach the
+   * coordinator; then it is closed (best effort). Gaps are unchanged: a pending or active
+   * subscription is recorded by the coordinator when it is replaced or closed.
+   */
+  private retireTransport(reason: string): void {
+    if (this.liveTransportId === null) return;
+    this.liveTransportId = null;
+    this.ackBoundaryMs = null;
+    try {
+      this.currentTransport?.close(1000, `RETIRED: ${reason}`);
+    } catch {
+      // ignore: the socket is already retired
+    }
+  }
+
+  /**
+   * True when the live transport is still awaiting its acknowledgement and the clock has reached the
+   * earlier of the acknowledgement and lifetime deadlines. An acknowledgement accepted before the
+   * boundary (status SUBSCRIBED) is kept: the ack wait's poll at the boundary establishes the epoch.
+   */
+  private ackBoundaryReached(): boolean {
+    return (
+      this.ackBoundaryMs !== null &&
+      this.clock() >= this.ackBoundaryMs &&
+      this.coordinator?.getStatus() !== "SUBSCRIBED"
+    );
+  }
+
+  /**
+   * At the acknowledgement boundary the live transport is late whichever callback runs first: retire it
+   * before its event can reach the coordinator. Returns true when the event must be dropped.
+   */
+  private retireIfPastAckBoundary(): boolean {
+    if (!this.ackBoundaryReached()) return false;
+    this.retireTransport(this.isStopping() ? "PROVIDER_STOPPED" : "SUBSCRIPTION_ACK_TIMEOUT");
+    return true;
   }
 
   /** Withdraws every snapshot and aborts in-flight epoch work immediately. */
@@ -1455,6 +1526,7 @@ export class PaperRollingCandidateFlowProvider implements CandidateFlowProvider 
     inner: ISolanaKeepaliveWebSocketTransport,
     transportId: number,
   ): ISolanaKeepaliveWebSocketTransport {
+    const live = () => this.liveTransportId === transportId;
     const onAny = (event: string, listener: (...args: never[]) => void): void => {
       if (event === "message") {
         inner.on("message", (data: string | Buffer) => {
@@ -1464,6 +1536,9 @@ export class PaperRollingCandidateFlowProvider implements CandidateFlowProvider 
         });
       } else if (event === "close" || event === "error" || event === "open") {
         inner.on(event as "close", (...args: [number, string]) => {
+          if (!live()) return; // a retired socket's events never reach the coordinator
+          // An open at the acknowledgement boundary is late: the socket is retired and never sends.
+          if (event === "open" && this.retireIfPastAckBoundary()) return;
           (listener as (...a: [number, string]) => void)(...args);
           this.checkGaps();
         });
@@ -1472,7 +1547,12 @@ export class PaperRollingCandidateFlowProvider implements CandidateFlowProvider 
       }
     };
     const wrapped = {
-      send: (data: string) => inner.send(data),
+      send: (data: string) => {
+        if (!live() || this.ackBoundaryReached()) {
+          throw new Error("[TRANSPORT_RETIRED] Refusing to send on a retired transport");
+        }
+        return inner.send(data);
+      },
       close: (code?: number, reason?: string) => inner.close(code, reason),
       ping: (data?: Buffer, cb?: (err?: Error) => void) => inner.ping?.(data, cb),
       on: onAny as unknown as ISolanaKeepaliveWebSocketTransport["on"],
@@ -1494,7 +1574,10 @@ export class PaperRollingCandidateFlowProvider implements CandidateFlowProvider 
       this.requestStop("WS_MESSAGE_BYTE_CEILING_REACHED");
       return false;
     }
-    if (transportId !== this.transportSeq) return true; // stale transport: coordinator drops it by epoch
+    // A retired socket's frames are counted above but never inspected or delivered.
+    if (transportId !== this.liveTransportId) return false;
+    // A frame at the acknowledgement boundary (an acknowledgement included) is late: retire and drop.
+    if (this.retireIfPastAckBoundary()) return false;
     const parsed = parseJson(typeof data === "string" ? data : data.toString("utf8")) as
       | { method?: unknown; params?: { subscription?: unknown; result?: unknown } }
       | undefined;

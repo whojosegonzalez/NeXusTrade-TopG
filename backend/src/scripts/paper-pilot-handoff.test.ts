@@ -79,6 +79,15 @@ const SESSION_GUARD = "backend/src/candidate-scanner/PaperRequestSession.ts";
 const SESSION_GUARD_OID = "cda4cc2a5457a307623537fc6bfe19d244b494da";
 /** The same file at the reviewed runner (and before the guard). */
 const SESSION_RUNNER_OID = "1e3fb47384df5ae9ba066ad354cbddf4b1ac4331";
+/**
+ * The Stage B flow provider that subscribes once per connection, only on an open socket, retires an
+ * expired or ended socket before any replacement work, and treats an open or a frame at the
+ * acknowledgement boundary as late.
+ */
+const STAGE_B_FLOW = "backend/src/candidate-scanner/PaperRollingCandidateFlowProvider.ts";
+const STAGE_B_FLOW_OID = "5edb8568e44d0eda474df6171c9d639ee8169411";
+/** The same file at the reviewed runner (and before the fix): it also sent while CONNECTING. */
+const STAGE_B_FLOW_RUNNER_OID = "838019f4b0132264399319e587bd46398f35c91d";
 const PRECHECK = "data/research/prechecks/handoff";
 const PILOT = "data/research/single-candidate/pilot-01-test";
 const RUNNER_OPEN_SEC = Math.floor(MATCH_PAIR_CREATED_AT_MS / 1000);
@@ -1293,6 +1302,8 @@ describe("Watched-evidence handoff (offline integration)", () => {
       "backend/src/scripts/cpmm-paper-evidence-handoff.ts",
       "backend/src/scripts/cpmm-paper-evidence-handoff.test.ts",
       "backend/src/scripts/cpmm-paper-evidence-handoff-sealed.test.ts",
+      "backend/src/candidate-scanner/WsOpenContractTransport.test-support.ts",
+      "backend/src/candidate-scanner/PaperRollingCandidateFlowProvider.open-contract.test.ts",
     ];
     // The wrapper and its sequence core are pinned (compared with the pinned commit, clean).
     expect(PIN_PATHS).toContain("scripts/paper-pilot-sequence.ps1");
@@ -1533,11 +1544,12 @@ describe("Watched-evidence handoff (offline integration)", () => {
     const reviewedModFiles = Object.keys(REVIEWED_ENDPOINT_MODIFICATIONS);
     // The reviewed lockfile entry is present in every valid pinned tree (its own cases: H-14).
     const REVIEWED_LOCK_TREE_LINE = `100644 blob ${REVIEWED_LOCKFILE_MODIFICATIONS["pnpm-lock.yaml"]!.oid}\tpnpm-lock.yaml`;
-    // ... and so are the reviewed test-fixture entries (their own cases: H-15, H-16) and the
-    // reviewed session guard entry (its own cases: H-17).
+    // ... and so are the reviewed test-fixture entries (their own cases: H-15, H-16), the
+    // reviewed session guard entry (its own cases: H-17) and the Stage B flow entry (H-18).
     const REVIEWED_OTHER_TREE_LINES = [
       ...Object.entries(REVIEWED_TEST_FIXTURE_MODIFICATIONS),
       [SESSION_GUARD, REVIEWED_TREE_MODIFICATIONS[SESSION_GUARD]!] as const,
+      [STAGE_B_FLOW, REVIEWED_TREE_MODIFICATIONS[STAGE_B_FLOW]!] as const,
     ]
       .map(([f, e]) => `${e.mode} ${e.type} ${e.oid}\t${f}`)
       .join("\n");
@@ -1550,7 +1562,7 @@ describe("Watched-evidence handoff (offline integration)", () => {
         status: 0,
         stdout:
           "100644 blob 1111111111111111111111111111111111111111\tbackend/src/scripts/paper-single-candidate-diagnostic.ts\n" +
-          "100644 blob e5cf0d3dfe1c71e1cebfea46c24ab0bd516120ab\tbackend/src/scripts/paper-single-candidate-diagnostic.test.ts\n" +
+          "100644 blob 9faab0c645a75d5e8538c5832f731cec8dd453b2\tbackend/src/scripts/paper-single-candidate-diagnostic.test.ts\n" +
           REVIEWED_LOCK_TREE_LINE +
           "\n" +
           REVIEWED_OTHER_TREE_LINES,
@@ -1564,8 +1576,8 @@ describe("Watched-evidence handoff (offline integration)", () => {
       pinWith("M\tbackend/src/scripts/paper-single-candidate-diagnostic.ts", {
         status: 0,
         stdout:
-          "100755 blob 42435317b0817f5463fcac804847faefee35c69b\tbackend/src/scripts/paper-single-candidate-diagnostic.ts\n" +
-          "100644 blob e5cf0d3dfe1c71e1cebfea46c24ab0bd516120ab\tbackend/src/scripts/paper-single-candidate-diagnostic.test.ts\n" +
+          "100755 blob 7228d4953bbcf7873be3807df69f2ee82aff3c74\tbackend/src/scripts/paper-single-candidate-diagnostic.ts\n" +
+          "100644 blob 9faab0c645a75d5e8538c5832f731cec8dd453b2\tbackend/src/scripts/paper-single-candidate-diagnostic.test.ts\n" +
           REVIEWED_LOCK_TREE_LINE +
           "\n" +
           REVIEWED_OTHER_TREE_LINES,
@@ -1579,8 +1591,8 @@ describe("Watched-evidence handoff (offline integration)", () => {
       pinWith("M\tbackend/src/scripts/paper-single-candidate-diagnostic.ts", {
         status: 0,
         stdout:
-          "040000 tree 42435317b0817f5463fcac804847faefee35c69b\tbackend/src/scripts/paper-single-candidate-diagnostic.ts\n" +
-          "100644 blob e5cf0d3dfe1c71e1cebfea46c24ab0bd516120ab\tbackend/src/scripts/paper-single-candidate-diagnostic.test.ts\n" +
+          "040000 tree 7228d4953bbcf7873be3807df69f2ee82aff3c74\tbackend/src/scripts/paper-single-candidate-diagnostic.ts\n" +
+          "100644 blob 9faab0c645a75d5e8538c5832f731cec8dd453b2\tbackend/src/scripts/paper-single-candidate-diagnostic.test.ts\n" +
           REVIEWED_LOCK_TREE_LINE +
           "\n" +
           REVIEWED_OTHER_TREE_LINES,
@@ -1594,7 +1606,7 @@ describe("Watched-evidence handoff (offline integration)", () => {
       pinWith("D\tbackend/src/scripts/paper-single-candidate-diagnostic.ts", {
         status: 0,
         stdout:
-          "100644 blob e5cf0d3dfe1c71e1cebfea46c24ab0bd516120ab\tbackend/src/scripts/paper-single-candidate-diagnostic.test.ts\n" +
+          "100644 blob 9faab0c645a75d5e8538c5832f731cec8dd453b2\tbackend/src/scripts/paper-single-candidate-diagnostic.test.ts\n" +
           REVIEWED_LOCK_TREE_LINE +
           "\n" +
           REVIEWED_OTHER_TREE_LINES,
@@ -1621,8 +1633,8 @@ describe("Watched-evidence handoff (offline integration)", () => {
 
     // Valid two-entry result: exactly one entry for each reviewed path with matching mode, type, and oid
     const validTreeStdout =
-      "100644 blob 42435317b0817f5463fcac804847faefee35c69b\tbackend/src/scripts/paper-single-candidate-diagnostic.ts\n" +
-      "100644 blob e5cf0d3dfe1c71e1cebfea46c24ab0bd516120ab\tbackend/src/scripts/paper-single-candidate-diagnostic.test.ts\n" +
+      "100644 blob 7228d4953bbcf7873be3807df69f2ee82aff3c74\tbackend/src/scripts/paper-single-candidate-diagnostic.ts\n" +
+      "100644 blob 9faab0c645a75d5e8538c5832f731cec8dd453b2\tbackend/src/scripts/paper-single-candidate-diagnostic.test.ts\n" +
       REVIEWED_LOCK_TREE_LINE +
       "\n" +
       REVIEWED_OTHER_TREE_LINES;
@@ -1658,7 +1670,7 @@ describe("Watched-evidence handoff (offline integration)", () => {
       pinWith("M\tbackend/src/scripts/paper-single-candidate-diagnostic.ts", {
         status: 0,
         stdout:
-          "100644 blob 42435317b0817f5463fcac804847faefee35c69b\tbackend/src/scripts/paper-single-candidate-diagnostic.ts\n" +
+          "100644 blob 7228d4953bbcf7873be3807df69f2ee82aff3c74\tbackend/src/scripts/paper-single-candidate-diagnostic.ts\n" +
           validTreeStdout,
       }),
     ).toEqual(["REVIEWED_RUNNER_COMPARISON_FAILED"]);
@@ -1719,6 +1731,7 @@ describe("Watched-evidence handoff (offline integration)", () => {
       ...REVIEWED_LOCKFILE_MODIFICATIONS,
       ...REVIEWED_TEST_FIXTURE_MODIFICATIONS,
       [SESSION_GUARD]: { mode: "100644", type: "blob", oid: SESSION_GUARD_OID },
+      [STAGE_B_FLOW]: { mode: "100644", type: "blob", oid: STAGE_B_FLOW_OID },
     });
     expect(Object.keys(REVIEWED_ENDPOINT_MODIFICATIONS)).toEqual([
       "backend/src/scripts/paper-single-candidate-diagnostic.ts",
@@ -1733,10 +1746,11 @@ describe("Watched-evidence handoff (offline integration)", () => {
     const endpointLines = Object.entries(REVIEWED_ENDPOINT_MODIFICATIONS).map(
       ([f, e]) => `${e.mode} ${e.type} ${e.oid}\t${f}`,
     );
-    // The reviewed fixture entries and the reviewed session guard entry (H-15 to H-17).
+    // The reviewed fixture entries, the session guard entry and the Stage B flow entry (H-15 to H-18).
     const fixtureLines = [
       ...Object.entries(REVIEWED_TEST_FIXTURE_MODIFICATIONS),
       [SESSION_GUARD, REVIEWED_TREE_MODIFICATIONS[SESSION_GUARD]!] as const,
+      [STAGE_B_FLOW, REVIEWED_TREE_MODIFICATIONS[STAGE_B_FLOW]!] as const,
     ].map(([f, e]) => `${e.mode} ${e.type} ${e.oid}\t${f}`);
     const tree = (lockLine?: string) => ({
       status: 0,
@@ -1875,6 +1889,7 @@ describe("Watched-evidence handoff (offline integration)", () => {
       "pnpm-lock.yaml",
       ...Object.keys(REVIEWED_TEST_FIXTURE_MODIFICATIONS),
       SESSION_GUARD,
+      STAGE_B_FLOW,
     ]);
     expect(ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER).not.toContain(FIXTURE);
 
@@ -2098,6 +2113,107 @@ describe("Watched-evidence handoff (offline integration)", () => {
     expect(committed.stdout.trim()).toBe(reviewed);
     const atRunner = git(["ls-tree", REVIEWED_RUNNER_COMMIT, "--", SESSION_GUARD]);
     expect(atRunner.stdout.trim()).toBe(`100644 blob ${SESSION_RUNNER_OID}\t${SESSION_GUARD}`);
+  });
+
+  it("H-18: only the reviewed Stage B flow-provider blob is accepted; the file stays pinned and any other version refuses", () => {
+    const REFUSED = `REVIEWED_RUNNER_DEPENDENCY_CHANGED:${STAGE_B_FLOW}`;
+    // One exact-version entry in the existing reviewed-modification map; nothing else widened.
+    expect(REVIEWED_TREE_MODIFICATIONS[STAGE_B_FLOW]).toEqual({
+      mode: "100644",
+      type: "blob",
+      oid: STAGE_B_FLOW_OID,
+    });
+    expect(Object.isFrozen(REVIEWED_TREE_MODIFICATIONS[STAGE_B_FLOW])).toBe(true);
+    expect(REVIEWED_RUNNER_COMMIT).toBe("6855efb0e4ab5023e2c556030c42613a0ee86f53");
+    expect(REVIEWED_ENDPOINT_MODIFICATIONS).not.toHaveProperty(STAGE_B_FLOW);
+    expect(REVIEWED_LOCKFILE_MODIFICATIONS).not.toHaveProperty(STAGE_B_FLOW);
+    expect(REVIEWED_TEST_FIXTURE_MODIFICATIONS).not.toHaveProperty(STAGE_B_FLOW);
+    expect(STAGE_B_FLOW.startsWith(`${RUNNER_DEPENDENCY_PATHS[0]}/`)).toBe(true);
+    expect(ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER).not.toContain(STAGE_B_FLOW);
+
+    const otherLines = Object.entries(REVIEWED_TREE_MODIFICATIONS)
+      .filter(([f]) => f !== STAGE_B_FLOW)
+      .map(([f, e]) => `${e.mode} ${e.type} ${e.oid}\t${f}`);
+    const tree = (flowLine?: string) => ({
+      status: 0,
+      stdout: [...otherLines, ...(flowLine === undefined ? [] : [flowLine])].join("\n"),
+    });
+    const reviewed = `100644 blob ${STAGE_B_FLOW_OID}\t${STAGE_B_FLOW}`;
+    const changes = (...extra: string[]) =>
+      [
+        ...ALLOWED_ADDITIONS_SINCE_REVIEWED_RUNNER.map((f) => `A\t${f}`),
+        ...Object.keys(REVIEWED_TREE_MODIFICATIONS)
+          .filter((f) => f !== STAGE_B_FLOW)
+          .map((f) => `M\t${f}`),
+        ...extra,
+      ].join("\n");
+    const pinWith = (nameStatus: string, lsTree: GitAnswer) =>
+      checkPin(PINNED, fakeGit({ nameStatus: { status: 0, stdout: nameStatus }, lsTree }).git);
+
+    // The reviewed version passes.
+    expect(pinWith(changes(`M\t${STAGE_B_FLOW}`), tree(reviewed))).toEqual([]);
+    // A different version refuses: the runner's (send-before-open) blob, an arbitrary blob, a near miss.
+    for (const oid of [
+      STAGE_B_FLOW_RUNNER_OID,
+      "1".repeat(40),
+      STAGE_B_FLOW_OID.replace(/.$/, "0"),
+    ]) {
+      expect(
+        pinWith(changes(`M\t${STAGE_B_FLOW}`), tree(`100644 blob ${oid}\t${STAGE_B_FLOW}`)),
+        oid,
+      ).toEqual([REFUSED]);
+    }
+    // The runner's file unchanged (absent from the diff) refuses too.
+    expect(
+      pinWith(changes(), tree(`100644 blob ${STAGE_B_FLOW_RUNNER_OID}\t${STAGE_B_FLOW}`)),
+    ).toEqual([REFUSED]);
+    // Missing, deleted or re-added.
+    expect(pinWith(changes(`D\t${STAGE_B_FLOW}`), tree())).toEqual([REFUSED]);
+    expect(pinWith(changes(`M\t${STAGE_B_FLOW}`), tree())).toEqual([REFUSED]);
+    expect(pinWith(changes(`A\t${STAGE_B_FLOW}`), tree(reviewed))).toEqual([REFUSED]);
+    // Incorrect mode or object type with the reviewed object id.
+    for (const [mode, type] of [
+      ["100755", "blob"],
+      ["120000", "blob"],
+      ["040000", "tree"],
+      ["160000", "commit"],
+      ["100644", "tree"],
+    ]) {
+      expect(
+        pinWith(
+          changes(`M\t${STAGE_B_FLOW}`),
+          tree(`${mode} ${type} ${STAGE_B_FLOW_OID}\t${STAGE_B_FLOW}`),
+        ),
+        `${mode} ${type}`,
+      ).toEqual([REFUSED]);
+    }
+    // Duplicate entries fail the comparison.
+    expect(pinWith(changes(`M\t${STAGE_B_FLOW}`), tree(`${reviewed}\n${reviewed}`))).toEqual([
+      "REVIEWED_RUNNER_COMPARISON_FAILED",
+    ]);
+    // Its coordinator, transport, harness and existing tests still refuse when changed, and the
+    // new open-contract tests are allowed additions, never accepted modifications.
+    for (const other of [
+      "backend/src/candidate-scanner/RaydiumCandidateSubscriptionCoordinator.ts",
+      "backend/src/candidate-scanner/RaydiumTransportObservationProbe.ts",
+      "backend/src/candidate-scanner/PaperRollingCandidateFlowProvider.test.ts",
+      "backend/src/candidate-scanner/PaperRollingCandidateFlowProvider.test-support.ts",
+      "backend/src/candidate-scanner/PaperRollingCandidateFlowProvider.open-contract.test.ts",
+      "backend/src/candidate-scanner/WsOpenContractTransport.test-support.ts",
+    ]) {
+      expect(pinWith(changes(`M\t${STAGE_B_FLOW}`, `M\t${other}`), tree(reviewed)), other).toEqual([
+        `REVIEWED_RUNNER_DEPENDENCY_CHANGED:${other}`,
+      ]);
+    }
+
+    // Read-only git on this repository: the checked-out file is the reviewed blob (hash-object
+    // without -w writes nothing), and the reviewed runner holds the send-before-open blob.
+    const git = defaultGit(fileURLToPath(new URL("../../../", import.meta.url)));
+    const current = git(["hash-object", "--", STAGE_B_FLOW]);
+    expect(current.status).toBe(0);
+    expect(current.stdout.trim()).toBe(STAGE_B_FLOW_OID);
+    const atRunner = git(["ls-tree", REVIEWED_RUNNER_COMMIT, "--", STAGE_B_FLOW]);
+    expect(atRunner.stdout.trim()).toBe(`100644 blob ${STAGE_B_FLOW_RUNNER_OID}\t${STAGE_B_FLOW}`);
   });
 
   it("H-13: the handoff CLI routes explicit precheck or watch inputs, refuses conflicts, and exits with its decision's code", async () => {
