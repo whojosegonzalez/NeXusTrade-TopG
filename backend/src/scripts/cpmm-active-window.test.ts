@@ -11,6 +11,7 @@
  * driver are ported from the accepted `cpmm-active-window-composition.test.ts` (accepted through
  * 56120d3); that file is unchanged.
  */
+import { createHook } from "node:async_hooks";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -138,8 +139,31 @@ const OBSERVATION_MS = PROPOSED_ACTIVE_WINDOW_COMPOSITION_PROFILE_V1.owner.obser
 const CLI_PATH = fileURLToPath(new URL("./cpmm-active-window.ts", import.meta.url));
 const BACKEND_DIR = path.resolve(path.dirname(CLI_PATH), "..", "..");
 
+/**
+ * Libuv threadpool work the code under test awaits (the WebCrypto digest behind
+ * `PublicKey.findProgramAddress` in the composition's `beforeObservation`, and async fs if any
+ * appears) completes in real time, not within a fixed number of event-loop turns. The virtual
+ * clock must not move while any is outstanding (the composition harness's rule since b8ba8f9).
+ */
+const outstandingRealWork = new Set<number>();
+const REAL_WORK_TYPES = new Set(["HASHREQUEST", "FSREQCALLBACK", "FSREQPROMISE"]);
+createHook({
+  init(id, type) {
+    if (REAL_WORK_TYPES.has(type)) outstandingRealWork.add(id);
+  },
+  before(id) {
+    outstandingRealWork.delete(id);
+  },
+  destroy(id) {
+    outstandingRealWork.delete(id);
+  },
+}).enable();
 const flush = async (rounds = 8) => {
-  for (let i = 0; i < rounds; i++) await new Promise((r) => setImmediate(r));
+  for (;;) {
+    for (let i = 0; i < rounds; i++) await new Promise((r) => setImmediate(r));
+    if (outstandingRealWork.size === 0) return;
+    while (outstandingRealWork.size > 0) await new Promise((r) => setImmediate(r));
+  }
 };
 const TMP = mkdtempSync(path.join(tmpdir(), "cpmm-active-window-cli-test-"));
 afterAll(() => {
@@ -869,6 +893,24 @@ function alteredResultArgs(
   args[1] = path.relative(h.root, copy);
   return args;
 }
+
+describe("Harness: threadpool work holds the virtual clock", () => {
+  it("a WebCrypto digest is tracked as soon as it starts and has settled when flush() returns", async () => {
+    // If Node renames the async resource type, the digest goes untracked and this fails, instead
+    // of the clock silently running ahead of it again.
+    const before = new Set(outstandingRealWork);
+    let settled = false;
+    const digest = globalThis.crypto.subtle.digest("SHA-256", new Uint8Array(32)).then((bytes) => {
+      settled = true;
+      return bytes;
+    });
+    expect([...outstandingRealWork].filter((id) => !before.has(id))).toHaveLength(1);
+    await flush();
+    expect(settled).toBe(true);
+    expect(outstandingRealWork.size).toBe(0);
+    expect((await digest).byteLength).toBe(32);
+  });
+});
 
 describe("AW03 scoped semantics (real CLI, synthetic transports)", () => {
   const lateFailure: Arrival = { n: 4, at: E_REL + 25_000, late: true, kind: "failed" };
