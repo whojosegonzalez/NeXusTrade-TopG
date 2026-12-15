@@ -57,6 +57,7 @@ import {
   DEFAULT_WATCH_VALIDATION_LIMITS,
   PROVISIONAL_TARGET_DISCLAIMER,
   REVIEWED_WATCH_POLICY,
+  computeWatchMarketDispatchWindow,
   computeWatchValidationDeadline,
   evaluateWatchCandidateEvidence,
   resolveWatchValidationLimits,
@@ -67,6 +68,7 @@ import {
   WATCH_RUN_POLICY_15M,
   WATCH_RUN_POLICY_4H,
   WATCH_RUN_POLICY_4H_R1,
+  WATCH_RUN_POLICY_4H_R1_M210,
   type ReviewedWatchRunPolicy,
   type WatchCandidateOutcome,
   type WatchCandidateTarget,
@@ -246,11 +248,37 @@ export const WATCH_PLAN_POLICY_4H_R1 = Object.freeze({
   validation: WATCH_PLAN_POLICY_4H.validation,
 });
 
+/**
+ * The one-reconnect four-hour plan policy with the delayed market check
+ * (AMM_V4_WATCH_4H_R1_M210_V1): the one-reconnect watch unchanged; the transaction read at once,
+ * and the one market read scheduled at receipt + 210 s within a 225 s validation window.
+ */
+export const WATCH_PLAN_POLICY_4H_R1_M210 = Object.freeze({
+  id: WATCH_RUN_POLICY_4H_R1_M210.id,
+  webSocket: WATCH_PLAN_POLICY_4H_R1.webSocket,
+  validation: Object.freeze({
+    transactionRetrievals: 1,
+    marketRequests: 1,
+    signaturePages: 0,
+    limits: WATCH_RUN_POLICY_4H_R1_M210.validationLimits,
+    marketDispatch: Object.freeze({
+      transaction: "immediately after settled cleanup",
+      market: "one request, only for a qualifying initialization",
+      notBefore: "notification receipt + 210 s (inclusive)",
+      dispatchDelayAfterReceiptMs: WATCH_RUN_POLICY_4H_R1_M210.marketDispatchDelayMs,
+      cutoff: "effective validation deadline - 10 s request timeout (exclusive)",
+    }),
+    deadline: "min(notification receipt + 225 s, watch start + 14,625 s)",
+    overallSessionDeadlineMs: WATCH_RUN_POLICY_4H_R1_M210.overallSessionDeadlineMs,
+  }),
+});
+
 /** Every reviewed run policy's plan policy, by policy id (exhaustive by type). */
 const WATCH_PLAN_POLICIES: Readonly<Record<ReviewedWatchRunPolicy["id"], unknown>> = Object.freeze({
   AMM_V4_WATCH_15M_V1: WATCH_PLAN_POLICY_15M,
   AMM_V4_WATCH_4H_V1: WATCH_PLAN_POLICY_4H,
   AMM_V4_WATCH_4H_R1_V1: WATCH_PLAN_POLICY_4H_R1,
+  AMM_V4_WATCH_4H_R1_M210_V1: WATCH_PLAN_POLICY_4H_R1_M210,
 });
 
 /**
@@ -863,7 +891,7 @@ function checkSealInputs(input: SealWatchEvidenceInput): readonly PrecheckExchan
     throw new Error("[SEAL_INPUT_INVALID] PLAN_POLICY_MISMATCH");
   }
   try {
-    resolveWatchValidationLimits(ctx.limits);
+    resolveWatchValidationLimits(ctx.limits, runPolicy.validationLimits);
     if (v?.discovery) {
       const recomputed = computeWatchValidationDeadline(v.discovery, ctx);
       if (recomputed !== v.validationDeadlineAtMs) {
@@ -992,13 +1020,15 @@ export function sealWatchEvidence(input: SealWatchEvidenceInput): SealWatchEvide
     const planContent = add(WATCH_EVIDENCE_FILES.plan, input.plan, "EVIDENCE");
     const planDigestSha256 = sha256(planContent);
 
-    // Policy and deadline context. The bound policy is recorded exactly as reviewed.
-    const resolvedLimits = resolveWatchValidationLimits(ctx.limits);
+    // Policy and deadline context. The bound policy is recorded exactly as reviewed, and the
+    // limits are resolved against that policy's reviewed validation limits.
     // (checkSealInputs refused anything but a reviewed policy.)
-    const boundPolicy =
+    const runPolicy =
       ctx.watchPolicy === undefined
-        ? REVIEWED_WATCH_POLICY
-        : (reviewedWatchRunPolicyForRecord(ctx.watchPolicy) as ReviewedWatchRunPolicy).sealed;
+        ? WATCH_RUN_POLICY_15M
+        : (reviewedWatchRunPolicyForRecord(ctx.watchPolicy) as ReviewedWatchRunPolicy);
+    const resolvedLimits = resolveWatchValidationLimits(ctx.limits, runPolicy.validationLimits);
+    const boundPolicy = ctx.watchPolicy === undefined ? REVIEWED_WATCH_POLICY : runPolicy.sealed;
     add(
       WATCH_EVIDENCE_FILES.context,
       {
@@ -1009,7 +1039,7 @@ export function sealWatchEvidence(input: SealWatchEvidenceInput): SealWatchEvide
         },
         resolvedLimits,
         reviewedWatchPolicy: boundPolicy,
-        defaultValidationLimits: DEFAULT_WATCH_VALIDATION_LIMITS,
+        defaultValidationLimits: runPolicy.validationLimits,
         recordedValidationDeadlineAtMs: v?.validationDeadlineAtMs ?? null,
         recomputedValidationDeadlineAtMs: v?.discovery
           ? computeWatchValidationDeadline(v.discovery, ctx)
@@ -1684,8 +1714,16 @@ export function verifyWatchEvidence(outDir: string): WatchEvidenceVerification {
     problems.push("SELECTION_DIFFERS_FROM_VALIDATION");
   }
 
+  // The run's own policy: its sealed record must be exactly one reviewed policy (the original
+  // record selects the 15-minute policy), recorded identically with the observations; the plan
+  // states that policy in full (four-hour evidence must state it); and the watch history keeps its
+  // ceiling, keepalive timing and limits whatever the outcome, so a quiet or disconnected run is
+  // judged before it can be reported as not eligible. The recorded reviewed validation limits are
+  // exactly that policy's (the defaults for every policy but the delayed-market one).
+  const boundPolicy = reviewedWatchRunPolicyForRecord(pick(contextDoc, "reviewedWatchPolicy"));
   // Policy context: limits resolved independently by the reviewed resolver from the supplied
-  // context (the recorded `resolvedLimits` are only compared, never trusted).
+  // context, capped by the bound policy's reviewed limits (the recorded `resolvedLimits` are only
+  // compared, never trusted).
   const supplied = pick(contextDoc, "suppliedContext");
   const suppliedLimits = pick(supplied, "limits");
   const suppliedDeadline = pick(supplied, "overallDeadlineAtMs");
@@ -1703,6 +1741,7 @@ export function verifyWatchEvidence(outDir: string): WatchEvidenceVerification {
         isRecord(suppliedLimits)
           ? (suppliedLimits as Partial<WatchCandidateValidationLimits>)
           : undefined,
+        boundPolicy?.validationLimits ?? DEFAULT_WATCH_VALIDATION_LIMITS,
       );
     } catch {
       problems.push("CONTEXT_LIMITS_INVALID");
@@ -1711,16 +1750,10 @@ export function verifyWatchEvidence(outDir: string): WatchEvidenceVerification {
   if (limits !== null && canonical(pick(contextDoc, "resolvedLimits")) !== canonical(limits)) {
     problems.push("CONTEXT_RESOLVED_LIMITS_MISMATCH");
   }
-  // The run's own policy: its sealed record must be exactly one reviewed policy (the original
-  // record selects the 15-minute policy), recorded identically with the observations; the plan
-  // states that policy in full (four-hour evidence must state it); and the watch history keeps its
-  // ceiling, keepalive timing and limits whatever the outcome, so a quiet or disconnected run is
-  // judged before it can be reported as not eligible.
-  const boundPolicy = reviewedWatchRunPolicyForRecord(pick(contextDoc, "reviewedWatchPolicy"));
   if (
     boundPolicy === null ||
     canonical(pick(contextDoc, "defaultValidationLimits")) !==
-      canonical(DEFAULT_WATCH_VALIDATION_LIMITS)
+      canonical(boundPolicy.validationLimits)
   ) {
     problems.push("CONTEXT_POLICY_MISMATCH");
   }
@@ -1897,6 +1930,18 @@ export function verifyWatchEvidence(outDir: string): WatchEvidenceVerification {
   }
   if (problems.length > 0) return integrityFailure();
 
+  // The delayed-market policy's dispatch window, checked on every recorded market exchange from
+  // the sealed watch metadata and policy context, independently of the recorded outcome and of
+  // its re-derivation: no acquisition outcome (an operator cancellation after the dispatch
+  // included) can hide an out-of-window request. A violation fails integrity, but the recorded
+  // outcome, terminal cause and re-derivation are still reported (the cancellation is preserved).
+  const marketWindowProblems = marketDispatchWindowViolations(
+    boundPolicy,
+    watchResult,
+    contextDoc,
+    exchanges,
+  );
+
   // Completeness: could this sealed evidence support a selected target at all?
   const reasons: string[] = [];
   if (code !== "COMPLETED") reasons.push(`TERMINAL_CAUSE:${code}`);
@@ -1911,6 +1956,7 @@ export function verifyWatchEvidence(outDir: string): WatchEvidenceVerification {
   for (const f of redactedFrames ?? []) reasons.push(`FRAME_REDACTED:${String(f)}`);
   for (const p of literalDerivation) reasons.push(`LITERAL_REDACTION:${p}`);
   if (recordedOutcome !== "TARGET_SELECTED") reasons.push(`OUTCOME:${recordedOutcome ?? "NONE"}`);
+  reasons.push(...marketWindowProblems);
   const completeness = { sufficientForSelection: reasons.length === 0, reasons };
 
   // Re-derivation with the reviewed functions on the sealed evidence and policy context. Which
@@ -1938,12 +1984,13 @@ export function verifyWatchEvidence(outDir: string): WatchEvidenceVerification {
       ),
     },
   });
-  const verified = rederivation.status !== "MISMATCH";
+  const integrityOk = marketWindowProblems.length === 0;
+  const verified = integrityOk && rederivation.status !== "MISMATCH";
   const selectionConfirmed =
     verified && completeness.sufficientForSelection && rederivation.status === "REPRODUCED";
   return {
     outDir,
-    integrity: { ok: true, problems: [] },
+    integrity: { ok: integrityOk, problems: [...marketWindowProblems] },
     completeness,
     rederivation,
     terminalCause,
@@ -1959,6 +2006,76 @@ export function verifyWatchEvidence(outDir: string): WatchEvidenceVerification {
         : null,
     manifestSha256,
   };
+}
+
+/**
+ * Delayed-market policy only: each recorded DexScreener exchange must carry a dispatch timestamp
+ * that is a nonnegative safe integer, and must have been dispatched inside the policy window
+ * (notification receipt + delay, inclusive, to the effective deadline minus the request timeout,
+ * exclusive). The receipt and watch start come from the sealed watch metadata (the notification's
+ * receipt must equal the last application frame's timestamp); the deadline from the sealed policy
+ * context. Returns integrity problems: `MARKET_DISPATCH_TIMESTAMP_INVALID:<seq>` (missing,
+ * nonnumeric, fractional, negative or unsafe; never compared with the window),
+ * `MARKET_DISPATCH_OUTSIDE_POLICY:<seq>:BEFORE_SCHEDULED_DISPATCH`,
+ * `MARKET_DISPATCH_OUTSIDE_POLICY:<seq>:AT_OR_AFTER_DISPATCH_CUTOFF` or
+ * `MARKET_DISPATCH_OUTSIDE_POLICY:WINDOW_UNDETERMINED`; empty for every other policy and for a run
+ * with no market exchange.
+ */
+function marketDispatchWindowViolations(
+  boundPolicy: ReviewedWatchRunPolicy,
+  watchResult: unknown,
+  contextDoc: unknown,
+  exchanges: readonly PrecheckExchange[],
+): string[] {
+  if (boundPolicy.marketDispatchDelayMs === null) return [];
+  const market = exchanges.filter((e) => e.lane === "DEXSCREENER");
+  if (market.length === 0) return [];
+  // The recorded timestamp must be a valid time before it is compared with anything.
+  const timestampProblems = market
+    .filter((e) => !isSafeInt(e.dispatchedAtMs))
+    .map((e) => `MARKET_DISPATCH_TIMESTAMP_INVALID:${String(e.seq)}`);
+  const timed = market.filter((e) => isSafeInt(e.dispatchedAtMs));
+  const undetermined = [...timestampProblems, "MARKET_DISPATCH_OUTSIDE_POLICY:WINDOW_UNDETERMINED"];
+  const receivedAtMs = pick(pick(watchResult, "notification"), "receivedAtMs");
+  const obs = pick(watchResult, "observations");
+  const startedAtMs = pick(obs, "startedAtMs");
+  const frames = pick(obs, "applicationFrames");
+  const lastFrameAtMs = Array.isArray(frames)
+    ? pick(frames[frames.length - 1], "timestampMs")
+    : undefined;
+  if (!isSafeInt(receivedAtMs) || !isSafeInt(startedAtMs) || lastFrameAtMs !== receivedAtMs) {
+    return undetermined;
+  }
+  const supplied = pick(contextDoc, "suppliedContext");
+  const deadlineAt = pick(supplied, "overallDeadlineAtMs");
+  const limits = pick(supplied, "limits");
+  let window;
+  try {
+    window = computeWatchMarketDispatchWindow(
+      {
+        notificationReceivedAtMs: receivedAtMs,
+        watchStartedAtMs: startedAtMs,
+      } as WatchedDiscoveryEvidence,
+      {
+        ...(typeof deadlineAt === "number" ? { overallDeadlineAtMs: deadlineAt } : {}),
+        ...(isRecord(limits) ? { limits: limits as WatchEvidenceContext["limits"] } : {}),
+        watchPolicy: boundPolicy.sealed,
+      },
+    );
+  } catch {
+    return undetermined;
+  }
+  if (window === null) return undetermined;
+  return [
+    ...timestampProblems,
+    ...timed.flatMap((e) =>
+      e.dispatchedAtMs < window.notBeforeAtMs
+        ? [`MARKET_DISPATCH_OUTSIDE_POLICY:${e.seq}:BEFORE_SCHEDULED_DISPATCH`]
+        : e.dispatchedAtMs >= window.cutoffAtMs
+          ? [`MARKET_DISPATCH_OUTSIDE_POLICY:${e.seq}:AT_OR_AFTER_DISPATCH_CUTOFF`]
+          : [],
+    ),
+  ];
 }
 
 function deepFreeze<T>(value: T): T {

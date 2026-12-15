@@ -93,6 +93,16 @@ export interface ReviewedWatchReconnectPolicy {
 }
 
 /**
+ * The market-check schedule part of a sealed record (only the delayed-market policy has one): the
+ * one market request is dispatched no earlier than receipt + `dispatchDelayAfterReceiptMs` and
+ * strictly before the effective validation deadline minus the request timeout.
+ */
+export interface ReviewedWatchMarketCheckPolicy {
+  readonly dispatchDelayAfterReceiptMs: number;
+  readonly validationWindowMs: number;
+}
+
+/**
  * The collector limits a retained history is judged by. Every sealed run records the policy it was
  * bound to as `reviewedWatchPolicy`; only the reviewed policies below are accepted.
  */
@@ -103,8 +113,10 @@ export interface ReviewedWatchPolicy {
   readonly ackTimeoutMs: number;
   readonly maxIncomingMessages: number;
   readonly maxPayloadBytes: number;
-  /** Present only in the one-reconnect policy's record. */
+  /** Present only in the one-reconnect policies' records. */
   readonly reconnect?: ReviewedWatchReconnectPolicy | undefined;
+  /** Present only in the delayed-market policy's record. */
+  readonly marketCheck?: ReviewedWatchMarketCheckPolicy | undefined;
 }
 
 /**
@@ -144,6 +156,29 @@ export const FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY = Object.freeze({
     trigger: "PEER_CLOSE_AFTER_ACK" as const,
     delayMs: FOUR_HOUR_RECONNECT_WATCH_LIMITS.reconnectDelayMs as number,
     secondRequestId: 2,
+  }),
+});
+
+/** The delayed-market policy: the one market request no earlier than receipt + 210 s. */
+export const DELAYED_MARKET_DISPATCH_AFTER_RECEIPT_MS = 210_000;
+/** The delayed-market policy's validation window: receipt + 225 s. */
+export const DELAYED_MARKET_VALIDATION_WINDOW_MS = 225_000;
+
+/**
+ * The reviewed one-reconnect four-hour policy with the delayed market check
+ * (AMM_V4_WATCH_4H_R1_M210_V1): the one-reconnect record (same collector limits and reconnect
+ * rule) plus its market-check schedule, so it can never be mistaken for any earlier record.
+ */
+export const FOUR_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY = Object.freeze({
+  policyId: "AMM_V4_WATCH_4H_R1_M210_V1" as const,
+  watchCeilingMs: FOUR_HOUR_RECONNECT_WATCH_LIMITS.watchCeilingMs,
+  ackTimeoutMs: FOUR_HOUR_RECONNECT_WATCH_LIMITS.ackTimeoutMs,
+  maxIncomingMessages: FOUR_HOUR_RECONNECT_WATCH_LIMITS.maxIncomingMessages,
+  maxPayloadBytes: FOUR_HOUR_RECONNECT_WATCH_LIMITS.maxPayloadBytes,
+  reconnect: FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY.reconnect,
+  marketCheck: Object.freeze({
+    dispatchDelayAfterReceiptMs: DELAYED_MARKET_DISPATCH_AFTER_RECEIPT_MS,
+    validationWindowMs: DELAYED_MARKET_VALIDATION_WINDOW_MS,
   }),
 });
 
@@ -273,17 +308,42 @@ export const DEFAULT_WATCH_VALIDATION_LIMITS: WatchCandidateValidationLimits = O
 export const OVERALL_SESSION_DEADLINE_MS =
   REVIEWED_WATCH_POLICY.watchCeilingMs + DEFAULT_WATCH_VALIDATION_LIMITS.validationWindowMs;
 
+/**
+ * The delayed-market policy's reviewed validation limits: the defaults with a 225 s window. The
+ * request ceiling (2), timeout (10 s), pacing and response ceilings are unchanged.
+ */
+export const DELAYED_MARKET_WATCH_VALIDATION_LIMITS: WatchCandidateValidationLimits = Object.freeze(
+  {
+    ...DEFAULT_WATCH_VALIDATION_LIMITS,
+    validationWindowMs: DELAYED_MARKET_VALIDATION_WINDOW_MS,
+  },
+);
+
 /** A reviewed watch run policy: what is sealed, what the collector runs with, and the backstop. */
 export interface ReviewedWatchRunPolicy {
   /** Operator-facing name (the watch CLI's `--policy`). */
-  readonly name: "15m" | "4h" | "4h-r1";
-  readonly id: "AMM_V4_WATCH_15M_V1" | "AMM_V4_WATCH_4H_V1" | "AMM_V4_WATCH_4H_R1_V1";
+  readonly name: "15m" | "4h" | "4h-r1" | "4h-r1-m210";
+  readonly id:
+    | "AMM_V4_WATCH_15M_V1"
+    | "AMM_V4_WATCH_4H_V1"
+    | "AMM_V4_WATCH_4H_R1_V1"
+    | "AMM_V4_WATCH_4H_R1_M210_V1";
   /** Exactly the record sealed as `reviewedWatchPolicy` (and the one a history is judged by). */
   readonly sealed: ReviewedWatchPolicy;
   /** Exactly the limits the collector runs with (also stated in the run plan). */
   readonly collectorLimits: BoundedAmmV4CreationWatchLimits;
   /** The validation backstop after watch start: the watch ceiling plus the validation window. */
   readonly overallSessionDeadlineMs: number;
+  /**
+   * The reviewed validation limits; overrides may only tighten them. The defaults for every policy
+   * except the delayed-market one.
+   */
+  readonly validationLimits: WatchCandidateValidationLimits;
+  /**
+   * Delay after the notification receipt before the one market request may be dispatched; null
+   * for the policies that dispatch it as soon as the transaction qualifies.
+   */
+  readonly marketDispatchDelayMs: number | null;
 }
 
 /** The original 15-minute policy: unchanged limits, sealed record and 930 s backstop. */
@@ -293,6 +353,8 @@ export const WATCH_RUN_POLICY_15M: ReviewedWatchRunPolicy = Object.freeze({
   sealed: REVIEWED_WATCH_POLICY,
   collectorLimits: DEFAULT_CREATION_WATCH_LIMITS,
   overallSessionDeadlineMs: OVERALL_SESSION_DEADLINE_MS,
+  validationLimits: DEFAULT_WATCH_VALIDATION_LIMITS,
+  marketDispatchDelayMs: null,
 });
 
 /** The four-hour policy: 14,400 s watch, 720 pings, 2,048 control frames, 14,430 s backstop. */
@@ -304,6 +366,8 @@ export const WATCH_RUN_POLICY_4H: ReviewedWatchRunPolicy = Object.freeze({
   overallSessionDeadlineMs:
     FOUR_HOUR_REVIEWED_WATCH_POLICY.watchCeilingMs +
     DEFAULT_WATCH_VALIDATION_LIMITS.validationWindowMs,
+  validationLimits: DEFAULT_WATCH_VALIDATION_LIMITS,
+  marketDispatchDelayMs: null,
 });
 
 /**
@@ -319,16 +383,37 @@ export const WATCH_RUN_POLICY_4H_R1: ReviewedWatchRunPolicy = Object.freeze({
   overallSessionDeadlineMs:
     FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY.watchCeilingMs +
     DEFAULT_WATCH_VALIDATION_LIMITS.validationWindowMs,
+  validationLimits: DEFAULT_WATCH_VALIDATION_LIMITS,
+  marketDispatchDelayMs: null,
+});
+
+/**
+ * The one-reconnect four-hour policy with the delayed market check: the same collector limits,
+ * reconnect rule and two validation requests; the transaction is read at once, and the market
+ * request no earlier than receipt + 210 s and strictly before the effective validation deadline
+ * minus the 10 s request timeout. Window receipt + 225 s; backstop watch start + 14,625 s.
+ */
+export const WATCH_RUN_POLICY_4H_R1_M210: ReviewedWatchRunPolicy = Object.freeze({
+  name: "4h-r1-m210",
+  id: "AMM_V4_WATCH_4H_R1_M210_V1",
+  sealed: FOUR_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
+  collectorLimits: FOUR_HOUR_RECONNECT_WATCH_LIMITS,
+  overallSessionDeadlineMs:
+    FOUR_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY.watchCeilingMs +
+    DELAYED_MARKET_VALIDATION_WINDOW_MS,
+  validationLimits: DELAYED_MARKET_WATCH_VALIDATION_LIMITS,
+  marketDispatchDelayMs: DELAYED_MARKET_DISPATCH_AFTER_RECEIPT_MS,
 });
 
 /**
  * The closed set of reviewed policies; nothing else is accepted for acquisition or evidence. The
- * two earlier entries are unchanged.
+ * three earlier entries are unchanged.
  */
 export const REVIEWED_WATCH_RUN_POLICIES: readonly ReviewedWatchRunPolicy[] = Object.freeze([
   WATCH_RUN_POLICY_15M,
   WATCH_RUN_POLICY_4H,
   WATCH_RUN_POLICY_4H_R1,
+  WATCH_RUN_POLICY_4H_R1_M210,
 ]);
 
 /** Key-sorted JSON, so records compare by content and not by key order. */
@@ -354,7 +439,9 @@ export function reviewedWatchRunPolicyForRecord(record: unknown): ReviewedWatchR
 }
 
 /** The reviewed policy for a supplied record (default: the original 15-minute policy). */
-function reviewedRunPolicyOrThrow(record: ReviewedWatchPolicy | undefined): ReviewedWatchRunPolicy {
+export function reviewedRunPolicyOrThrow(
+  record: ReviewedWatchPolicy | undefined,
+): ReviewedWatchRunPolicy {
   if (record === undefined) return WATCH_RUN_POLICY_15M;
   const p = reviewedWatchRunPolicyForRecord(record);
   if (p === null) {
@@ -404,6 +491,13 @@ export interface WatchEvidenceContext {
 
 /** Stop and refusal reason when the immutable absolute validation deadline is reached. */
 const DEADLINE_STOP = "VALIDATION_DEADLINE_EXPIRED";
+/**
+ * Refusal reason if the scheduled market wait ends before its time (a timer firing early against
+ * the clock more often than the re-arm limit): the request is never sent early.
+ */
+const MARKET_DISPATCH_BEFORE_SCHEDULE = "MARKET_DISPATCH_BEFORE_SCHEDULE";
+/** How many times the scheduled market wait is re-armed when a timer fires early. */
+const SCHEDULE_REARM_LIMIT = 5;
 
 const sha256 = (s: string | Buffer): string => createHash("sha256").update(s).digest("hex");
 
@@ -415,13 +509,15 @@ const isSafeTime = (v: unknown): v is number =>
 
 /**
  * Resolves validation limits. Overrides may only tighten: the validation window, attempts,
- * timeout and response ceilings are capped at the reviewed defaults and pacing never drops below
- * them. Invalid values are refused before any I/O.
+ * timeout and response ceilings are capped at the reviewed limits (`reviewed`, default: the
+ * defaults every policy but the delayed-market one uses) and pacing never drops below them.
+ * Invalid values are refused before any I/O.
  */
 export function resolveWatchValidationLimits(
   overrides?: Partial<WatchCandidateValidationLimits>,
+  reviewed: WatchCandidateValidationLimits = DEFAULT_WATCH_VALIDATION_LIMITS,
 ): WatchCandidateValidationLimits {
-  const d = DEFAULT_WATCH_VALIDATION_LIMITS;
+  const d = reviewed;
   const pick = (key: keyof Omit<WatchCandidateValidationLimits, "overallDeadlineAtMs">): number => {
     const v = overrides?.[key];
     if (v === undefined) return d[key];
@@ -446,16 +542,24 @@ export function resolveWatchValidationLimits(
   });
 }
 
+/** The validation limits of a context: its overrides, capped by its bound policy's limits. */
+export function resolveWatchContextLimits(
+  context: WatchEvidenceContext = {},
+): WatchCandidateValidationLimits {
+  const policy = reviewedRunPolicyOrThrow(context.watchPolicy);
+  return resolveWatchValidationLimits(context.limits, policy.validationLimits);
+}
+
 /**
  * The validation deadline from verified evidence and the strictest applicable limit:
  * min(receipt + window, watch start + the policy backstop (930 s; 14,430 s for the four-hour
- * policy), limits' deadline, caller deadline).
+ * policies; 14,625 s for the delayed-market policy), limits' deadline, caller deadline).
  */
 export function computeWatchValidationDeadline(
   discovery: WatchedDiscoveryEvidence,
   context: WatchEvidenceContext = {},
 ): number {
-  const limits = resolveWatchValidationLimits(context.limits);
+  const limits = resolveWatchContextLimits(context);
   const policy = reviewedRunPolicyOrThrow(context.watchPolicy);
   if (context.overallDeadlineAtMs !== undefined && !isSafeTime(context.overallDeadlineAtMs)) {
     throw new Error("[WATCH_VALIDATION_CONFIG_INVALID] overallDeadlineAtMs must be a safe time");
@@ -467,6 +571,47 @@ export function computeWatchValidationDeadline(
   if (limits.overallDeadlineAtMs !== undefined) candidates.push(limits.overallDeadlineAtMs);
   if (context.overallDeadlineAtMs !== undefined) candidates.push(context.overallDeadlineAtMs);
   return Math.min(...candidates);
+}
+
+/** The scheduled market dispatch of a delayed-market run. */
+export interface WatchMarketDispatchWindow {
+  /** The earliest dispatch time: notification receipt + the policy's delay (inclusive). */
+  readonly notBeforeAtMs: number;
+  /**
+   * The exclusive dispatch cutoff: the effective validation deadline minus the request timeout, so
+   * a request dispatched before it always completes or times out by the deadline.
+   */
+  readonly cutoffAtMs: number;
+  readonly validationDeadlineAtMs: number;
+  /** False when the cutoff is not after the earliest dispatch time: no market request may go. */
+  readonly open: boolean;
+}
+
+/** Refusal reason when the market dispatch cutoff is reached before the request is admitted. */
+export const MARKET_DISPATCH_CUTOFF_REACHED = "MARKET_DISPATCH_CUTOFF_REACHED";
+/** Reason when the effective deadline leaves no time between the schedule and the cutoff. */
+export const MARKET_DISPATCH_WINDOW_EMPTY = "MARKET_DISPATCH_WINDOW_EMPTY";
+
+/**
+ * The market dispatch window of the bound policy, or null when the policy dispatches the market
+ * request as soon as the transaction qualifies (every policy but the delayed-market one).
+ */
+export function computeWatchMarketDispatchWindow(
+  discovery: WatchedDiscoveryEvidence,
+  context: WatchEvidenceContext = {},
+): WatchMarketDispatchWindow | null {
+  const policy = reviewedRunPolicyOrThrow(context.watchPolicy);
+  if (policy.marketDispatchDelayMs === null) return null;
+  const limits = resolveWatchContextLimits(context);
+  const validationDeadlineAtMs = computeWatchValidationDeadline(discovery, context);
+  const notBeforeAtMs = discovery.notificationReceivedAtMs + policy.marketDispatchDelayMs;
+  const cutoffAtMs = validationDeadlineAtMs - limits.requestTimeoutMs;
+  return Object.freeze({
+    notBeforeAtMs,
+    cutoffAtMs,
+    validationDeadlineAtMs,
+    open: cutoffAtMs > notBeforeAtMs,
+  });
 }
 
 type PostAckClass =
@@ -2157,6 +2302,7 @@ function exchangePolicyViolation(
   validationDeadlineAtMs: number,
   maxHttpAttempts: number,
   requestTimeoutMs: number,
+  marketWindow: WatchMarketDispatchWindow | null,
 ): string | null {
   if (exchanges.length > maxHttpAttempts) return "REQUEST_BOUND_EXCEEDED";
   for (const [i, ex] of exchanges.entries()) {
@@ -2207,6 +2353,16 @@ function exchangePolicyViolation(
     if (market.dispatchedAtMs < (tx?.completedAtMs ?? Number.POSITIVE_INFINITY)) {
       return "MARKET_REQUEST_BEFORE_TRANSACTION_COMPLETED";
     }
+    // Delayed-market policy only: dispatched at or after the scheduled time and strictly before
+    // the cutoff (deadline minus request timeout); an empty window admits no market request.
+    if (marketWindow !== null) {
+      if (market.dispatchedAtMs < marketWindow.notBeforeAtMs) {
+        return "MARKET_REQUEST_BEFORE_SCHEDULED_DISPATCH";
+      }
+      if (market.dispatchedAtMs >= marketWindow.cutoffAtMs) {
+        return "MARKET_REQUEST_AT_OR_AFTER_DISPATCH_CUTOFF";
+      }
+    }
   }
   return null;
 }
@@ -2232,8 +2388,9 @@ export function evaluateWatchCandidateEvidence(
   exchanges: readonly PrecheckExchange[],
   context: WatchEvidenceContext = {},
 ): WatchCandidateEvaluationResult {
-  const limits = resolveWatchValidationLimits(context.limits);
+  const limits = resolveWatchContextLimits(context);
   const deadline = computeWatchValidationDeadline(discovery, context);
+  const marketWindow = computeWatchMarketDispatchWindow(discovery, context);
   const invalid = (reason: string): WatchCandidateEvaluationResult => ({
     ok: false,
     outcome: "EXCHANGE_EVIDENCE_INVALID",
@@ -2247,6 +2404,7 @@ export function evaluateWatchCandidateEvidence(
     deadline,
     limits.maxHttpAttempts,
     limits.requestTimeoutMs,
+    marketWindow,
   );
   if (violation !== null) return invalid(violation);
 
@@ -2285,6 +2443,16 @@ export function evaluateWatchCandidateEvidence(
 
   const init = txEval.init;
   const marketExchange = exchanges[1];
+  if (!marketExchange && marketWindow !== null && !marketWindow.open) {
+    // Delayed-market policy: the effective deadline left no admissible dispatch time, so no market
+    // request was allowed (decided by the numbers alone).
+    return {
+      ok: false,
+      outcome: "VALIDATION_DEADLINE_EXPIRED",
+      reason: MARKET_DISPATCH_WINDOW_EMPTY,
+      target: null,
+    };
+  }
   if (!marketExchange) {
     return {
       ok: false,
@@ -2499,7 +2667,12 @@ export async function executeWatchCandidateValidation(
   options: ExecuteWatchCandidateValidationOptions,
 ): Promise<WatchCandidateValidationResult> {
   const clock = options.clock ?? (() => Date.now());
-  const limits = resolveWatchValidationLimits(options.limits);
+  // Capped by the bound policy's reviewed limits (an unreviewed policy is refused just below).
+  const knownPolicy =
+    options.watchPolicy === undefined
+      ? WATCH_RUN_POLICY_15M
+      : reviewedWatchRunPolicyForRecord(options.watchPolicy);
+  const limits = resolveWatchValidationLimits(options.limits, knownPolicy?.validationLimits);
   const context: WatchEvidenceContext = {
     limits: options.limits,
     overallDeadlineAtMs: options.overallDeadlineAtMs,
@@ -2613,6 +2786,33 @@ export async function executeWatchCandidateValidation(
   );
   /** Admission guard: no request is counted or sent at or after the absolute deadline. */
   const deadlineRefusal = () => (clock() >= validationDeadlineAtMs ? DEADLINE_STOP : null);
+  /**
+   * Waits on the owned timers until `atMs` (re-armed if a timer fires early against the clock, at
+   * most a few times). Returns false when the operator cancels during the wait.
+   */
+  const waitUntil = async (atMs: number): Promise<boolean> => {
+    const signal = options.abortSignal;
+    for (let i = 0; i < SCHEDULE_REARM_LIMIT && clock() < atMs; i++) {
+      if (signal?.aborted) return false;
+      await new Promise<void>((resolve) => {
+        let handle: unknown = undefined;
+        const onAbort = () => {
+          signal?.removeEventListener("abort", onAbort);
+          guardTimers.clearTimeout(handle);
+          resolve();
+        };
+        handle = guardTimers.setTimeout(
+          () => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve();
+          },
+          Math.max(1, atMs - clock()),
+        );
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    }
+    return !(signal?.aborted ?? false);
+  };
 
   const httpAttempts = () => session.getStatus().httpAttempts;
   const finish = (
@@ -2708,7 +2908,33 @@ export async function executeWatchCandidateValidation(
     // Not a qualifying initialization: exactly one request; the result comes from the pure rules.
     if (!txEval.ok) return fromPure();
 
-    // Request 2: the market check, only after a qualifying initialization.
+    // Delayed-market policy: the one market request waits until receipt + the policy's delay and
+    // is admitted only strictly before the cutoff (effective deadline minus request timeout).
+    const marketWindow = computeWatchMarketDispatchWindow(discovery, context);
+    let marketRefusal: () => string | null = deadlineRefusal;
+    if (marketWindow !== null) {
+      // No admissible dispatch time: no market request (the pure rules decide the same).
+      if (!marketWindow.open) return fromPure();
+      if (!(await waitUntil(marketWindow.notBeforeAtMs))) {
+        return finish(
+          "OPERATOR_CANCELLED",
+          "OPERATOR_CANCELLED: during the scheduled market-check wait",
+          null,
+        );
+      }
+      marketRefusal = () =>
+        clock() < marketWindow.notBeforeAtMs
+          ? MARKET_DISPATCH_BEFORE_SCHEDULE
+          : clock() >= marketWindow.cutoffAtMs
+            ? MARKET_DISPATCH_CUTOFF_REACHED
+            : deadlineRefusal();
+    }
+
+    // Request 2: the market check, only after a qualifying initialization. Under the delayed-market
+    // policy the session also judges the window at the dispatch timestamp itself (the value the
+    // ledger records): inclusive start, exclusive cutoff. The owner check above can pass and the
+    // clock still reach the cutoff before that timestamp is taken; the session then refuses
+    // DISPATCH_WINDOW_CLOSED, uncharged, with no ledger entry.
     const market = await session.dispatch({
       lane: "DEXSCREENER",
       owner: "SPOT",
@@ -2718,9 +2944,29 @@ export async function executeWatchCandidateValidation(
       method: "GET",
       headers: { Accept: "application/json" },
       waitSignals: options.abortSignal ? [options.abortSignal] : undefined,
-      refusal: deadlineRefusal,
+      refusal: marketRefusal,
+      ...(marketWindow !== null
+        ? {
+            dispatchNotBeforeMs: marketWindow.notBeforeAtMs,
+            dispatchBeforeMs: marketWindow.cutoffAtMs,
+          }
+        : {}),
     });
     if (!market.dispatched) {
+      if (!options.abortSignal?.aborted && marketWindow !== null) {
+        // The scheduled request reached its cutoff before admission (the owner check or the
+        // session's timestamp check): nothing was sent and nothing was charged.
+        if (
+          market.error === MARKET_DISPATCH_CUTOFF_REACHED ||
+          (market.error === "DISPATCH_WINDOW_CLOSED" && clock() >= marketWindow.cutoffAtMs)
+        ) {
+          return finish("VALIDATION_DEADLINE_EXPIRED", MARKET_DISPATCH_CUTOFF_REACHED, null);
+        }
+        // The timestamp fell before the scheduled start (a clock that moved backwards): nothing sent.
+        if (market.error === "DISPATCH_WINDOW_CLOSED") {
+          return finish("MARKET_REQUEST_FAILED", MARKET_DISPATCH_BEFORE_SCHEDULE, null);
+        }
+      }
       return (
         interrupted(market.error ?? "NOT_DISPATCHED", "MARKET_REQUEST_FAILED") ??
         finish("MARKET_REQUEST_FAILED", "NOT_DISPATCHED", null)

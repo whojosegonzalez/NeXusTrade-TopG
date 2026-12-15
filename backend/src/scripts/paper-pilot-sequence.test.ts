@@ -542,6 +542,35 @@ function scenarios(): Scenario[] {
       children: happy(),
     }),
   );
+  // The delayed-market policy: --policy 4h-r1-m210 and the same two clock checks.
+  const delayed = (s: Scenario): Scenario => fourHour({ ...s, watchPolicy: "4h-r1-m210" });
+  list.push(
+    delayed({ name: "4h-r1-m210 inert", execute: false, children: happy() }),
+    delayed({ name: "4h-r1-m210 success", clock: [CLOCK_PASS, CLOCK_PASS], children: happy() }),
+    delayed({ name: "4h-r1-m210 preflight fails", clock: [CLOCK_FAIL], children: happy() }),
+    delayed({
+      name: "4h-r1-m210 watch not confirmed (exit 3)",
+      clock: [CLOCK_PASS, CLOCK_PASS],
+      children: withChildren({ DISCOVERY_LIVE: exit(3) }),
+    }),
+    delayed({
+      name: "4h-r1-m210 recheck fails",
+      clock: [CLOCK_PASS, CLOCK_FAIL],
+      children: happy(),
+    }),
+    delayed({
+      name: "4h-r1-m210 in precheck mode",
+      mode: "PRECHECK",
+      clock: [CLOCK_PASS, CLOCK_PASS],
+      children: happy("PRECHECK"),
+    }),
+    delayed({
+      name: "4h-r1-m210 without a clock server",
+      clockServer: null,
+      clock: [CLOCK_PASS],
+      children: happy(),
+    }),
+  );
   for (const [label, answer] of MALFORMED) {
     list.push({
       name: `malformed first: ${label}`,
@@ -677,7 +706,7 @@ runOn("paper pilot sequence wrapper (offline orchestration, stubbed children)", 
     // The watch policy: watch mode only, optional, 15m by default, and only the reviewed values.
     expect([p.WatchPolicy!.sets].flat()).toEqual(["Watch"]);
     expect(p.WatchPolicy!.mandatory).toBe(false);
-    expect([p.WatchPolicy!.validateSet].flat()).toEqual(["15m", "4h", "4h-r1"]);
+    expect([p.WatchPolicy!.validateSet].flat()).toEqual(["15m", "4h", "4h-r1", "4h-r1-m210"]);
     expect(p.WatchPolicy!.default).toBe("'15m'");
     for (const n of ["PrecheckOutDir", "Watch", "WatchOutDir", "PinnedCommit", "PilotOutDir"]) {
       expect(p[n]!.mandatory, n).toBe(true);
@@ -1091,6 +1120,53 @@ runOn("paper pilot sequence wrapper (offline orchestration, stubbed children)", 
     for (const [name, why] of [
       ["4h-r1 in precheck mode", "WATCH mode only"],
       ["4h-r1 without a clock server", "needs a clock server and a ClockCheck hook"],
+    ] as const) {
+      const r = get(name);
+      expect(r.result.Outcome, name).toBe("DRIVER_ERROR");
+      expect(r.result.Failure, name).toContain(why);
+      expect(r.calls, name).toEqual([]);
+    }
+  });
+
+  it("P-14: the delayed-market policy passes --policy 4h-r1-m210 with exactly the four-hour clock gates and steps", () => {
+    // The same steps, outcomes and arguments as the four-hour policy, except the policy name: the
+    // market delay lives in the watch child; the sequence, its clock gates and Stage B are unchanged.
+    const asFourHour = (calls: Outcome["calls"]) =>
+      calls.map((c) => ({ ...c, args: c.args.map((a) => (a === "4h-r1-m210" ? "4h" : a)) }));
+    for (const [m210, fourHourName] of [
+      ["4h-r1-m210 inert", "4h inert"],
+      ["4h-r1-m210 success", "4h success"],
+      ["4h-r1-m210 preflight fails", "4h preflight fails"],
+      ["4h-r1-m210 watch not confirmed (exit 3)", "4h watch not confirmed (exit 3)"],
+      ["4h-r1-m210 recheck fails", "4h recheck fails"],
+    ] as const) {
+      const a = get(m210);
+      const b = get(fourHourName);
+      expect(a.result.Outcome, m210).toBe(b.result.Outcome);
+      expect(a.result.Steps, m210).toEqual(b.result.Steps);
+      expect(asFourHour(a.calls), m210).toEqual(b.calls);
+      expect(
+        a.calls.some((c) => c.args.includes("4h") || c.args.includes("4h-r1")),
+        m210,
+      ).toBe(false);
+    }
+    expect(get("4h-r1-m210 success").calls.find((c) => c.step === "DISCOVERY_LIVE")).toEqual({
+      step: "DISCOVERY_LIVE",
+      args: [SCRIPTS.Watch, "--out-dir", WATCH_DIR, "--policy", "4h-r1-m210", "--live"],
+    });
+    expect(get("4h-r1-m210 success").calls.filter((c) => c.step === "CLOCK")).toHaveLength(2);
+    const inert = get("4h-r1-m210 inert").logs.join("\n");
+    expect(inert).toContain(
+      "watch --policy 4h-r1-m210 --live (one bounded four-hour watch, at most one reconnect after an acknowledged connection closes; the one market check at notification receipt + 210 s; validation; sealing)",
+    );
+    expect(inert).toContain("clock recheck only after a confirmed watch");
+    // The one-reconnect plan line is unchanged.
+    expect(get("4h-r1 inert").logs.join("\n")).toContain(
+      "watch --policy 4h-r1 --live (one bounded four-hour watch, at most one reconnect after an acknowledged connection closes; validation; sealing)",
+    );
+    for (const [name, why] of [
+      ["4h-r1-m210 in precheck mode", "WATCH mode only"],
+      ["4h-r1-m210 without a clock server", "needs a clock server and a ClockCheck hook"],
     ] as const) {
       const r = get(name);
       expect(r.result.Outcome, name).toBe("DRIVER_ERROR");

@@ -10,12 +10,16 @@
  *    reviewed four-hour policy instead (14,400 s ceiling, 720 pings, 2,048 control frames); the
  *    explicit `--policy 4h-r1` selects the same four-hour limits with at most one reconnect after
  *    the peer closes the acknowledged first connection (fixed 1,000 ms delay, request id 2, one
- *    active subscription, the original deadline). The sealed evidence records the policy and is
- *    verified under it.
+ *    active subscription, the original deadline). The explicit `--policy 4h-r1-m210` runs the same
+ *    one-reconnect watch with the delayed market check. The sealed evidence records the policy and
+ *    is verified under it.
  * 2. `executeWatchCandidateValidation`: only after a captured notification and settled cleanup; at
  *    most one transaction retrieval and one market request (10 s timeouts, 1 MiB responses, the
  *    reviewed pacing), bounded by min(notification receipt + 30 s, watch start + 930 s), or
- *    watch start + 14,430 s under the four-hour policy.
+ *    watch start + 14,430 s under the four-hour policies. Under `4h-r1-m210` the transaction is
+ *    read at once and the one market request waits until receipt + 210 s and is admitted only
+ *    strictly before the effective deadline minus the 10 s request timeout, within
+ *    min(receipt + 225 s, watch start + 14,625 s).
  * 3. `sealWatchEvidence`: every terminal path is sealed with its original cause; credentials are
  *    passed explicitly for redaction. A write failure is reported and never triggers reacquisition.
  * 4. `verifyWatchEvidence`: integrity, completeness and confirmed selection reported separately.
@@ -44,6 +48,7 @@ import {
   WATCH_RUN_POLICY_15M,
   WATCH_RUN_POLICY_4H,
   WATCH_RUN_POLICY_4H_R1,
+  WATCH_RUN_POLICY_4H_R1_M210,
   executeWatchCandidateValidation,
   type ReviewedWatchRunPolicy,
   type WatchCandidateValidationResult,
@@ -70,6 +75,7 @@ import {
   WATCH_PLAN_POLICY_15M,
   WATCH_PLAN_POLICY_4H,
   WATCH_PLAN_POLICY_4H_R1,
+  WATCH_PLAN_POLICY_4H_R1_M210,
   type WatchEvidenceVerification,
   type WatchRunTerminalCause,
 } from "./fresh-amm-v4-watch-evidence.js";
@@ -92,20 +98,29 @@ export const WATCH_RUN_POLICY_FOUR_HOUR = WATCH_PLAN_POLICY_4H;
 export const WATCH_RUN_POLICY_FOUR_HOUR_RECONNECT = WATCH_PLAN_POLICY_4H_R1;
 
 /**
- * `--policy` values: the original 15-minute policy (default), the four-hour policy and the
- * one-reconnect four-hour policy.
+ * The reviewed one-reconnect four-hour plan policy with the delayed market check
+ * (AMM_V4_WATCH_4H_R1_M210_V1, selected only by `--policy 4h-r1-m210`): the one-reconnect watch
+ * unchanged; one market read at receipt + 210 s within a 225 s validation window.
  */
-export const WATCH_POLICY_NAMES = Object.freeze(["15m", "4h", "4h-r1"] as const);
+export const WATCH_RUN_POLICY_FOUR_HOUR_RECONNECT_DELAYED_MARKET = WATCH_PLAN_POLICY_4H_R1_M210;
+
+/**
+ * `--policy` values: the original 15-minute policy (default), the four-hour policy, the
+ * one-reconnect four-hour policy and that policy with the delayed market check.
+ */
+export const WATCH_POLICY_NAMES = Object.freeze(["15m", "4h", "4h-r1", "4h-r1-m210"] as const);
 export type WatchPolicyName = (typeof WATCH_POLICY_NAMES)[number];
 const RUN_POLICIES: Readonly<Record<WatchPolicyName, ReviewedWatchRunPolicy>> = Object.freeze({
   "15m": WATCH_RUN_POLICY_15M,
   "4h": WATCH_RUN_POLICY_4H,
   "4h-r1": WATCH_RUN_POLICY_4H_R1,
+  "4h-r1-m210": WATCH_RUN_POLICY_4H_R1_M210,
 });
 const PLAN_POLICIES = Object.freeze({
   "15m": WATCH_RUN_POLICY,
   "4h": WATCH_RUN_POLICY_FOUR_HOUR,
   "4h-r1": WATCH_RUN_POLICY_FOUR_HOUR_RECONNECT,
+  "4h-r1-m210": WATCH_RUN_POLICY_FOUR_HOUR_RECONNECT_DELAYED_MARKET,
 });
 
 /** Same pattern as the sealer's run names: the output is one new directory in the precheck root. */
@@ -120,11 +135,13 @@ export const WATCH_EXIT_CODES = Object.freeze({
 });
 
 export const WATCH_USAGE = [
-  "Usage: fresh-amm-v4-watch [--help] | --out-dir <dir> [--policy 15m|4h|4h-r1] [--live] | --verify <dir>",
+  "Usage: fresh-amm-v4-watch [--help] | --out-dir <dir> [--policy 15m|4h|4h-r1|4h-r1-m210] [--live] | --verify <dir>",
   "  --help            Print this usage and the proposed plan (nothing loaded, opened or written).",
   "  --out-dir <dir>   A new directory directly inside data/research/prechecks/ (default: dry run).",
-  "  --policy 15m|4h|4h-r1  The reviewed watch policy (default 15m; 4h = 14,400 s watch, 720 pings;",
-  "                    4h-r1 = 4h with at most one reconnect after an acknowledged connection closes).",
+  "  --policy 15m|4h|4h-r1|4h-r1-m210  The reviewed watch policy (default 15m; 4h = 14,400 s watch,",
+  "                    720 pings; 4h-r1 = 4h with at most one reconnect after an acknowledged",
+  "                    connection closes; 4h-r1-m210 = 4h-r1 with the one market request at",
+  "                    notification receipt + 210 s, validation window 225 s).",
   "  --live            Acquire: one bounded watch, validation and sealing (separate approval required).",
   "  --verify <dir>    Verify a sealed watch run offline under the policy it recorded (no network).",
   "Exit codes: 0 confirmed or informational, 1 invalid input or error, 3 not confirmed,",
@@ -231,15 +248,17 @@ export function buildWatchPlan(
     startWindow: PLANNING_START_WINDOW,
     sequence: [
       "Validate the new output directory (refuse an existing one) before any transport",
-      policy === "4h-r1"
+      RUN_POLICIES[policy].sealed.reconnect !== undefined
         ? "One bounded watch: one connection and subscription at a time; at most one reconnect, only after the peer closes the acknowledged first connection (fixed 1,000 ms delay, request id 2, the original deadline); at most one qualifying notification"
         : "One bounded watch: one connection and subscription; at most one qualifying notification",
-      "Validation only after a captured notification and settled cleanup: one getTransaction, then one market request only for a qualifying AMM v4 initialization",
+      RUN_POLICIES[policy].marketDispatchDelayMs !== null
+        ? "Validation only after a captured notification and settled cleanup: one getTransaction at once, then one market request only for a qualifying AMM v4 initialization, dispatched no earlier than notification receipt + 210 s and strictly before the validation deadline minus the 10 s request timeout (otherwise none)"
+        : "Validation only after a captured notification and settled cleanup: one getTransaction, then one market request only for a qualifying AMM v4 initialization",
       "Seal every terminal path with its original cause (no capture, cancellation, rejection, selection, run failure)",
       "Verify the sealed evidence and report integrity, completeness and confirmed selection separately",
     ],
     boundaries: [
-      policy === "4h-r1"
+      RUN_POLICIES[policy].sealed.reconnect !== undefined
         ? "No signature page, no fallback discovery, no second reconnect, no reconnect after an error or a keepalive timeout, no retry, no polling"
         : "No signature page, no fallback discovery, no reconnect, no retry, no polling",
       "No Stage B launch and no start-window wait: the run ends after sealing and reporting",
@@ -303,7 +322,7 @@ function parseCli(rawArgs: readonly string[]): Parsed {
   if (rawOut === "") throw cliError("--out-dir is required (a new directory)");
   const policy = values.policy ?? "15m";
   if (!(WATCH_POLICY_NAMES as readonly unknown[]).includes(policy)) {
-    throw cliError("--policy must be 15m, 4h or 4h-r1");
+    throw cliError("--policy must be 15m, 4h, 4h-r1 or 4h-r1-m210");
   }
   return {
     mode: values.live === true ? "LIVE" : "DRY_RUN",

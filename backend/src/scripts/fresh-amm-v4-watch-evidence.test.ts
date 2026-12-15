@@ -27,11 +27,17 @@ import {
   verifyWatchEvidence,
   WATCH_EVIDENCE_FILES,
   WATCH_EVIDENCE_REQUIRED_FILES,
+  WATCH_PLAN_POLICY_4H_R1_M210,
   type SealWatchEvidenceInput,
   type WatchRunTerminalCause,
 } from "./fresh-amm-v4-watch-evidence.js";
 import {
   executeWatchCandidateValidation,
+  DEFAULT_WATCH_VALIDATION_LIMITS,
+  DELAYED_MARKET_WATCH_VALIDATION_LIMITS,
+  FOUR_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
+  MARKET_DISPATCH_CUTOFF_REACHED,
+  MARKET_DISPATCH_WINDOW_EMPTY,
   FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY,
   FOUR_HOUR_REVIEWED_WATCH_POLICY,
   REVIEWED_WATCH_POLICY,
@@ -45,7 +51,7 @@ import {
   FOUR_HOUR_RECONNECT_WATCH_LIMITS,
   type BoundedAmmV4CreationWatchLimits,
 } from "../candidate-scanner/BoundedAmmV4CreationWatch.js";
-import { buildWatchPlan } from "./fresh-amm-v4-watch.js";
+import { WATCH_EXIT_CODES, buildWatchPlan, runFreshAmmV4Watch } from "./fresh-amm-v4-watch.js";
 import type { ISolanaKeepaliveWebSocketTransport } from "../candidate-scanner/RaydiumTransportObservationProbe.js";
 import { PRECHECK_ROOT_SEGMENTS } from "./fresh-amm-v4-precheck.js";
 import {
@@ -2991,5 +2997,446 @@ describe("fresh AMM v4 watch evidence: policy binding (15 min and 4 h)", () => {
     });
     expect(outside(ackAtCutoff)).toEqual(["ACKNOWLEDGEMENT_INCONSISTENT"]);
     expect(ackAtCutoff.integrity.problems).not.toContain("REPORT_RECONNECT_SUMMARY_MISMATCH");
+  });
+  // -------------------------------------------------------------------------------------------
+  // The delayed-market policy (AMM_V4_WATCH_4H_R1_M210_V1, `--policy 4h-r1-m210`)
+  // -------------------------------------------------------------------------------------------
+
+  const M210 = Object.freeze({
+    watchPolicy: FOUR_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
+  });
+  const PLAN_M210 = buildWatchPlan(
+    "data/research/prechecks/watch-run-4h-r1-m210",
+    "LIVE",
+    "4h-r1-m210",
+  );
+  /** Watch 05's sealed market response, byte for byte (the one observed input in these tests). */
+  const WATCH05_PAIRS_NULL = Buffer.from('{"schemaVersion":"1.0.0","pairs":null}', "utf8");
+  /** SYNTHETIC: a pool created at the receipt second, listed at exactly its pool and mint. */
+  const freshAt = (env: Env, o: { marketRawBody?: Buffer; calls?: string[] } = {}) =>
+    makeMockFetch(env.sched, {
+      chainShiftMs: 310_000,
+      marketResponse: marketResponse(NOTIFY_AT),
+      ...o,
+    });
+  /** The reviewed executor under the delayed-market policy (optional timers and caller deadline). */
+  const validateM210 = (
+    env: Env,
+    fetchFn: typeof fetch,
+    o: { timers?: Env["timers"]; overallDeadlineAtMs?: number } = {},
+  ) =>
+    drive(
+      env.sched,
+      executeWatchCandidateValidation({
+        watchResult: env.watchResult,
+        rpcUrl: RPC_URL,
+        clock: () => env.sched.now,
+        timers: o.timers ?? env.timers,
+        fetchFn,
+        watchPolicy: M210.watchPolicy,
+        ...(o.overallDeadlineAtMs !== undefined
+          ? { overallDeadlineAtMs: o.overallDeadlineAtMs }
+          : {}),
+      }),
+    );
+  const captureM210 = () => captureWatch({ limits: FOUR_HOUR_RECONNECT_WATCH_LIMITS });
+  const sealM210 = (
+    env: Env,
+    validation: WatchCandidateValidationResult | null,
+    over: Partial<SealWatchEvidenceInput> = {},
+  ) =>
+    seal({
+      watchResult: env.watchResult,
+      validation,
+      plan: PLAN_M210,
+      policyContext: M210,
+      clock: () => NOTIFY_AT + 300_000,
+      ...over,
+    });
+
+  it("DE-01: a SYNTHETIC listing at receipt + 210 s seals under 4h-r1-m210 and is confirmed under that policy only", async () => {
+    const env = await captureM210();
+    const calls: string[] = [];
+    const validation = await validateM210(env, freshAt(env, { calls }));
+    expect(validation).toMatchObject({ outcome: "TARGET_SELECTED", httpAttempts: 2 });
+    expect(validation.exchanges[1]!.dispatchedAtMs).toBe(NOTIFY_AT + 210_000);
+    expect(calls).toHaveLength(2);
+    // The plan states the full delayed-market policy.
+    expect(PLAN_M210.policy).toBe(WATCH_PLAN_POLICY_4H_R1_M210);
+    expect(PLAN_M210.policy.validation).toMatchObject({
+      limits: DELAYED_MARKET_WATCH_VALIDATION_LIMITS,
+      deadline: "min(notification receipt + 225 s, watch start + 14,625 s)",
+      overallSessionDeadlineMs: 14_625_000,
+      marketDispatch: { dispatchDelayAfterReceiptMs: 210_000 },
+    });
+    const { result, dir } = sealM210(env, validation, { terminalCause: COMPLETED });
+    expect(result).toMatchObject({
+      ok: true,
+      status: "SEALED",
+      recordedOutcome: "TARGET_SELECTED",
+    });
+    const context = readJson(dir, WATCH_EVIDENCE_FILES.context);
+    expect(context).toMatchObject({
+      reviewedWatchPolicy: FOUR_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
+      resolvedLimits: DELAYED_MARKET_WATCH_VALIDATION_LIMITS,
+      defaultValidationLimits: DELAYED_MARKET_WATCH_VALIDATION_LIMITS,
+      recordedValidationDeadlineAtMs: NOTIFY_AT + 225_000,
+      recomputedValidationDeadlineAtMs: NOTIFY_AT + 225_000,
+    });
+    const v = verifyWatchEvidence(dir);
+    expect(v.integrity).toEqual({ ok: true, problems: [] });
+    expect(v).toMatchObject({
+      verified: true,
+      selectionConfirmed: true,
+      rederivation: { status: "REPRODUCED" },
+      completeness: { sufficientForSelection: true, reasons: [] },
+    });
+    expect(v.confirmedTarget).toEqual(validation.target);
+    expectNoSecrets(dir);
+
+    // Sealing refuses a plan that states another policy, and the wrong policy for the evidence.
+    const wrongPlan = sealM210(env, validation, {
+      terminalCause: COMPLETED,
+      runName: "m210-wrong-plan",
+      plan: PLAN_R1,
+    });
+    expect(wrongPlan.result).toMatchObject({ ok: false, status: "SEAL_INPUT_INVALID" });
+    expect(JSON.stringify(wrongPlan.result)).toContain("PLAN_POLICY_MISMATCH");
+    const wrongPolicy = sealM210(env, validation, {
+      terminalCause: COMPLETED,
+      runName: "m210-as-r1",
+      plan: PLAN_R1,
+      policyContext: R1,
+    });
+    expect(wrongPolicy.result).toMatchObject({ ok: false, status: "SEAL_INPUT_INVALID" });
+    expect(JSON.stringify(wrongPolicy.result)).toContain(
+      "POLICY_CONTEXT_DOES_NOT_MATCH_RECORDED_DEADLINE",
+    );
+  });
+
+  it("DE-02: Watch 05's sealed pairs:null response, re-timed to receipt + 210 s, seals and re-derives MARKET_NONMATCH / MALFORMED_RESPONSE", async () => {
+    const env = await captureM210();
+    const validation = await validateM210(env, freshAt(env, { marketRawBody: WATCH05_PAIRS_NULL }));
+    expect(validation).toMatchObject({
+      outcome: "MARKET_NONMATCH",
+      reason: "MALFORMED_RESPONSE",
+      httpAttempts: 2,
+    });
+    const { result, dir } = sealM210(env, validation, { terminalCause: COMPLETED });
+    expect(result).toMatchObject({ ok: true, recordedOutcome: "MARKET_NONMATCH" });
+    const v = verifyWatchEvidence(dir);
+    expect(v.integrity).toEqual({ ok: true, problems: [] });
+    expect(v).toMatchObject({
+      verified: true,
+      selectionConfirmed: false,
+      confirmedTarget: null,
+      completeness: { sufficientForSelection: false, reasons: ["OUTCOME:MARKET_NONMATCH"] },
+      rederivation: {
+        status: "REPRODUCED",
+        rederivedOutcome: "MARKET_NONMATCH",
+        rederivedReason: "MALFORMED_RESPONSE",
+      },
+    });
+    expect(readJson(dir, "exchanges/0002.json").response).toMatchObject({
+      body: '{"schemaVersion":"1.0.0","pairs":null}',
+      receivedBytesSha256: "3ed91fc5d32dde18de933f252927edabd035d03668a2fd13a17c6c17c2c58e0d",
+    });
+  });
+
+  it("DE-03: a missed cutoff and an empty window seal honestly with one request and are never confirmed", async () => {
+    // The scheduled wait wakes at the cutoff (receipt + 215 s): nothing is sent.
+    const env = await captureM210();
+    const timers = {
+      setTimeout: (fn: () => void, ms: number) =>
+        env.sched.add(
+          fn,
+          ms >= 200_000 && ms < 211_000 ? NOTIFY_AT + 215_000 - env.sched.now : ms,
+          "provider",
+        ),
+      clearTimeout: (h: unknown) => env.sched.clear(h),
+    };
+    const missed = await validateM210(env, freshAt(env), { timers });
+    expect(missed).toMatchObject({
+      outcome: "VALIDATION_DEADLINE_EXPIRED",
+      reason: MARKET_DISPATCH_CUTOFF_REACHED,
+      httpAttempts: 1,
+    });
+    const m = sealM210(env, missed, { terminalCause: COMPLETED, runName: "m210-missed" });
+    expect(m.result).toMatchObject({ ok: true, recordedOutcome: "VALIDATION_DEADLINE_EXPIRED" });
+    const vm = verifyWatchEvidence(m.dir);
+    expect(vm.integrity).toEqual({ ok: true, problems: [] });
+    // An acquisition event the exchange records alone cannot show: preserved, never confirmed.
+    expect(vm).toMatchObject({
+      selectionConfirmed: false,
+      rederivation: { status: "NOT_ELIGIBLE", recordedOutcome: "VALIDATION_DEADLINE_EXPIRED" },
+    });
+
+    // A caller deadline at receipt + 220 s leaves no dispatch time: decided from the numbers.
+    const env2 = await captureM210();
+    const empty = await validateM210(env2, freshAt(env2), {
+      overallDeadlineAtMs: NOTIFY_AT + 220_000,
+    });
+    expect(empty).toMatchObject({
+      outcome: "VALIDATION_DEADLINE_EXPIRED",
+      reason: MARKET_DISPATCH_WINDOW_EMPTY,
+      httpAttempts: 1,
+    });
+    const e = sealM210(env2, empty, {
+      terminalCause: COMPLETED,
+      runName: "m210-empty",
+      policyContext: { ...M210, overallDeadlineAtMs: NOTIFY_AT + 220_000 },
+    });
+    expect(e.result).toMatchObject({ ok: true });
+    const ve = verifyWatchEvidence(e.dir);
+    expect(ve.integrity).toEqual({ ok: true, problems: [] });
+    expect(ve).toMatchObject({
+      selectionConfirmed: false,
+      rederivation: {
+        status: "REPRODUCED",
+        rederivedOutcome: "VALIDATION_DEADLINE_EXPIRED",
+        rederivedReason: MARKET_DISPATCH_WINDOW_EMPTY,
+      },
+    });
+  });
+
+  it("DE-04: relabelling between 4h-r1 and 4h-r1-m210 fails both ways", async () => {
+    const env = await captureM210();
+    const validation = await validateM210(env, freshAt(env));
+    const sealed = sealM210(env, validation, { terminalCause: COMPLETED });
+    // Delayed evidence relabelled as the one-reconnect policy (record and plan policy).
+    const asR1 = relabel(sealed.dir, FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY, PLAN_R1.policy);
+    failsClosed(asR1);
+    expect(asR1.integrity.problems).toContain("CONTEXT_POLICY_MISMATCH");
+    // ... also with the context limits rewritten to the defaults: the market request lies after
+    // the 30 s deadline, so the selection cannot be re-derived.
+    const asR1Full = relabel(
+      sealed.dir,
+      FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY,
+      PLAN_R1.policy,
+      {
+        [WATCH_EVIDENCE_FILES.context]: (c) => {
+          c.reviewedWatchPolicy = clone(FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY);
+          c.resolvedLimits = clone(DEFAULT_WATCH_VALIDATION_LIMITS);
+          c.defaultValidationLimits = clone(DEFAULT_WATCH_VALIDATION_LIMITS);
+        },
+      },
+    );
+    expect(asR1Full).toMatchObject({
+      verified: false,
+      selectionConfirmed: false,
+      confirmedTarget: null,
+    });
+
+    // An immediate one-reconnect run relabelled as delayed: its market request is before 210 s.
+    const env2 = await captureM210();
+    const immediate = await validate(env2, freshAt(env2), R1);
+    expect(immediate.outcome).toBe("TARGET_SELECTED");
+    const r1 = sealR1(env2, immediate, {
+      terminalCause: COMPLETED,
+      clock: () => NOTIFY_AT + 60_000,
+      runName: "r1-immediate",
+    });
+    expect(verifyWatchEvidence(r1.dir)).toMatchObject({ verified: true, selectionConfirmed: true });
+    const asM210 = relabel(
+      r1.dir,
+      FOUR_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
+      PLAN_M210.policy,
+    );
+    failsClosed(asM210);
+    expect(asM210.integrity.problems).toContain("CONTEXT_POLICY_MISMATCH");
+    const asM210Full = relabel(
+      r1.dir,
+      FOUR_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
+      PLAN_M210.policy,
+      {
+        [WATCH_EVIDENCE_FILES.context]: (c) => {
+          c.reviewedWatchPolicy = clone(FOUR_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY);
+          c.resolvedLimits = clone(DELAYED_MARKET_WATCH_VALIDATION_LIMITS);
+          c.defaultValidationLimits = clone(DELAYED_MARKET_WATCH_VALIDATION_LIMITS);
+        },
+      },
+    );
+    expect(asM210Full).toMatchObject({
+      verified: false,
+      selectionConfirmed: false,
+      confirmedTarget: null,
+    });
+  });
+  it("DE-05: a recorded market dispatch outside the window is a policy violation even when the operator cancelled after it; the cancellation is preserved", async () => {
+    const env = await captureM210();
+    const selected = await validateM210(env, freshAt(env));
+    expect(selected.outcome).toBe("TARGET_SELECTED");
+    const cause: WatchRunTerminalCause = {
+      code: "OPERATOR_CANCELLED",
+      stage: "VALIDATION",
+      detail: null,
+    };
+    /** The selected run's records with the market request moved, then cancelled after its response. */
+    const cancelledAfterDispatchAt = (dispatchedAtMs: number): WatchCandidateValidationResult => ({
+      ...selected,
+      ok: false,
+      outcome: "OPERATOR_CANCELLED",
+      reason: "OPERATOR_CANCELLED: INTERRUPTED_AFTER_RESPONSE",
+      target: null,
+      exchanges: selected.exchanges.map((e, i) =>
+        i === 1 ? { ...e, dispatchedAtMs, completedAtMs: dispatchedAtMs + 100 } : e,
+      ),
+      completedAtMs: Math.max(selected.completedAtMs, dispatchedAtMs + 101),
+    });
+    /** The CLI's offline `--verify` on a sealed run (its exit code and report). */
+    const cliVerify = (projectRoot: string, dir: string) =>
+      runFreshAmmV4Watch(["--verify", path.relative(projectRoot, dir)], {
+        projectRoot,
+        log: () => {},
+      });
+    for (const [label, at, violation] of [
+      ["early (Watch 05 timing, receipt + 118 ms)", NOTIFY_AT + 118, "2:BEFORE_SCHEDULED_DISPATCH"],
+      ["1 ms early", NOTIFY_AT + 209_999, "2:BEFORE_SCHEDULED_DISPATCH"],
+      ["at the cutoff", NOTIFY_AT + 215_000, "2:AT_OR_AFTER_DISPATCH_CUTOFF"],
+    ] as const) {
+      const sealed = sealM210(env, cancelledAfterDispatchAt(at), {
+        terminalCause: cause,
+        runName: `m210-cancel-after-${at - NOTIFY_AT}`,
+      });
+      expect(sealed.result, label).toMatchObject({
+        ok: true,
+        recordedOutcome: "OPERATOR_CANCELLED",
+      });
+      const v = verifyWatchEvidence(sealed.dir);
+      expect(v, label).toMatchObject({
+        integrity: { ok: false, problems: [`MARKET_DISPATCH_OUTSIDE_POLICY:${violation}`] },
+        verified: false,
+        selectionConfirmed: false,
+        confirmedTarget: null,
+        // The cancellation is preserved: recorded outcome, terminal cause and its re-derivation.
+        recordedOutcome: "OPERATOR_CANCELLED",
+        terminalCause: { code: "OPERATOR_CANCELLED", stage: "VALIDATION" },
+        rederivation: { status: "NOT_ELIGIBLE", recordedOutcome: "OPERATOR_CANCELLED" },
+      });
+      expect(v.completeness.reasons, label).toEqual(
+        expect.arrayContaining([
+          "TERMINAL_CAUSE:OPERATOR_CANCELLED",
+          "OUTCOME:OPERATOR_CANCELLED",
+          `MARKET_DISPATCH_OUTSIDE_POLICY:${violation}`,
+        ]),
+      );
+      expect(await cliVerify(sealed.projectRoot, sealed.dir), label).toMatchObject({
+        exitCode: WATCH_EXIT_CODES.INTEGRITY_FAILED,
+        verification: { selectionConfirmed: false, confirmedTarget: null },
+      });
+    }
+    // Inside the window (both bounds), the same cancellation verifies with no violation.
+    for (const at of [NOTIFY_AT + 210_000, NOTIFY_AT + 214_999]) {
+      const sealed = sealM210(env, cancelledAfterDispatchAt(at), {
+        terminalCause: cause,
+        runName: `m210-cancel-inside-${at - NOTIFY_AT}`,
+      });
+      expect(verifyWatchEvidence(sealed.dir)).toMatchObject({
+        integrity: { ok: true, problems: [] },
+        verified: true,
+        selectionConfirmed: false,
+        recordedOutcome: "OPERATOR_CANCELLED",
+      });
+      expect((await cliVerify(sealed.projectRoot, sealed.dir)).exitCode).toBe(
+        WATCH_EXIT_CODES.NOT_CONFIRMED,
+      );
+    }
+
+    // The recorded timestamp must itself be a nonnegative safe integer before it is compared with
+    // the window. Missing, nonnumeric and fractional values (the exchange record and its ledger
+    // entry re-forged together, manifest hashes recomputed) fail integrity by name.
+    const base = sealM210(env, cancelledAfterDispatchAt(NOTIFY_AT + 210_000), {
+      terminalCause: cause,
+      runName: "m210-cancel-timestamp-base",
+    });
+    expect(verifyWatchEvidence(base.dir).integrity).toEqual({ ok: true, problems: [] });
+    const bad: [string, (o: Loose) => void][] = [
+      ["missing", (o) => delete o.dispatchedAtMs],
+      ["nonnumeric", (o) => (o.dispatchedAtMs = String(NOTIFY_AT + 210_000))],
+      ["fractional", (o) => (o.dispatchedAtMs = NOTIFY_AT + 210_000.5)],
+    ];
+    for (const [label, set] of bad) {
+      const d = copyRun(base.dir, `m210-cancel-timestamp-${label}`);
+      reforge(d, {
+        "exchanges/0002.json": set,
+        [WATCH_EVIDENCE_FILES.requestLedger]: (l) => set((l.entries as Loose[])[1]!),
+      });
+      const v = verifyWatchEvidence(d);
+      expect(v, label).toMatchObject({
+        integrity: { ok: false, problems: ["MARKET_DISPATCH_TIMESTAMP_INVALID:2"] },
+        verified: false,
+        selectionConfirmed: false,
+        confirmedTarget: null,
+        recordedOutcome: "OPERATOR_CANCELLED",
+        terminalCause: { code: "OPERATOR_CANCELLED", stage: "VALIDATION" },
+        rederivation: { status: "NOT_ELIGIBLE", recordedOutcome: "OPERATOR_CANCELLED" },
+      });
+      expect(v.completeness.reasons, label).toEqual([
+        "TERMINAL_CAUSE:OPERATOR_CANCELLED",
+        "OUTCOME:OPERATOR_CANCELLED",
+        "MARKET_DISPATCH_TIMESTAMP_INVALID:2",
+      ]);
+      expect(await cliVerify(base.projectRoot, d), label).toMatchObject({
+        mode: "VERIFY",
+        exitCode: WATCH_EXIT_CODES.INTEGRITY_FAILED,
+        verification: {
+          integrity: { ok: false, problems: ["MARKET_DISPATCH_TIMESTAMP_INVALID:2"] },
+          selectionConfirmed: false,
+          confirmedTarget: null,
+        },
+      });
+    }
+  });
+
+  it("DE-06: a cancellation during the 210 s wait seals and verifies as a valid, unconfirmed run", async () => {
+    const env = await captureM210();
+    const controller = new AbortController();
+    env.sched.at(NOTIFY_AT + 100_000, () => controller.abort());
+    const calls: string[] = [];
+    const cancelled = await drive(
+      env.sched,
+      executeWatchCandidateValidation({
+        watchResult: env.watchResult,
+        rpcUrl: RPC_URL,
+        clock: () => env.sched.now,
+        timers: env.timers,
+        fetchFn: freshAt(env, { calls }),
+        watchPolicy: M210.watchPolicy,
+        abortSignal: controller.signal,
+      }),
+    );
+    expect(cancelled).toMatchObject({
+      outcome: "OPERATOR_CANCELLED",
+      reason: "OPERATOR_CANCELLED: during the scheduled market-check wait",
+      httpAttempts: 1,
+    });
+    expect(calls).toHaveLength(1);
+    const sealed = sealM210(env, cancelled, {
+      terminalCause: { code: "OPERATOR_CANCELLED", stage: "VALIDATION", detail: null },
+      runName: "m210-cancel-during-wait",
+    });
+    expect(sealed.result).toMatchObject({ ok: true, recordedOutcome: "OPERATOR_CANCELLED" });
+    const v = verifyWatchEvidence(sealed.dir);
+    expect(v).toMatchObject({
+      integrity: { ok: true, problems: [] },
+      verified: true,
+      selectionConfirmed: false,
+      confirmedTarget: null,
+      recordedOutcome: "OPERATOR_CANCELLED",
+      terminalCause: { code: "OPERATOR_CANCELLED", stage: "VALIDATION" },
+      rederivation: { status: "NOT_ELIGIBLE", recordedOutcome: "OPERATOR_CANCELLED" },
+    });
+    expect(v.completeness.reasons).toEqual([
+      "TERMINAL_CAUSE:OPERATOR_CANCELLED",
+      "OUTCOME:OPERATOR_CANCELLED",
+    ]);
+    const cli = await runFreshAmmV4Watch(
+      ["--verify", path.relative(sealed.projectRoot, sealed.dir)],
+      { projectRoot: sealed.projectRoot, log: () => {} },
+    );
+    expect(cli).toMatchObject({
+      exitCode: WATCH_EXIT_CODES.NOT_CONFIRMED,
+      verification: { integrity: { ok: true, problems: [] }, selectionConfirmed: false },
+    });
   });
 });

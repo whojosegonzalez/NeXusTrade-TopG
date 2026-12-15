@@ -22,7 +22,15 @@ import {
   WATCH_RUN_POLICY_15M,
   WATCH_RUN_POLICY_4H,
   WATCH_RUN_POLICY_4H_R1,
+  WATCH_RUN_POLICY_4H_R1_M210,
   WATCH_TIMING_TOLERANCE_MS,
+  DELAYED_MARKET_WATCH_VALIDATION_LIMITS,
+  FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY,
+  FOUR_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
+  MARKET_DISPATCH_CUTOFF_REACHED,
+  MARKET_DISPATCH_WINDOW_EMPTY,
+  computeWatchMarketDispatchWindow,
+  resolveWatchValidationLimits,
   reviewedWatchRunPolicyForRecord,
   watchHistoryPolicyViolations,
   type ReviewedWatchRunPolicy,
@@ -39,6 +47,7 @@ import {
   BoundedAmmV4CreationWatch,
   DEFAULT_CREATION_WATCH_LIMITS,
   FOUR_HOUR_CREATION_WATCH_LIMITS,
+  FOUR_HOUR_RECONNECT_WATCH_LIMITS,
   type BoundedAmmV4CreationWatchLimits,
   type BoundedAmmV4CreationWatchResult,
 } from "./BoundedAmmV4CreationWatch.js";
@@ -1209,11 +1218,13 @@ describe("AmmV4WatchCandidateValidation reviewed watch policies (15 min and 4 h)
       maxIncomingMessages: 100,
       maxPayloadBytes: 1_048_576,
     });
-    // The one-reconnect policy joins as a third entry; the two earlier entries are unchanged.
+    // The one-reconnect policy joins as a third entry and the delayed-market policy as a fourth;
+    // the earlier entries are unchanged.
     expect(REVIEWED_WATCH_RUN_POLICIES).toEqual([
       WATCH_RUN_POLICY_15M,
       WATCH_RUN_POLICY_4H,
       WATCH_RUN_POLICY_4H_R1,
+      WATCH_RUN_POLICY_4H_R1_M210,
     ]);
     expect(Object.isFrozen(REVIEWED_WATCH_RUN_POLICIES)).toBe(true);
     expect(WATCH_RUN_POLICY_15M).toMatchObject({
@@ -1237,7 +1248,16 @@ describe("AmmV4WatchCandidateValidation reviewed watch policies (15 min and 4 h)
       ] as const) {
         expect(p.sealed[k], `${p.name} ${k}`).toBe(p.collectorLimits[k]);
       }
-      expect(p.overallSessionDeadlineMs).toBe(p.collectorLimits.watchCeilingMs + 30_000);
+      expect(p.overallSessionDeadlineMs).toBe(
+        p.collectorLimits.watchCeilingMs + p.validationLimits.validationWindowMs,
+      );
+    }
+    // The three earlier policies keep the default validation limits (30 s window, 930 s or
+    // 14,430 s backstop) and dispatch the market request as soon as the transaction qualifies.
+    for (const p of [WATCH_RUN_POLICY_15M, WATCH_RUN_POLICY_4H, WATCH_RUN_POLICY_4H_R1]) {
+      expect(p.validationLimits, p.name).toBe(DEFAULT_WATCH_VALIDATION_LIMITS);
+      expect(p.marketDispatchDelayMs, p.name).toBeNull();
+      expect(p.overallSessionDeadlineMs, p.name).toBe(p.collectorLimits.watchCeilingMs + 30_000);
     }
     // Lookup is by content (key order irrelevant); anything else is not reviewed.
     expect(reviewedWatchRunPolicyForRecord({ ...REVIEWED_WATCH_POLICY })).toBe(
@@ -1714,5 +1734,500 @@ describe("AmmV4WatchCandidateValidation: every watch history is judged by its bo
       "OUTGOING_FRAMES_INVALID",
       "MESSAGE_FRAMES_INCONSISTENT",
     ]);
+  });
+});
+
+describe("AmmV4WatchCandidateValidation: the delayed market check (AMM_V4_WATCH_4H_R1_M210_V1)", () => {
+  const M210 = FOUR_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY;
+  const R1 = FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY;
+  /** Notification receipt (r) of the default script: watch start + 10 s, on a second boundary. */
+  const R = NOTIFY_AT;
+  /**
+   * Watch 05's sealed market response, byte for byte (exchanges/0002.json: HTTP 200, 38 bytes,
+   * received 454 ms after the notification). The only observed input here; everything else is
+   * SYNTHETIC.
+   */
+  const WATCH05_PAIRS_NULL = Buffer.from('{"schemaVersion":"1.0.0","pairs":null}', "utf8");
+  const WATCH05_PAIRS_NULL_SHA256 =
+    "3ed91fc5d32dde18de933f252927edabd035d03668a2fd13a17c6c17c2c58e0d";
+
+  /**
+   * SYNTHETIC chain and market for a pool created at receipt `r`: block time at the receipt second,
+   * the instruction's open time 28 s earlier, and (unless a raw body is given) a SYNTHETIC
+   * DexScreener listing of exactly the decoded pool and mint, created at `r`.
+   */
+  const freshFetch = (
+    env: Env,
+    r: number,
+    o: { calls?: { url: string }[]; marketRawBody?: Buffer; rpcStatus?: number } = {},
+  ) =>
+    makeMockFetch(env.sched, {
+      rpcResponse: {
+        jsonrpc: "2.0",
+        id: 1,
+        result: initTransactionResult({
+          signature: VALID_SIG_A,
+          slot: 250_000,
+          blockTime: Math.floor(r / 1000),
+          openTime: Math.floor(r / 1000) - 28,
+        }),
+      },
+      marketResponse: marketResponse(r),
+      ...(o.marketRawBody ? { marketRawBody: o.marketRawBody } : {}),
+      ...(o.rpcStatus !== undefined ? { rpcStatus: o.rpcStatus } : {}),
+      ...(o.calls ? { onCall: (c: { url: string }) => o.calls!.push(c) } : {}),
+    });
+
+  const capture = () => captureWatch(DEFAULT_SCRIPT, FOUR_HOUR_RECONNECT_WATCH_LIMITS);
+
+  /** Timers that fire the scheduled market wait (the one long timer near 210 s) at `wakeAt`. */
+  const wakeWaitAt = (env: Env, wakeAt: number, armed: number[] = []) => ({
+    setTimeout: (fn: () => void, ms: number) => {
+      armed.push(ms);
+      const isWait = ms >= 200_000 && ms < 211_000;
+      return env.sched.add(fn, isWait ? wakeAt - env.sched.now : ms, "provider");
+    },
+    clearTimeout: (h: unknown) => env.sched.clear(h),
+  });
+
+  it("DM-01: a fourth, distinct reviewed policy: one-reconnect watch, 225 s window, market at receipt + 210 s", () => {
+    expect(M210).toEqual({
+      policyId: "AMM_V4_WATCH_4H_R1_M210_V1",
+      watchCeilingMs: 14_400_000,
+      ackTimeoutMs: 5_000,
+      maxIncomingMessages: 100,
+      maxPayloadBytes: 1_048_576,
+      reconnect: R1.reconnect,
+      marketCheck: { dispatchDelayAfterReceiptMs: 210_000, validationWindowMs: 225_000 },
+    });
+    expect(WATCH_RUN_POLICY_4H_R1_M210).toMatchObject({
+      name: "4h-r1-m210",
+      id: "AMM_V4_WATCH_4H_R1_M210_V1",
+      sealed: M210,
+      collectorLimits: FOUR_HOUR_RECONNECT_WATCH_LIMITS,
+      overallSessionDeadlineMs: 14_625_000,
+      validationLimits: DELAYED_MARKET_WATCH_VALIDATION_LIMITS,
+      marketDispatchDelayMs: 210_000,
+    });
+    // Only the window differs from the defaults: still 2 requests, 10 s timeout, same pacing.
+    expect(DELAYED_MARKET_WATCH_VALIDATION_LIMITS).toEqual({
+      ...DEFAULT_WATCH_VALIDATION_LIMITS,
+      validationWindowMs: 225_000,
+    });
+    expect(DELAYED_MARKET_WATCH_VALIDATION_LIMITS.maxHttpAttempts).toBe(2);
+    expect(DELAYED_MARKET_WATCH_VALIDATION_LIMITS.requestTimeoutMs).toBe(10_000);
+    // The records select their own policy only; neither can be read as the other.
+    expect(reviewedWatchRunPolicyForRecord({ ...M210 })).toBe(WATCH_RUN_POLICY_4H_R1_M210);
+    expect(reviewedWatchRunPolicyForRecord({ ...R1 })).toBe(WATCH_RUN_POLICY_4H_R1);
+    for (const record of [
+      { ...M210, marketCheck: undefined },
+      { ...R1, marketCheck: M210.marketCheck },
+      { ...M210, marketCheck: { ...M210.marketCheck, dispatchDelayAfterReceiptMs: 0 } },
+      { ...M210, marketCheck: { ...M210.marketCheck, validationWindowMs: 600_000 } },
+      { ...M210, reconnect: undefined },
+    ]) {
+      expect(reviewedWatchRunPolicyForRecord(record), JSON.stringify(record)).toBeNull();
+    }
+    // Overrides only tighten, against the bound policy's own limits; the default is unchanged.
+    expect(resolveWatchValidationLimits()).toEqual(DEFAULT_WATCH_VALIDATION_LIMITS);
+    expect(resolveWatchValidationLimits({ validationWindowMs: 600_000 })).toMatchObject({
+      validationWindowMs: 30_000,
+    });
+    expect(
+      resolveWatchValidationLimits(
+        { validationWindowMs: 600_000, maxHttpAttempts: 9, requestTimeoutMs: 60_000 },
+        DELAYED_MARKET_WATCH_VALIDATION_LIMITS,
+      ),
+    ).toMatchObject({ validationWindowMs: 225_000, maxHttpAttempts: 2, requestTimeoutMs: 10_000 });
+  });
+
+  it("DM-02: the dispatch window: not before receipt + 210 s, cutoff = effective deadline - 10 s (exclusive)", async () => {
+    const env = await capture();
+    const v = validateWatchedDiscoveryEvidence(env.watchResult, { watchPolicy: M210 });
+    if (!v.ok) throw new Error(`fixture: ${v.reason}`);
+    const d = v.discovery;
+    expect(d.notificationReceivedAtMs).toBe(R);
+    const ctx = { watchPolicy: M210 };
+    expect(computeWatchValidationDeadline(d, ctx)).toBe(R + 225_000);
+    expect(computeWatchMarketDispatchWindow(d, ctx)).toEqual({
+      notBeforeAtMs: R + 210_000,
+      cutoffAtMs: R + 215_000,
+      validationDeadlineAtMs: R + 225_000,
+      open: true,
+    });
+    // Every earlier policy dispatches at once: no window, and its own 30 s deadline.
+    for (const watchPolicy of [
+      undefined,
+      REVIEWED_WATCH_POLICY,
+      FOUR_HOUR_REVIEWED_WATCH_POLICY,
+      R1,
+    ]) {
+      expect(computeWatchMarketDispatchWindow(d, { watchPolicy })).toBeNull();
+      expect(computeWatchValidationDeadline(d, { watchPolicy })).toBe(R + 30_000);
+    }
+    // The cutoff follows the EFFECTIVE deadline: a stricter caller deadline moves it, and a
+    // deadline at or before receipt + 220 s leaves no admissible dispatch time.
+    expect(
+      computeWatchMarketDispatchWindow(d, { ...ctx, overallDeadlineAtMs: R + 220_001 }),
+    ).toMatchObject({ cutoffAtMs: R + 210_001, open: true });
+    expect(
+      computeWatchMarketDispatchWindow(d, { ...ctx, overallDeadlineAtMs: R + 220_000 }),
+    ).toMatchObject({ cutoffAtMs: R + 210_000, open: false });
+    // A tighter request timeout moves the cutoff later (the window can only tighten overall).
+    expect(
+      computeWatchMarketDispatchWindow(d, { ...ctx, limits: { requestTimeoutMs: 5_000 } }),
+    ).toMatchObject({ cutoffAtMs: R + 220_000 });
+  });
+
+  it("DM-03: SYNTHETIC listing: the transaction at once, the market at exactly receipt + 210 s, two requests, a target", async () => {
+    const env = await capture();
+    const calls: { url: string }[] = [];
+    const callTimes: number[] = [];
+    const fetchFn = freshFetch(env, R, { calls });
+    const result = await validate(env, {
+      fetchFn: (async (input: unknown, init?: RequestInit) => {
+        callTimes.push(env.sched.now);
+        return fetchFn(input as string, init);
+      }) as typeof fetch,
+      watchPolicy: M210,
+    });
+    expect(result).toMatchObject({ ok: true, outcome: "TARGET_SELECTED", httpAttempts: 2 });
+    expect(result.validationDeadlineAtMs).toBe(R + 225_000);
+    expect(calls.map((c) => c.url.startsWith(TEST_RPC_URL))).toEqual([true, false]);
+    expect(callTimes[0]! - R).toBeLessThan(1_000);
+    expect(callTimes[1]).toBe(R + 210_000);
+    const [tx, market] = result.exchanges;
+    expect(tx!.purpose).toBe("PRECHECK_TRANSACTION");
+    expect(market).toMatchObject({
+      purpose: "PRECHECK_MARKET",
+      dispatchedAtMs: R + 210_000,
+      completedAtMs: R + 210_100,
+    });
+    // Exact pool, mint and WSOL quote; the age source is the SYNTHETIC pairCreatedAt (= receipt).
+    expect(result.target).toMatchObject({
+      poolId: POOL,
+      mintAddress: MINT,
+      quoteMint: WSOL_MINT,
+      market: { pairCreatedAtMs: R, receivedAtMs: R + 210_100, ageSecAtReceipt: 210 },
+      startWindow: { opensAtMs: R + 240_000, closesAtMs: R + 760_000 },
+    });
+    // The pure rules re-derive it from the records under the bound policy only.
+    expect(
+      evaluateWatchCandidateEvidence(result.discovery!, result.exchanges, { watchPolicy: M210 }),
+    ).toMatchObject({ outcome: "TARGET_SELECTED", target: result.target });
+    expect(
+      evaluateWatchCandidateEvidence(result.discovery!, result.exchanges, { watchPolicy: R1 }),
+    ).toMatchObject({
+      outcome: "EXCHANGE_EVIDENCE_INVALID",
+      reason: "EXCHANGE_2_AFTER_VALIDATION_DEADLINE",
+    });
+  });
+
+  it("DM-04: Watch 05's sealed pairs:null response stays MARKET_NONMATCH / MALFORMED_RESPONSE under both policies", async () => {
+    expect(WATCH05_PAIRS_NULL.length).toBe(38);
+    expect(sha256(WATCH05_PAIRS_NULL)).toBe(WATCH05_PAIRS_NULL_SHA256);
+    // Delayed: the same bytes at receipt + 210 s (SYNTHETIC timing) are still not a listing.
+    const env = await capture();
+    const delayed = await validate(env, {
+      fetchFn: freshFetch(env, R, { marketRawBody: WATCH05_PAIRS_NULL }),
+      watchPolicy: M210,
+    });
+    expect(delayed).toMatchObject({
+      ok: false,
+      outcome: "MARKET_NONMATCH",
+      reason: "MALFORMED_RESPONSE",
+      target: null,
+      httpAttempts: 2,
+    });
+    expect(delayed.exchanges[1]).toMatchObject({
+      dispatchedAtMs: R + 210_000,
+      response: { receivedBytesSha256: WATCH05_PAIRS_NULL_SHA256, retainedBytes: 38 },
+    });
+    // Immediate (the one-reconnect policy, as Watch 05 ran): the same outcome within the 30 s window.
+    const env2 = await capture();
+    const immediate = await validate(env2, {
+      fetchFn: freshFetch(env2, R, { marketRawBody: WATCH05_PAIRS_NULL }),
+      watchPolicy: R1,
+    });
+    expect(immediate).toMatchObject({
+      outcome: "MARKET_NONMATCH",
+      reason: "MALFORMED_RESPONSE",
+      httpAttempts: 2,
+    });
+    expect(immediate.exchanges[1]!.dispatchedAtMs - R).toBeLessThan(1_000);
+  });
+
+  it("DM-05: early boundary: a market request before receipt + 210 s is never sent and never verifies", async () => {
+    // Acquisition: a wait timer that fires 1 ms early is re-armed; the request goes at 210 s.
+    const env = await capture();
+    const armed: number[] = [];
+    const early = await validate(env, {
+      fetchFn: freshFetch(env, R),
+      watchPolicy: M210,
+      timers: wakeWaitAt(env, R + 209_999, armed),
+    });
+    expect(early).toMatchObject({ outcome: "TARGET_SELECTED", httpAttempts: 2 });
+    expect(early.exchanges[1]!.dispatchedAtMs).toBe(R + 210_000);
+    expect(armed).toContain(1);
+    // Evidence: the same records with the market request 1 ms earlier are refused.
+    const at = (dispatchedAtMs: number) =>
+      early.exchanges.map((ex, i) =>
+        i === 1 ? { ...ex, dispatchedAtMs, completedAtMs: dispatchedAtMs + 100 } : ex,
+      );
+    const ctx = { watchPolicy: M210 };
+    expect(evaluateWatchCandidateEvidence(early.discovery!, at(R + 209_999), ctx)).toMatchObject({
+      outcome: "EXCHANGE_EVIDENCE_INVALID",
+      reason: "MARKET_REQUEST_BEFORE_SCHEDULED_DISPATCH",
+    });
+    expect(evaluateWatchCandidateEvidence(early.discovery!, at(R + 210_000), ctx)).toMatchObject({
+      outcome: "TARGET_SELECTED",
+    });
+    // An immediate request (Watch 05's timing) is not admissible under this policy.
+    expect(evaluateWatchCandidateEvidence(early.discovery!, at(R + 118), ctx)).toMatchObject({
+      outcome: "EXCHANGE_EVIDENCE_INVALID",
+      reason: "MARKET_REQUEST_BEFORE_SCHEDULED_DISPATCH",
+    });
+  });
+
+  it("DM-06: late boundary: admitted strictly before receipt + 215 s; at the cutoff nothing is sent", async () => {
+    // A wait that wakes 1 ms before the cutoff: the request is admitted and completes in time.
+    const env = await capture();
+    const last = await validate(env, {
+      fetchFn: freshFetch(env, R),
+      watchPolicy: M210,
+      timers: wakeWaitAt(env, R + 214_999),
+    });
+    expect(last).toMatchObject({ outcome: "TARGET_SELECTED", httpAttempts: 2 });
+    expect(last.exchanges[1]).toMatchObject({
+      dispatchedAtMs: R + 214_999,
+      completedAtMs: R + 215_099,
+    });
+    expect(last.target!.market.ageSecAtReceipt).toBe(215);
+    // A wait that wakes at the cutoff (a stalled event loop): refused before admission, one request.
+    const env2 = await capture();
+    const calls: { url: string }[] = [];
+    const missed = await validate(env2, {
+      fetchFn: freshFetch(env2, R, { calls }),
+      watchPolicy: M210,
+      timers: wakeWaitAt(env2, R + 215_000),
+    });
+    expect(missed).toMatchObject({
+      ok: false,
+      outcome: "VALIDATION_DEADLINE_EXPIRED",
+      reason: MARKET_DISPATCH_CUTOFF_REACHED,
+      target: null,
+      httpAttempts: 1,
+    });
+    expect(missed.exchanges).toHaveLength(1);
+    expect(calls).toHaveLength(1);
+    expect(missed.completedAtMs).toBe(R + 215_000);
+    // Evidence: a market request at or after the cutoff never verifies; one before it does.
+    const at = (dispatchedAtMs: number) =>
+      last.exchanges.map((ex, i) =>
+        i === 1 ? { ...ex, dispatchedAtMs, completedAtMs: dispatchedAtMs + 100 } : ex,
+      );
+    const ctx = { watchPolicy: M210 };
+    expect(evaluateWatchCandidateEvidence(last.discovery!, at(R + 215_000), ctx)).toMatchObject({
+      outcome: "EXCHANGE_EVIDENCE_INVALID",
+      reason: "MARKET_REQUEST_AT_OR_AFTER_DISPATCH_CUTOFF",
+    });
+    expect(evaluateWatchCandidateEvidence(last.discovery!, at(R + 214_999), ctx)).toMatchObject({
+      outcome: "TARGET_SELECTED",
+    });
+    // The records of the missed dispatch show no market exchange; the acquisition outcome is the
+    // one sealed (the verifier preserves it as an acquisition event).
+    expect(evaluateWatchCandidateEvidence(missed.discovery!, missed.exchanges, ctx)).toMatchObject({
+      outcome: "MARKET_EVIDENCE_UNAVAILABLE",
+    });
+  });
+
+  it("DM-07: near four hours: a capture 1 s before the ceiling keeps the full 225 s; the backstop never cuts the schedule", async () => {
+    const LATE_AT_MS = 14_399_000;
+    const r = START_MS + LATE_AT_MS;
+    const env = await captureWatch(
+      [
+        { atMs: 600, data: ACK },
+        { atMs: LATE_AT_MS, data: notificationFrame() },
+      ],
+      FOUR_HOUR_RECONNECT_WATCH_LIMITS,
+    );
+    expect(env.watchResult.status).toBe("NOTIFICATION_CAPTURED");
+    const result = await validate(env, { fetchFn: freshFetch(env, r), watchPolicy: M210 });
+    expect(result).toMatchObject({ outcome: "TARGET_SELECTED", httpAttempts: 2 });
+    // min(r + 225 s, watch start + 14,625 s = r + 226 s) = r + 225 s.
+    expect(result.validationDeadlineAtMs).toBe(r + 225_000);
+    expect(result.exchanges[1]!.dispatchedAtMs).toBe(r + 210_000);
+    expect(result.exchanges[1]!.dispatchedAtMs).toBe(START_MS + 14_609_000);
+    // Pure boundaries on the same discovery: the latest receipt a valid history can carry is
+    // watch start + 14,399,999 ms (frames lie strictly inside the ceiling): its window is open.
+    const d = result.discovery!;
+    const ctx = { watchPolicy: M210 };
+    const atReceipt = (ms: number) => ({ ...d, notificationReceivedAtMs: START_MS + ms });
+    expect(computeWatchMarketDispatchWindow(atReceipt(14_399_999), ctx)).toEqual({
+      notBeforeAtMs: START_MS + 14_609_999,
+      cutoffAtMs: START_MS + 14_614_999,
+      validationDeadlineAtMs: START_MS + 14_624_999,
+      open: true,
+    });
+    // Only a receipt the verifier would refuse (5 s past the ceiling) could close it.
+    const beyond = atReceipt(14_405_000);
+    expect(computeWatchMarketDispatchWindow(beyond, ctx)).toMatchObject({
+      validationDeadlineAtMs: START_MS + 14_625_000,
+      cutoffAtMs: START_MS + 14_615_000,
+      open: false,
+    });
+    expect(evaluateWatchCandidateEvidence(beyond, [], ctx)).toMatchObject({
+      outcome: "TRANSACTION_EVIDENCE_UNAVAILABLE",
+    });
+  });
+
+  it("DM-08: an effective deadline that leaves no dispatch time sends no market request and waits for nothing", async () => {
+    const env = await capture();
+    const calls: { url: string }[] = [];
+    const result = await validate(env, {
+      fetchFn: freshFetch(env, R, { calls }),
+      watchPolicy: M210,
+      overallDeadlineAtMs: R + 220_000,
+    });
+    expect(result).toMatchObject({
+      ok: false,
+      outcome: "VALIDATION_DEADLINE_EXPIRED",
+      reason: MARKET_DISPATCH_WINDOW_EMPTY,
+      httpAttempts: 1,
+    });
+    expect(calls).toHaveLength(1);
+    expect(result.completedAtMs - R).toBeLessThan(1_000);
+    // The pure rules decide the same from the numbers alone.
+    expect(
+      evaluateWatchCandidateEvidence(result.discovery!, result.exchanges, {
+        watchPolicy: M210,
+        overallDeadlineAtMs: R + 220_000,
+      }),
+    ).toMatchObject({
+      outcome: "VALIDATION_DEADLINE_EXPIRED",
+      reason: MARKET_DISPATCH_WINDOW_EMPTY,
+    });
+  });
+
+  it("DM-09: cancellation during the scheduled wait ends at once with the transaction evidence only", async () => {
+    const env = await capture();
+    const { controller, registered } = trackedController();
+    env.sched.at(R + 100_000, () => controller.abort());
+    const calls: { url: string }[] = [];
+    const result = await validate(env, {
+      fetchFn: freshFetch(env, R, { calls }),
+      watchPolicy: M210,
+      abortSignal: controller.signal,
+    });
+    expect(result).toMatchObject({
+      ok: false,
+      outcome: "OPERATOR_CANCELLED",
+      reason: "OPERATOR_CANCELLED: during the scheduled market-check wait",
+      httpAttempts: 1,
+    });
+    expect(result.completedAtMs).toBe(R + 100_000);
+    expect(calls).toHaveLength(1);
+    expect(registered.size).toBe(0);
+  });
+
+  it("DM-10: a failed or non-qualifying transaction ends validation at once (no wait, no market request)", async () => {
+    const env = await capture();
+    const calls: { url: string }[] = [];
+    const failed = await validate(env, {
+      fetchFn: freshFetch(env, R, { calls, rpcStatus: 500 }),
+      watchPolicy: M210,
+    });
+    expect(failed).toMatchObject({ outcome: "TRANSACTION_REQUEST_FAILED", httpAttempts: 1 });
+    expect(failed.completedAtMs - R).toBeLessThan(1_000);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("DM-12: stepping clock: the last owner check passes, the session's dispatch timestamp lands exactly on the cutoff, and nothing is sent or charged", async () => {
+    const cutoff = R + 215_000;
+    /** From `armAt` on, every clock read is 1 ms later than the one before (deterministic). */
+    const stepping = (env: Env, armAt: number) => {
+      let k = 0;
+      const reads: number[] = [];
+      const clock = () => {
+        if (env.sched.now < armAt) return env.sched.now;
+        const t = env.sched.now + k++;
+        reads.push(t);
+        return t;
+      };
+      return { clock, reads };
+    };
+    const run = async (wakeAt: number) => {
+      const env = await capture();
+      const calls: { url: string }[] = [];
+      const step = stepping(env, wakeAt);
+      const result = await validate(env, {
+        fetchFn: freshFetch(env, R, { calls }),
+        watchPolicy: M210,
+        timers: wakeWaitAt(env, wakeAt),
+        clock: step.clock,
+      });
+      return { result, calls, reads: step.reads };
+    };
+
+    // Probe: how many stepped reads come before the session's dispatch timestamp.
+    const probe = await run(R + 210_000);
+    expect(probe.result.outcome).toBe("TARGET_SELECTED");
+    const d = probe.result.exchanges[1]!.dispatchedAtMs - (R + 210_000);
+    expect(d).toBeGreaterThan(2);
+    expect(probe.reads[d]).toBe(probe.result.exchanges[1]!.dispatchedAtMs);
+
+    // The same read pattern one ms earlier: every owner check passes and the timestamp is
+    // cutoff - 1, inside the window: dispatched and charged.
+    const inside = await run(cutoff - d - 1);
+    expect(inside.result).toMatchObject({ outcome: "TARGET_SELECTED", httpAttempts: 2 });
+    expect(inside.result.exchanges[1]!.dispatchedAtMs).toBe(cutoff - 1);
+
+    // Shifted by 1 ms: the owner checks read at most cutoff - 1 (all before the timestamp read) and
+    // pass; the session's timestamp is exactly the cutoff and is refused DISPATCH_WINDOW_CLOSED.
+    const race = await run(cutoff - d);
+    expect(race.reads.slice(0, d).every((t) => t < cutoff)).toBe(true);
+    expect(race.reads[d]).toBe(cutoff);
+    expect(race.result).toMatchObject({
+      outcome: "VALIDATION_DEADLINE_EXPIRED",
+      reason: MARKET_DISPATCH_CUTOFF_REACHED,
+      httpAttempts: 1,
+    });
+    expect(race.result.exchanges).toHaveLength(1);
+    expect(race.result.exchanges.map((e) => e.lane)).toEqual(["SOLANA_RPC"]);
+    expect(race.calls).toHaveLength(1);
+  });
+
+  it("DM-11: a wait timer that keeps firing early is re-armed at most 5 times; then nothing is sent (fail closed)", async () => {
+    const env = await capture();
+    const calls: { url: string }[] = [];
+    const waits: number[] = [];
+    // Every wait timer (aimed at receipt + 210 s) fires at once, without the clock moving.
+    const timers = {
+      setTimeout: (fn: () => void, ms: number) => {
+        const isWait = env.sched.now + ms === R + 210_000;
+        if (isWait) waits.push(ms);
+        return env.sched.add(fn, isWait ? 0 : ms, "provider");
+      },
+      clearTimeout: (h: unknown) => env.sched.clear(h),
+    };
+    const result = await validate(env, {
+      fetchFn: freshFetch(env, R, { calls }),
+      watchPolicy: M210,
+      timers,
+    });
+    expect(waits).toHaveLength(5);
+    expect(result).toMatchObject({
+      outcome: "MARKET_REQUEST_FAILED",
+      reason: "MARKET_DISPATCH_BEFORE_SCHEDULE",
+      httpAttempts: 1,
+    });
+    expect(result.exchanges).toHaveLength(1);
+    expect(calls).toHaveLength(1);
+    expect(env.sched.now).toBeLessThan(R + 210_000);
+    // The records alone (one exchange, an open window) cannot show the refusal: not a selection.
+    expect(
+      evaluateWatchCandidateEvidence(result.discovery!, result.exchanges, { watchPolicy: M210 })
+        .outcome,
+    ).not.toBe("TARGET_SELECTED");
   });
 });
