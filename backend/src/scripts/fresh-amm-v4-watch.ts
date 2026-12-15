@@ -33,7 +33,8 @@
  * Exit codes: 0 help, dry run, or a sealed (or verified) run whose selection is confirmed;
  * 1 invalid arguments, configuration or output location (nothing opened or written), or an
  * unexpected error; 3 sealed or verified with integrity but no confirmed selection; 4 integrity
- * failure; 5 sealing failed (nothing reacquired).
+ * failure; 5 sealing failed (nothing reacquired); 6 the process did not end within 10 s after its
+ * result (the shutdown timeout below; it overrides every other code, 0 included).
  */
 
 import path from "node:path";
@@ -132,6 +133,8 @@ export const WATCH_EXIT_CODES = Object.freeze({
   NOT_CONFIRMED: 3,
   INTEGRITY_FAILED: 4,
   SEAL_FAILED: 5,
+  /** The CLI process did not end within WATCH_CLI_SHUTDOWN_TIMEOUT_MS after its result. */
+  SHUTDOWN_TIMEOUT: 6,
 });
 
 export const WATCH_USAGE = [
@@ -145,7 +148,8 @@ export const WATCH_USAGE = [
   "  --live            Acquire: one bounded watch, validation and sealing (separate approval required).",
   "  --verify <dir>    Verify a sealed watch run offline under the policy it recorded (no network).",
   "Exit codes: 0 confirmed or informational, 1 invalid input or error, 3 not confirmed,",
-  "            4 integrity failure, 5 sealing failed.",
+  "            4 integrity failure, 5 sealing failed, 6 the process did not end within 10 s",
+  "            after its result (shutdown timeout; overrides the intended code, 0 included).",
 ].join("\n");
 
 export type WatchTimers = PaperRequestSessionTimers;
@@ -681,6 +685,47 @@ async function runLive(a: {
   };
 }
 
+/** How long the CLI lets Node end on its own after the result before the shutdown timeout. */
+export const WATCH_CLI_SHUTDOWN_TIMEOUT_MS = 10_000;
+
+/** The part of `process` the CLI ending uses (injected in tests). */
+export interface WatchCliProcess {
+  exitCode?: number | string | null | undefined;
+  exit(code?: number): never;
+}
+
+export interface WatchCliEndingDeps {
+  readonly proc?: WatchCliProcess | undefined;
+  readonly setTimer?: ((fn: () => void, ms: number) => { unref(): unknown }) | undefined;
+  readonly report?: ((line: string) => void) | undefined;
+}
+
+/**
+ * Ends the CLI with `code` through Node's natural shutdown (`process.exitCode`), never with an
+ * immediate `process.exit()`. On Windows (Node 24.17.0), exiting at once right after a fetch()
+ * response could abort the process in libuv (`!(handle->flags & UV_HANDLE_CLOSING)`,
+ * src\win\async.c:94, exit 0xC0000409) while V8 was still optimizing undici's WebAssembly HTTP
+ * parser on a background thread (Watch 08). The natural shutdown disposes V8 first.
+ *
+ * One unreferenced timer bounds the shutdown: it fires only if something still holds the event
+ * loop after WATCH_CLI_SHUTDOWN_TIMEOUT_MS. It then reports the timeout on standard error and exits
+ * with SHUTDOWN_TIMEOUT (6) whatever the intended code was, 0 included, so a run that did not end
+ * as designed never reads as confirmed. Sealed evidence is not touched.
+ */
+export function endWatchCliProcess(code: number, deps: WatchCliEndingDeps = {}): void {
+  const proc = deps.proc ?? process;
+  const setTimer = deps.setTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
+  const report = deps.report ?? ((line: string) => console.error(line));
+  proc.exitCode = code;
+  setTimer(() => {
+    report(
+      `[FRESH_AMM_V4_WATCH_SHUTDOWN_TIMEOUT] the process did not end within ${WATCH_CLI_SHUTDOWN_TIMEOUT_MS} ms after its result (intended exit ${code}); exiting with ${WATCH_EXIT_CODES.SHUTDOWN_TIMEOUT}`,
+    );
+    proc.exitCode = WATCH_EXIT_CODES.SHUTDOWN_TIMEOUT;
+    proc.exit(WATCH_EXIT_CODES.SHUTDOWN_TIMEOUT);
+  }, WATCH_CLI_SHUTDOWN_TIMEOUT_MS).unref();
+}
+
 if (process.argv[1] && process.argv[1].endsWith("fresh-amm-v4-watch.ts")) {
   const controller = new AbortController();
   const onSignal = () => controller.abort();
@@ -688,11 +733,11 @@ if (process.argv[1] && process.argv[1].endsWith("fresh-amm-v4-watch.ts")) {
   runFreshAmmV4Watch(process.argv.slice(2), { signal: controller.signal })
     .then((r) => {
       process.removeListener("SIGINT", onSignal);
-      process.exit(r.exitCode);
+      endWatchCliProcess(r.exitCode);
     })
     .catch((err: unknown) => {
       process.removeListener("SIGINT", onSignal);
       console.error("[FRESH_AMM_V4_WATCH_ERROR]", printableError(err));
-      process.exit(WATCH_EXIT_CODES.INVALID);
+      endWatchCliProcess(WATCH_EXIT_CODES.INVALID);
     });
 }

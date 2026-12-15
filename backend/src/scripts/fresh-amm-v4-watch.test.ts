@@ -17,13 +17,16 @@ import {
 } from "node:fs";
 import { afterAll, describe, expect, it } from "vitest";
 import {
+  WATCH_CLI_SHUTDOWN_TIMEOUT_MS,
   WATCH_EXIT_CODES,
   WATCH_RUN_POLICY,
   WATCH_USAGE,
+  endWatchCliProcess,
   printableError,
   runFreshAmmV4Watch,
   type FreshAmmV4WatchDeps,
   type FreshAmmV4WatchResult,
+  type WatchCliProcess,
   type WatchRunStageBoundary,
 } from "./fresh-amm-v4-watch.js";
 import { WATCH_EVIDENCE_FILES, verifyWatchEvidence } from "./fresh-amm-v4-watch-evidence.js";
@@ -1607,5 +1610,81 @@ describe("fresh AMM v4 watch entry point: four-hour policy (offline rehearsals)"
     expect(handoffAt(h, r, 241).decision).toBe("REFUSED");
     expectNoSecrets(h);
     expectCleanedUp(h, run);
+  });
+});
+
+describe("fresh AMM v4 watch CLI ending (offline; fake process and timer)", () => {
+  const RESULT_CODES: readonly number[] = [
+    WATCH_EXIT_CODES.OK,
+    WATCH_EXIT_CODES.INVALID,
+    WATCH_EXIT_CODES.NOT_CONFIRMED,
+    WATCH_EXIT_CODES.INTEGRITY_FAILED,
+    WATCH_EXIT_CODES.SEAL_FAILED,
+  ];
+  function ending(code: number) {
+    const exits: (number | undefined)[] = [];
+    const reports: string[] = [];
+    const timers: { fn: () => void; ms: number; unrefs: number }[] = [];
+    const proc: WatchCliProcess = {
+      exitCode: undefined,
+      exit: (c?: number): never => {
+        exits.push(c);
+        return undefined as never;
+      },
+    };
+    endWatchCliProcess(code, {
+      proc,
+      setTimer: (fn, ms) => {
+        const t = { fn, ms, unrefs: 0 };
+        timers.push(t);
+        return { unref: () => (t.unrefs += 1) };
+      },
+      report: (line) => reports.push(line),
+    });
+    return { proc, exits, reports, timers };
+  }
+
+  it("X-01: each result code is set for Node's natural shutdown, with no immediate exit and one unreferenced 10 s timer", () => {
+    expect(WATCH_CLI_SHUTDOWN_TIMEOUT_MS).toBe(10_000);
+    expect(RESULT_CODES).toEqual([0, 1, 3, 4, 5]);
+    for (const code of RESULT_CODES) {
+      const e = ending(code);
+      expect(e.proc.exitCode, `code ${code}`).toBe(code);
+      expect(e.exits).toEqual([]);
+      expect(e.reports).toEqual([]);
+      expect(e.timers.map((t) => ({ ms: t.ms, unrefs: t.unrefs }))).toEqual([
+        { ms: 10_000, unrefs: 1 },
+      ]);
+    }
+  });
+
+  it("X-02: the shutdown timeout reports itself and exits 6 whatever the intended code was, 0 included", () => {
+    expect(WATCH_EXIT_CODES.SHUTDOWN_TIMEOUT).toBe(6);
+    expect(new Set(RESULT_CODES).has(WATCH_EXIT_CODES.SHUTDOWN_TIMEOUT)).toBe(false);
+    for (const code of RESULT_CODES) {
+      const e = ending(code);
+      e.timers[0]!.fn();
+      expect(e.exits, `code ${code}`).toEqual([6]);
+      expect(e.proc.exitCode).toBe(6);
+      expect(e.reports).toEqual([
+        `[FRESH_AMM_V4_WATCH_SHUTDOWN_TIMEOUT] the process did not end within 10000 ms after its result (intended exit ${code}); exiting with 6`,
+      ]);
+      expect(e.timers).toHaveLength(1);
+    }
+    expect(WATCH_USAGE).toContain("6 the process did not end within 10 s");
+  });
+
+  it("X-03: the entry point ends only through endWatchCliProcess, never through an immediate process.exit()", () => {
+    const src = readFileSync(new URL("./fresh-amm-v4-watch.ts", import.meta.url), "utf8");
+    const code = src
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .split("\n")
+      .filter((line) => !line.trim().startsWith("//"))
+      .join("\n");
+    expect(code.match(/\bprocess\.exit\(/g) ?? []).toEqual([]);
+    expect(code.match(/\bendWatchCliProcess\([^)]*\);/g) ?? []).toEqual([
+      "endWatchCliProcess(r.exitCode);",
+      "endWatchCliProcess(WATCH_EXIT_CODES.INVALID);",
+    ]);
   });
 });
