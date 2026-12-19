@@ -1508,3 +1508,264 @@ runOn("paper pilot sequence wrapper (offline orchestration, stubbed children)", 
     );
   });
 });
+
+// ---------------------------------------------------------------------------------------------
+// Child launch (real Node children, synthetic scripts): the entry script's own launch functions
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Loads ConvertTo-PilotChildArgument, Invoke-PilotChild and the two launch variables ($TsxLoader,
+ * $Node) from the entry script's text (it is parsed, never run), then runs SYNTHETIC .mts children
+ * from a temporary directory through them and, as the control, through the b327a03c launch
+ * (`& node <tsx cli.mjs>`, a captured native command). No repository script, no network, no
+ * configuration. Part 4 runs each launch in a nested PowerShell and calls Stop() on it: the same
+ * pipeline stop that Ctrl+C starts in the console host. Part 5 starts a child from a finally block
+ * of a stopping pipeline, as the core's final checks do after Ctrl+C.
+ */
+const CHILD_DRIVER = String.raw`
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2.0
+$errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:PILOT_ENTRY, [ref]$null, [ref]$errs)
+if (@($errs).Count -ne 0) { throw 'entry parse errors' }
+$defs = New-Object System.Collections.ArrayList
+foreach ($name in 'ConvertTo-PilotChildArgument', 'Invoke-PilotChild') {
+  $f = @($ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $name }, $true))
+  if ($f.Count -ne 1) { throw ('function ' + $name + ' found ' + $f.Count + ' times') }
+  [void]$defs.Add($f[0].Extent.Text)
+}
+foreach ($var in 'TsxLoader', 'Node') {
+  $lines = @([IO.File]::ReadAllLines($env:PILOT_ENTRY) | Where-Object { $_.StartsWith('$' + $var + ' = ') })
+  if ($lines.Count -ne 1) { throw ('variable ' + $var + ' found ' + $lines.Count + ' times') }
+  [void]$defs.Add($lines[0])
+}
+$setup = ('$RepoRoot = ''{0}''' -f $env:PILOT_REPO) + [char]10 + ($defs -join [char]10)
+. ([scriptblock]::Create($setup))
+$Tsx = Join-Path $RepoRoot 'backend/node_modules/tsx/dist/cli.mjs'
+$dir = $env:PILOT_CHILD_DIR
+Set-Location -LiteralPath $dir
+$report = [ordered]@{ loader = $TsxLoader }
+$native = { param([string[]]$a) $ErrorActionPreference = 'Continue'; $o = & node $Tsx @a; return @{ Code = [int]$LASTEXITCODE; Output = (@($o) -join [char]10) } }
+$new = Invoke-PilotChild 'OUT' @('--import', $TsxLoader, 'out.mts')
+$old = & $native @('out.mts')
+$report.out = [ordered]@{ newCode = $new.Code; newOutput = $new.Output; oldCode = $old.Code; oldOutput = $old.Output }
+$sent = @('plain', 'with space', 'quote"inside', 'trailing\', 'back\\slash "q"', '', ('tab' + [char]9 + 'x'), 'C:\dir with space\')
+$a = Invoke-PilotChild 'ARGS' (@('--import', $TsxLoader, 'args.mts') + $sent)
+$report.args = [ordered]@{ code = $a.Code; sent = $sent; received = $a.Output }
+$new = Invoke-PilotChild 'SIGINT' @('--import', $TsxLoader, 'sigint.mts')
+$old = & $native @('sigint.mts')
+$report.sigint = [ordered]@{ newCode = $new.Code; newOutput = $new.Output; oldCode = $old.Code; oldOutput = $old.Output }
+$report.stop = [ordered]@{}
+foreach ($mode in 'new', 'old') {
+  $done = Join-Path $dir ('done-' + $mode + '.txt')
+  $call = if ($mode -eq 'new') { ('$r = Invoke-PilotChild ''STOP'' @(''--import'', ''{0}'', ''slow.mts'', ''{1}'')' -f $TsxLoader, $done) } else { ('$o = & node ''{0}'' ''slow.mts'' ''{1}''' -f $Tsx, $done) }
+  $ps = [PowerShell]::Create()
+  [void]$ps.AddScript($setup + [char]10 + ('Set-Location -LiteralPath ''{0}''' -f $dir) + [char]10 + $call + [char]10 + '[Console]::Out.WriteLine(''RETURNED'')')
+  [void]$ps.BeginInvoke()
+  $wait = [Diagnostics.Stopwatch]::StartNew()
+  while (-not (Test-Path -LiteralPath ($done + '.started')) -and $wait.ElapsedMilliseconds -lt 20000) { Start-Sleep -Milliseconds 50 }
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  $ps.Stop()
+  $stopMs = $sw.ElapsedMilliseconds
+  $state = [string]$ps.InvocationStateInfo.State
+  $atStop = Test-Path -LiteralPath $done
+  Start-Sleep -Milliseconds 2000
+  $report.stop[$mode] = [ordered]@{ started = (Test-Path -LiteralPath ($done + '.started')); stopMs = $stopMs; state = $state; finishedWhenStopReturned = $atStop; finishedLater = (Test-Path -LiteralPath $done) }
+  $ps.Dispose()
+}
+# A child started from a finally block while the pipeline is stopping (the core's final checks after
+# Ctrl+C) runs and returns its result.
+$finalFile = Join-Path $dir 'final.txt'
+$ps = [PowerShell]::Create()
+[void]$ps.AddScript($setup + [char]10 + ('Set-Location -LiteralPath ''{0}''' -f $dir) + [char]10 + ('try {{ Start-Sleep -Seconds 60 }} finally {{ $v = Invoke-PilotChild ''FINAL'' @(''--import'', ''{0}'', ''final.mts''); [IO.File]::WriteAllText(''{1}'', (''CODE '' + $v.Code + '' OUTPUT '' + $v.Output)) }}' -f $TsxLoader, $finalFile))
+[void]$ps.BeginInvoke()
+Start-Sleep -Milliseconds 1500
+$ps.Stop()
+$report.finalDuringStop = [ordered]@{ state = [string]$ps.InvocationStateInfo.State; result = $(if (Test-Path -LiteralPath $finalFile) { [IO.File]::ReadAllText($finalFile) } else { $null }) }
+$ps.Dispose()
+[Console]::Out.WriteLine('PILOT_CHILD_TEST_REPORT ' + ($report | ConvertTo-Json -Depth 6 -Compress))
+`;
+
+const CHILDREN: Record<string, string> = {
+  "out.mts": [
+    'process.stdout.write("alpha\\r\\n\\r\\nbeta\\ngamma");',
+    'process.stderr.write("SYNTHETIC standard error line\\n");',
+    "process.exitCode = 7;",
+  ].join("\n"),
+  "args.mts": "process.stdout.write(JSON.stringify(process.argv.slice(2)));",
+  "final.mts": 'console.log("final check output");\nprocess.exitCode = 4;',
+  // Mirrors the watch CLI and the Stage B runner: one process.once("SIGINT") listener registered at
+  // module load. 1.5 s later the child delivers SIGINT to its JavaScript listeners (what Node does
+  // on Ctrl+C) and "seals" 300 ms after its listener ran.
+  "sigint.mts": [
+    "const keep = setInterval(() => {}, 1000);",
+    "const names = (): string[] =>",
+    '  process.rawListeners("SIGINT").map((f) => {',
+    "    const inner = (f as { listener?: { name: string } }).listener;",
+    '    return inner ? "once(" + inner.name + ")" : f.name || "anonymous";',
+    "  });",
+    "function onSignal(): void {",
+    "  setTimeout(() => {",
+    '    console.log("SEALED");',
+    "    clearInterval(keep);",
+    "    process.exitCode = 3;",
+    "  }, 300);",
+    "}",
+    'process.once("SIGINT", onSignal);',
+    "setTimeout(() => {",
+    '  console.log("ORDER " + JSON.stringify(names()));',
+    '  process.emit("SIGINT", "SIGINT");',
+    "}, 1500);",
+  ].join("\n"),
+  "slow.mts": [
+    'import { writeFileSync } from "node:fs";',
+    'writeFileSync((process.argv[2] ?? "") + ".started", "STARTED");',
+    'console.log("child started");',
+    "setTimeout(() => {",
+    '  writeFileSync(process.argv[2] ?? "", "DONE");',
+    '  console.log("child done");',
+    "  process.exitCode = 5;",
+    "}, 1500);",
+  ].join("\n"),
+};
+
+interface ChildReport {
+  loader: string;
+  out: { newCode: number; newOutput: string; oldCode: number; oldOutput: string };
+  args: { code: number; sent: string[]; received: string };
+  sigint: { newCode: number; newOutput: string; oldCode: number; oldOutput: string };
+  stop: Record<
+    "new" | "old",
+    {
+      started: boolean;
+      stopMs: number;
+      state: string;
+      finishedWhenStopReturned: boolean;
+      finishedLater: boolean;
+    }
+  >;
+  finalDuringStop: { state: string; result: string | null };
+}
+
+runOn("paper pilot sequence child launch (real Node children, synthetic scripts)", () => {
+  let child: ChildReport;
+  let stdout = "";
+  let stderr = "";
+
+  beforeAll(async () => {
+    const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const dir = mkdtempSync(path.join(os.tmpdir(), "pilot-sequence-child-"));
+    try {
+      for (const [name, text] of Object.entries(CHILDREN)) {
+        writeFileSync(path.join(dir, name), `${text}\n`);
+      }
+      const r = spawnSync(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-EncodedCommand",
+          Buffer.from(CHILD_DRIVER, "utf16le").toString("base64"),
+        ],
+        {
+          encoding: "utf8",
+          timeout: 90_000,
+          env: {
+            ...process.env,
+            PILOT_ENTRY: ENTRY,
+            PILOT_REPO: fileURLToPath(new URL("../../../", import.meta.url)),
+            PILOT_CHILD_DIR: dir,
+          },
+          windowsHide: true,
+        },
+      );
+      stdout = r.stdout ?? "";
+      stderr = r.stderr ?? "";
+      const line = stdout.split(/\r?\n/).find((l) => l.startsWith("PILOT_CHILD_TEST_REPORT "));
+      if (!line) throw new Error(`child driver failed (exit ${r.status}): ${stderr}${stdout}`);
+      child = JSON.parse(line.slice("PILOT_CHILD_TEST_REPORT ".length)) as ChildReport;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 95_000);
+
+  it("P-16: the entry launches every child as node --import <tsx's loader> through Invoke-PilotChild, never the tsx CLI or a captured native command", async () => {
+    const { readFileSync } = await import("node:fs");
+    const entry = readFileSync(ENTRY, "utf8");
+    expect(entry).toContain(
+      "$TsxLoader = ([System.Uri](Join-Path $RepoRoot 'backend/node_modules/tsx/dist/loader.mjs')).AbsoluteUri",
+    );
+    expect(entry).toContain(
+      "    return Invoke-PilotChild $Step (@('--import', $TsxLoader) + $Arguments)",
+    );
+    expect(entry).not.toContain("cli.mjs");
+    expect(entry).not.toMatch(/&\s*node\b/);
+    const fn = entry.slice(entry.indexOf("function Invoke-PilotChild("));
+    expect(fn).toContain("$info.RedirectStandardOutput = $true");
+    expect(fn).not.toContain("RedirectStandardError");
+    expect(fn).not.toContain("RedirectStandardInput");
+    expect(fn).not.toMatch(/\.Kill\(|Stop-Process/);
+    expect(child.loader).toMatch(/^file:\/\/\/.+\/backend\/node_modules\/tsx\/dist\/loader\.mjs$/);
+    // The loader is tsx's own package entry, i.e. what `node --import tsx` loads.
+    const tsxPackage = JSON.parse(
+      readFileSync(new URL("../../node_modules/tsx/package.json", import.meta.url), "utf8"),
+    ) as { exports: Record<string, unknown> };
+    expect(tsxPackage.exports["."]).toBe("./dist/loader.mjs");
+    // The synthetic SIGINT child mirrors the two cancellable CLIs: one module-level once listener.
+    for (const file of ["./fresh-amm-v4-watch.ts", "./paper-single-candidate-diagnostic.ts"]) {
+      const text = readFileSync(new URL(file, import.meta.url), "utf8");
+      expect(text.split('process.once("SIGINT"').length - 1, file).toBe(1);
+      expect(text, file).not.toContain('process.on("SIGINT"');
+    }
+  });
+
+  it("P-17: Invoke-PilotChild returns the exit code and standard output exactly as the native capture did, keeps standard error on the console and passes arguments unchanged", () => {
+    expect(child.out.newCode).toBe(7);
+    expect(child.out.oldCode).toBe(7);
+    expect(child.out.newOutput).toBe("alpha\n\nbeta\ngamma");
+    expect(child.out.newOutput).toBe(child.out.oldOutput);
+    expect(stderr.split("SYNTHETIC standard error line").length - 1).toBe(2);
+    expect(child.args.code).toBe(0);
+    expect(JSON.parse(child.args.received)).toEqual(child.args.sent);
+  });
+
+  it("P-18: a child's own one-shot SIGINT listener runs to its end under the new launch; under the tsx CLI (the b327a03c launch) the same child exits 130 first", () => {
+    expect(child.sigint.newCode).toBe(3);
+    expect(child.sigint.newOutput.split("\n")).toEqual(['ORDER ["once(onSignal)"]', "SEALED"]);
+    // Sentinel: the stimulus reproduces the Watch 12 rehearsal finding with the old launch.
+    expect(child.sigint.oldCode).toBe(130);
+    expect(child.sigint.oldOutput.split("\n")).toEqual([
+      'ORDER ["once(onSignal)","hiddenHandler"]',
+    ]);
+  });
+
+  it("P-19: a real pipeline stop (what Ctrl+C starts) waits for the running child's own end and reports its exit code; the b327a03c capture returned before the child ended", () => {
+    expect(child.stop.new.started).toBe(true);
+    expect(child.stop.new.state).toBe("Stopped");
+    expect(child.stop.new.finishedWhenStopReturned).toBe(true);
+    expect(child.stop.new.finishedLater).toBe(true);
+    // The stop came while the child ran (it had started, 1.5 s before its end): Stop() waited.
+    expect(child.stop.new.stopMs).toBeGreaterThanOrEqual(500);
+    const lines = stdout.split(/\r?\n/);
+    const at = lines.indexOf(
+      "[PILOT_SEQUENCE_CHILD] STOP ended with exit code 5 (0x00000005) while the sequence was stopping; its output follows.",
+    );
+    expect(at).toBeGreaterThanOrEqual(0);
+    expect(lines.slice(at + 1, at + 3)).toEqual(["child started", "child done"]);
+    expect(lines.filter((l) => l.startsWith("[PILOT_SEQUENCE_CHILD]"))).toHaveLength(1);
+    expect(lines).not.toContain("RETURNED");
+    // Control: the b327a03c capture (PowerShell terminates the tsx CLI process it captures) let the
+    // stop return while the script's own process had not finished; whether that process then ends
+    // on its own is not asserted.
+    expect(child.stop.old.started).toBe(true);
+    expect(child.stop.old.state).toBe("Stopped");
+    expect(child.stop.old.finishedWhenStopReturned).toBe(false);
+  });
+
+  it("P-20: a child started from a finally block during a pipeline stop (the final checks after Ctrl+C) runs and returns its exit code and output", () => {
+    expect(child.finalDuringStop.state).toBe("Stopped");
+    expect(child.finalDuringStop.result).toBe("CODE 4 OUTPUT final check output");
+  });
+});
