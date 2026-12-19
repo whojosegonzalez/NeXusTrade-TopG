@@ -49,6 +49,7 @@ import {
   DEFAULT_CREATION_WATCH_LIMITS,
   FOUR_HOUR_CREATION_WATCH_LIMITS,
   FOUR_HOUR_RECONNECT_WATCH_LIMITS,
+  EIGHT_HOUR_RECONNECT_WATCH_LIMITS,
   MAX_CLOSE_REASON_BYTES,
   type BoundedAmmV4CreationWatchLimits,
   type BoundedAmmV4CreationWatchResult,
@@ -115,7 +116,7 @@ export interface ReviewedWatchPolicy {
   readonly maxPayloadBytes: number;
   /** Present only in the one-reconnect policies' records. */
   readonly reconnect?: ReviewedWatchReconnectPolicy | undefined;
-  /** Present only in the delayed-market policy's record. */
+  /** Present only in the delayed-market policies' records. */
   readonly marketCheck?: ReviewedWatchMarketCheckPolicy | undefined;
 }
 
@@ -176,6 +177,31 @@ export const FOUR_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY = Object.f
   maxIncomingMessages: FOUR_HOUR_RECONNECT_WATCH_LIMITS.maxIncomingMessages,
   maxPayloadBytes: FOUR_HOUR_RECONNECT_WATCH_LIMITS.maxPayloadBytes,
   reconnect: FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY.reconnect,
+  marketCheck: Object.freeze({
+    dispatchDelayAfterReceiptMs: DELAYED_MARKET_DISPATCH_AFTER_RECEIPT_MS,
+    validationWindowMs: DELAYED_MARKET_VALIDATION_WINDOW_MS,
+  }),
+});
+
+/**
+ * The reviewed one-reconnect eight-hour policy with the delayed market check
+ * (AMM_V4_WATCH_8H_R1_M210_V1): the delayed-market record's shape with the eight-hour ceiling, the
+ * same reconnect rule (one reconnect after the peer closes the acknowledged first connection,
+ * fixed 1,000 ms delay, request id 2) and the same market-check schedule. Its id and ceiling both
+ * differ from every earlier record, so neither half of a relabelled or mixed record matches.
+ */
+export const EIGHT_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY = Object.freeze({
+  policyId: "AMM_V4_WATCH_8H_R1_M210_V1" as const,
+  watchCeilingMs: EIGHT_HOUR_RECONNECT_WATCH_LIMITS.watchCeilingMs,
+  ackTimeoutMs: EIGHT_HOUR_RECONNECT_WATCH_LIMITS.ackTimeoutMs,
+  maxIncomingMessages: EIGHT_HOUR_RECONNECT_WATCH_LIMITS.maxIncomingMessages,
+  maxPayloadBytes: EIGHT_HOUR_RECONNECT_WATCH_LIMITS.maxPayloadBytes,
+  reconnect: Object.freeze({
+    maxReconnects: EIGHT_HOUR_RECONNECT_WATCH_LIMITS.maxReconnects as number,
+    trigger: "PEER_CLOSE_AFTER_ACK" as const,
+    delayMs: EIGHT_HOUR_RECONNECT_WATCH_LIMITS.reconnectDelayMs as number,
+    secondRequestId: 2,
+  }),
   marketCheck: Object.freeze({
     dispatchDelayAfterReceiptMs: DELAYED_MARKET_DISPATCH_AFTER_RECEIPT_MS,
     validationWindowMs: DELAYED_MARKET_VALIDATION_WINDOW_MS,
@@ -322,12 +348,13 @@ export const DELAYED_MARKET_WATCH_VALIDATION_LIMITS: WatchCandidateValidationLim
 /** A reviewed watch run policy: what is sealed, what the collector runs with, and the backstop. */
 export interface ReviewedWatchRunPolicy {
   /** Operator-facing name (the watch CLI's `--policy`). */
-  readonly name: "15m" | "4h" | "4h-r1" | "4h-r1-m210";
+  readonly name: "15m" | "4h" | "4h-r1" | "4h-r1-m210" | "8h-r1-m210";
   readonly id:
     | "AMM_V4_WATCH_15M_V1"
     | "AMM_V4_WATCH_4H_V1"
     | "AMM_V4_WATCH_4H_R1_V1"
-    | "AMM_V4_WATCH_4H_R1_M210_V1";
+    | "AMM_V4_WATCH_4H_R1_M210_V1"
+    | "AMM_V4_WATCH_8H_R1_M210_V1";
   /** Exactly the record sealed as `reviewedWatchPolicy` (and the one a history is judged by). */
   readonly sealed: ReviewedWatchPolicy;
   /** Exactly the limits the collector runs with (also stated in the run plan). */
@@ -336,7 +363,7 @@ export interface ReviewedWatchRunPolicy {
   readonly overallSessionDeadlineMs: number;
   /**
    * The reviewed validation limits; overrides may only tighten them. The defaults for every policy
-   * except the delayed-market one.
+   * except the delayed-market ones.
    */
   readonly validationLimits: WatchCandidateValidationLimits;
   /**
@@ -406,14 +433,35 @@ export const WATCH_RUN_POLICY_4H_R1_M210: ReviewedWatchRunPolicy = Object.freeze
 });
 
 /**
+ * The one-reconnect eight-hour policy with the delayed market check: the delayed-market policy's
+ * rules with the eight-hour collector limits (28,800 s watch, 1,440 pings, 4,096 control frames,
+ * cumulative across both connections), the original 28,800 s deadline for any reconnect, the same
+ * immediate transaction read, the one market request no earlier than receipt + 210 s and strictly
+ * before the effective validation deadline minus the 10 s request timeout. Window receipt + 225 s;
+ * backstop watch start + 29,025 s.
+ */
+export const WATCH_RUN_POLICY_8H_R1_M210: ReviewedWatchRunPolicy = Object.freeze({
+  name: "8h-r1-m210",
+  id: "AMM_V4_WATCH_8H_R1_M210_V1",
+  sealed: EIGHT_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
+  collectorLimits: EIGHT_HOUR_RECONNECT_WATCH_LIMITS,
+  overallSessionDeadlineMs:
+    EIGHT_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY.watchCeilingMs +
+    DELAYED_MARKET_VALIDATION_WINDOW_MS,
+  validationLimits: DELAYED_MARKET_WATCH_VALIDATION_LIMITS,
+  marketDispatchDelayMs: DELAYED_MARKET_DISPATCH_AFTER_RECEIPT_MS,
+});
+
+/**
  * The closed set of reviewed policies; nothing else is accepted for acquisition or evidence. The
- * three earlier entries are unchanged.
+ * four earlier entries are unchanged and keep their order; the eight-hour policy is appended.
  */
 export const REVIEWED_WATCH_RUN_POLICIES: readonly ReviewedWatchRunPolicy[] = Object.freeze([
   WATCH_RUN_POLICY_15M,
   WATCH_RUN_POLICY_4H,
   WATCH_RUN_POLICY_4H_R1,
   WATCH_RUN_POLICY_4H_R1_M210,
+  WATCH_RUN_POLICY_8H_R1_M210,
 ]);
 
 /** Key-sorted JSON, so records compare by content and not by key order. */
@@ -553,7 +601,8 @@ export function resolveWatchContextLimits(
 /**
  * The validation deadline from verified evidence and the strictest applicable limit:
  * min(receipt + window, watch start + the policy backstop (930 s; 14,430 s for the four-hour
- * policies; 14,625 s for the delayed-market policy), limits' deadline, caller deadline).
+ * policies; 14,625 s for the four-hour delayed-market policy; 29,025 s for the eight-hour one),
+ * limits' deadline, caller deadline).
  */
 export function computeWatchValidationDeadline(
   discovery: WatchedDiscoveryEvidence,
@@ -663,9 +712,20 @@ function classifyPostAckFrame(payload: string, subscriptionId: number): PostAckC
 /**
  * Timing allowance for an honest history: a timer judged on the event loop's cached time against
  * the wall clock, two clock reads in one handler, and a wall clock running slightly faster or
- * slower than the timers' monotonic clock (about 300 ppm over 4 h). It is a quarter of one
+ * slower than the timers' monotonic clock (about 347 ppm over 4 h). It is a quarter of one
  * keepalive interval and under 1% of the shortest reviewed ceiling, so it can neither hide a
  * keepalive ping nor let a history read as the other policy.
+ *
+ * Reviewed again, unchanged, for the eight-hour policy. Only the duration checks accumulate over
+ * the whole watch: the ceiling is one monotonic timer and the history records wall-clock times, so
+ * over 28,800 s they allow the wall clock to run within about 174 ppm of the timers. The sealed
+ * four-hour runs that reached their ceiling ended 8-38 ms after it (under 3 ppm, timer latency
+ * included). The keepalive check is one-sided, and pings are chained, each scheduled from the
+ * previous one (about 8 ms late per interval in those runs), so its margin grows with the watch.
+ * The pong check is per ping. Drift against NTP (estimated at 13-18 ppm on the operator machine)
+ * moves both clocks together and does not enter these checks; a clock step or slew by Windows Time
+ * during the watch would. A step or a larger rate fails the history; the allowance is not widened
+ * for the longer ceiling.
  */
 export const WATCH_TIMING_TOLERANCE_MS = 5_000;
 

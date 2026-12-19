@@ -28,6 +28,7 @@ import {
   WATCH_EVIDENCE_FILES,
   WATCH_EVIDENCE_REQUIRED_FILES,
   WATCH_PLAN_POLICY_4H_R1_M210,
+  WATCH_PLAN_POLICY_8H_R1_M210,
   type SealWatchEvidenceInput,
   type WatchRunTerminalCause,
 } from "./fresh-amm-v4-watch-evidence.js";
@@ -36,6 +37,7 @@ import {
   DEFAULT_WATCH_VALIDATION_LIMITS,
   DELAYED_MARKET_WATCH_VALIDATION_LIMITS,
   FOUR_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
+  EIGHT_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
   MARKET_DISPATCH_CUTOFF_REACHED,
   MARKET_DISPATCH_WINDOW_EMPTY,
   FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY,
@@ -49,6 +51,7 @@ import {
   BoundedAmmV4CreationWatch,
   FOUR_HOUR_CREATION_WATCH_LIMITS,
   FOUR_HOUR_RECONNECT_WATCH_LIMITS,
+  EIGHT_HOUR_RECONNECT_WATCH_LIMITS,
   type BoundedAmmV4CreationWatchLimits,
 } from "../candidate-scanner/BoundedAmmV4CreationWatch.js";
 import { WATCH_EXIT_CODES, buildWatchPlan, runFreshAmmV4Watch } from "./fresh-amm-v4-watch.js";
@@ -3437,6 +3440,290 @@ describe("fresh AMM v4 watch evidence: policy binding (15 min and 4 h)", () => {
     expect(cli).toMatchObject({
       exitCode: WATCH_EXIT_CODES.NOT_CONFIRMED,
       verification: { integrity: { ok: true, problems: [] }, selectionConfirmed: false },
+    });
+  });
+
+  // -------------------------------------------------------------------------------------------
+  // The eight-hour delayed-market policy (AMM_V4_WATCH_8H_R1_M210_V1, `--policy 8h-r1-m210`)
+  // -------------------------------------------------------------------------------------------
+
+  const M8 = Object.freeze({
+    watchPolicy: EIGHT_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
+  });
+  const PLAN_8H = buildWatchPlan(
+    "data/research/prechecks/watch-run-8h-r1-m210",
+    "LIVE",
+    "8h-r1-m210",
+  );
+  /** A capture 1 s before the eight-hour ceiling. */
+  const LATE_8H_MS = 28_799_000;
+  const LATE_8H_R = START_MS + LATE_8H_MS;
+  const captureLate8h = () =>
+    captureWatch({
+      script: [
+        { atMs: 600, data: ACK },
+        { atMs: LATE_8H_MS, data: notificationFrame() },
+      ],
+      limits: EIGHT_HOUR_RECONNECT_WATCH_LIMITS,
+    });
+  const captureQuiet8h = () =>
+    captureWatch({ script: [{ atMs: 600, data: ACK }], limits: EIGHT_HOUR_RECONNECT_WATCH_LIMITS });
+  /** SYNTHETIC: a pool created at the late receipt second, listed at exactly its pool and mint. */
+  const freshLate8h = (env: Env, o: { calls?: string[] } = {}) =>
+    makeMockFetch(env.sched, {
+      chainShiftMs: LATE_8H_MS + 300_000,
+      marketResponse: marketResponse(LATE_8H_R),
+      ...o,
+    });
+  const validateM8 = (env: Env, fetchFn: typeof fetch, abortSignal?: AbortSignal) =>
+    drive(
+      env.sched,
+      executeWatchCandidateValidation({
+        watchResult: env.watchResult,
+        rpcUrl: RPC_URL,
+        clock: () => env.sched.now,
+        timers: env.timers,
+        fetchFn,
+        watchPolicy: M8.watchPolicy,
+        ...(abortSignal ? { abortSignal } : {}),
+      }),
+    );
+  const sealM8 = (
+    env: Env,
+    validation: WatchCandidateValidationResult | null,
+    over: Partial<SealWatchEvidenceInput> = {},
+  ) =>
+    seal({
+      watchResult: env.watchResult,
+      validation,
+      plan: PLAN_8H,
+      policyContext: M8,
+      clock: () => LATE_8H_R + 300_000,
+      ...over,
+    });
+
+  it("DH-01: a SYNTHETIC listing 1 s before the eight-hour ceiling seals under 8h-r1-m210, states the full plan policy and is confirmed under that policy only", async () => {
+    const env = await captureLate8h();
+    expect(env.watchResult.status).toBe("NOTIFICATION_CAPTURED");
+    const calls: string[] = [];
+    const validation = await validateM8(env, freshLate8h(env, { calls }));
+    expect(validation).toMatchObject({ outcome: "TARGET_SELECTED", httpAttempts: 2 });
+    expect(validation.exchanges[1]!.dispatchedAtMs).toBe(LATE_8H_R + 210_000);
+    expect(validation.exchanges[1]!.dispatchedAtMs).toBe(START_MS + 29_009_000);
+    expect(calls).toHaveLength(2);
+    // The plan states the full eight-hour policy: the delayed-market plan with the eight-hour
+    // collector limits and backstop, and nothing else changed.
+    expect(PLAN_8H.policy).toBe(WATCH_PLAN_POLICY_8H_R1_M210);
+    expect(PLAN_8H.policy).toEqual({
+      id: "AMM_V4_WATCH_8H_R1_M210_V1",
+      webSocket: {
+        ...WATCH_PLAN_POLICY_4H_R1_M210.webSocket,
+        limits: EIGHT_HOUR_RECONNECT_WATCH_LIMITS,
+      },
+      validation: {
+        ...WATCH_PLAN_POLICY_4H_R1_M210.validation,
+        deadline: "min(notification receipt + 225 s, watch start + 29,025 s)",
+        overallSessionDeadlineMs: 29_025_000,
+      },
+    });
+    expect(WATCH_PLAN_POLICY_4H_R1_M210.validation).toMatchObject({
+      deadline: "min(notification receipt + 225 s, watch start + 14,625 s)",
+      overallSessionDeadlineMs: 14_625_000,
+    });
+    const { result, dir, projectRoot } = sealM8(env, validation, { terminalCause: COMPLETED });
+    expect(result).toMatchObject({
+      ok: true,
+      status: "SEALED",
+      recordedOutcome: "TARGET_SELECTED",
+    });
+    expect(readJson(dir, WATCH_EVIDENCE_FILES.context)).toMatchObject({
+      reviewedWatchPolicy: EIGHT_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
+      resolvedLimits: DELAYED_MARKET_WATCH_VALIDATION_LIMITS,
+      defaultValidationLimits: DELAYED_MARKET_WATCH_VALIDATION_LIMITS,
+      recordedValidationDeadlineAtMs: LATE_8H_R + 225_000,
+      recomputedValidationDeadlineAtMs: LATE_8H_R + 225_000,
+    });
+    const v = verifyWatchEvidence(dir);
+    expect(v.integrity).toEqual({ ok: true, problems: [] });
+    expect(v).toMatchObject({
+      verified: true,
+      selectionConfirmed: true,
+      rederivation: { status: "REPRODUCED" },
+      completeness: { sufficientForSelection: true, reasons: [] },
+    });
+    expect(v.confirmedTarget).toEqual(validation.target);
+    expectNoSecrets(dir);
+    const cli = await runFreshAmmV4Watch(["--verify", path.relative(projectRoot, dir)], {
+      projectRoot,
+      log: () => {},
+    });
+    expect(cli.exitCode).toBe(WATCH_EXIT_CODES.OK);
+
+    // Sealing refuses the four-hour delayed-market plan, or that policy, for this evidence.
+    const wrongPlan = sealM8(env, validation, {
+      terminalCause: COMPLETED,
+      runName: "m8-wrong-plan",
+      plan: PLAN_M210,
+    });
+    expect(wrongPlan.result).toMatchObject({ ok: false, status: "SEAL_INPUT_INVALID" });
+    expect(JSON.stringify(wrongPlan.result)).toContain("PLAN_POLICY_MISMATCH");
+    const wrongPolicy = sealM8(env, validation, {
+      terminalCause: COMPLETED,
+      runName: "m8-as-m210",
+      plan: PLAN_M210,
+      policyContext: M210,
+    });
+    expect(wrongPolicy.result).toMatchObject({ ok: false, status: "SEAL_INPUT_INVALID" });
+  });
+
+  it("DH-02: a quiet eight hours seals and verifies with integrity OK and no selection; relabelled to or from the four-hour delayed-market policy it fails integrity", async () => {
+    const quiet = await captureQuiet8h();
+    expect(quiet.watchResult.observations).toMatchObject({
+      durationMs: 28_800_000,
+      clientPingsSentCount: 1_439,
+      reconnectsUsed: 0,
+    });
+    const q8 = sealM8(quiet, null, { terminalCause: ENDED, runName: "m8-quiet" });
+    expect(q8.result).toMatchObject({ ok: true });
+    expect(verifyWatchEvidence(q8.dir)).toMatchObject({
+      integrity: { ok: true, problems: [] },
+      selectionConfirmed: false,
+      confirmedTarget: null,
+      rederivation: { status: "NOT_ELIGIBLE" },
+    });
+    const cli = await runFreshAmmV4Watch(["--verify", path.relative(q8.projectRoot, q8.dir)], {
+      projectRoot: q8.projectRoot,
+      log: () => {},
+    });
+    expect(cli.exitCode).toBe(WATCH_EXIT_CODES.NOT_CONFIRMED);
+
+    // Eight quiet hours claimed as four: the history contradicts every four-hour ceiling.
+    const asM210 = relabel(
+      q8.dir,
+      FOUR_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
+      PLAN_M210.policy,
+    );
+    failsClosed(asM210);
+    expect(outsidePolicy(asM210)).toEqual(
+      expect.arrayContaining([
+        "WATCH_STARTED_CEILING_MISMATCH",
+        "DURATION_EXCEEDS_CEILING",
+        "CLIENT_PINGS_EXCEED_LIMIT",
+      ]),
+    );
+    // ... also with the start event's ceiling rewritten.
+    const startEdited = relabel(
+      q8.dir,
+      FOUR_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
+      PLAN_M210.policy,
+      {
+        [WATCH_EVIDENCE_FILES.watchObservations]: (w) => {
+          w.reviewedWatchPolicy = clone(FOUR_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY);
+          w.watchResult.observations.events[0].details.watchCeilingMs = 14_400_000;
+        },
+      },
+    );
+    failsClosed(startEdited);
+    expect(outsidePolicy(startEdited)).toEqual(
+      expect.arrayContaining(["DURATION_EXCEEDS_CEILING", "CLIENT_PINGS_EXCEED_LIMIT"]),
+    );
+    // The record relabelled but the plan left at eight hours, and a mixed record.
+    const recordOnly = relabel(
+      q8.dir,
+      FOUR_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
+      PLAN_8H.policy,
+    );
+    failsClosed(recordOnly);
+    expect(recordOnly.integrity.problems).toContain("PLAN_POLICY_MISMATCH");
+    for (const mixed of [
+      { ...M8.watchPolicy, policyId: M210.watchPolicy.policyId },
+      { ...M210.watchPolicy, policyId: M8.watchPolicy.policyId },
+    ]) {
+      failsClosed(relabel(q8.dir, mixed, PLAN_8H.policy));
+    }
+
+    // The reverse: four quiet hours cannot claim the eight-hour policy.
+    const quiet4 = await captureWatch({
+      script: [{ atMs: 600, data: ACK }],
+      limits: FOUR_HOUR_RECONNECT_WATCH_LIMITS,
+    });
+    const q4 = sealM210(quiet4, null, {
+      terminalCause: ENDED,
+      runName: "m210-quiet",
+      clock: () => START_MS + 14_500_000,
+    });
+    expect(verifyWatchEvidence(q4.dir).integrity).toEqual({ ok: true, problems: [] });
+    const q4as8 = relabel(q4.dir, M8.watchPolicy, PLAN_8H.policy);
+    failsClosed(q4as8);
+    expect(outsidePolicy(q4as8)).toEqual(
+      expect.arrayContaining(["WATCH_STARTED_CEILING_MISMATCH", "CEILING_NOT_REACHED"]),
+    );
+  });
+
+  it("DH-03: a confirmed capture after four hours, relabelled as the four-hour delayed-market policy, fails both as recorded and with its start event rewritten", async () => {
+    const env = await captureLate8h();
+    const validation = await validateM8(env, freshLate8h(env));
+    const sealed = sealM8(env, validation, { terminalCause: COMPLETED, runName: "m8-late" });
+    expect(verifyWatchEvidence(sealed.dir)).toMatchObject({ selectionConfirmed: true });
+    const asM210 = relabel(
+      sealed.dir,
+      FOUR_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
+      PLAN_M210.policy,
+    );
+    failsClosed(asM210);
+    // Both delayed-market policies share their validation limits, so the context agrees; the watch
+    // history contradicts the four-hour collector limits.
+    expect(asM210.integrity.problems).toEqual([
+      "WATCH_OUTSIDE_POLICY:WATCH_STARTED_CEILING_MISMATCH",
+      "WATCH_OUTSIDE_POLICY:DURATION_EXCEEDS_CEILING",
+      "WATCH_OUTSIDE_POLICY:CLIENT_PINGS_EXCEED_LIMIT",
+    ]);
+    const full = relabel(
+      sealed.dir,
+      FOUR_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
+      PLAN_M210.policy,
+      {
+        [WATCH_EVIDENCE_FILES.watchObservations]: (w) => {
+          w.reviewedWatchPolicy = clone(FOUR_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY);
+          w.watchResult.observations.events[0].details.watchCeilingMs = 14_400_000;
+        },
+      },
+    );
+    expect(full).toMatchObject({
+      verified: false,
+      selectionConfirmed: false,
+      confirmedTarget: null,
+    });
+    expect(full.integrity.ok).toBe(false);
+    expect(outsidePolicy(full)).toEqual(
+      expect.arrayContaining(["DURATION_EXCEEDS_CEILING", "CLIENT_PINGS_EXCEED_LIMIT"]),
+    );
+  });
+
+  it("DH-04: a cancellation during the 210 s wait near eight hours seals and verifies as a valid, unconfirmed run", async () => {
+    const env = await captureLate8h();
+    const controller = new AbortController();
+    env.sched.at(LATE_8H_R + 100_000, () => controller.abort());
+    const calls: string[] = [];
+    const cancelled = await validateM8(env, freshLate8h(env, { calls }), controller.signal);
+    expect(cancelled).toMatchObject({
+      outcome: "OPERATOR_CANCELLED",
+      reason: "OPERATOR_CANCELLED: during the scheduled market-check wait",
+      httpAttempts: 1,
+    });
+    expect(calls).toHaveLength(1);
+    const sealed = sealM8(env, cancelled, {
+      terminalCause: { code: "OPERATOR_CANCELLED", stage: "VALIDATION", detail: null },
+      runName: "m8-cancel-during-wait",
+    });
+    expect(sealed.result).toMatchObject({ ok: true, recordedOutcome: "OPERATOR_CANCELLED" });
+    expect(verifyWatchEvidence(sealed.dir)).toMatchObject({
+      integrity: { ok: true, problems: [] },
+      verified: true,
+      selectionConfirmed: false,
+      confirmedTarget: null,
+      recordedOutcome: "OPERATOR_CANCELLED",
+      rederivation: { status: "NOT_ELIGIBLE", recordedOutcome: "OPERATOR_CANCELLED" },
     });
   });
 });

@@ -5,14 +5,20 @@ import {
   DEFAULT_WATCH_FEE_DESTINATION,
   FOUR_HOUR_CREATION_WATCH_LIMITS,
   FOUR_HOUR_RECONNECT_WATCH_LIMITS,
+  EIGHT_HOUR_RECONNECT_WATCH_LIMITS,
+  type BoundedAmmV4CreationWatchLimits,
   type BoundedAmmV4CreationWatchResult,
   type BoundedWatchTimers,
 } from "./BoundedAmmV4CreationWatch.js";
 import type { ISolanaKeepaliveWebSocketTransport } from "./RaydiumTransportObservationProbe.js";
 import {
+  EIGHT_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
+  FOUR_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
   FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY,
   WATCH_RUN_POLICY_4H,
   WATCH_RUN_POLICY_4H_R1,
+  WATCH_RUN_POLICY_4H_R1_M210,
+  WATCH_RUN_POLICY_8H_R1_M210,
   reviewedSubscriptionPayload,
   validateWatchedDiscoveryEvidence,
   watchHistoryPolicyViolations,
@@ -2277,6 +2283,8 @@ describe("BoundedAmmV4CreationWatch", () => {
       clock?: (v: VirtualTimerEnvironment) => () => number;
       /** An error the given connection's send throws (the frame is then not sent). */
       sendError?: (connection: number) => Error | undefined;
+      /** The collector limits (default: the one-reconnect four-hour set). */
+      limits?: BoundedAmmV4CreationWatchLimits;
     } = {},
   ) {
     const vEnv = new VirtualTimerEnvironment(T0);
@@ -2291,7 +2299,7 @@ describe("BoundedAmmV4CreationWatch", () => {
       wssUrl: "wss://api.mainnet-beta.solana.com",
       clock: o.clock ? o.clock(vEnv) : vEnv.clock,
       timers: o.timers ? o.timers(vEnv) : vEnv.getTimers(),
-      limits: FOUR_HOUR_RECONNECT_WATCH_LIMITS,
+      limits: o.limits ?? FOUR_HOUR_RECONNECT_WATCH_LIMITS,
       ...(o.abort ? { abortSignal: o.abort.signal } : {}),
       transportFactory: () => {
         calls++;
@@ -3791,5 +3799,310 @@ describe("BoundedAmmV4CreationWatch", () => {
         watchPolicy: WATCH_RUN_POLICY_4H.sealed,
       }),
     ).toMatchObject({ ok: false });
+  });
+
+  // -------------------------------------------------------------------------------------------
+  // The one-reconnect eight-hour limits (policy AMM_V4_WATCH_8H_R1_M210_V1), on a virtual clock.
+  // Every history is judged by the eight-hour policy's rules and refused by the earlier ones.
+  // -------------------------------------------------------------------------------------------
+
+  const CEILING_8H = 28_800_000;
+  const startEightHour = () => startReconnect({ limits: EIGHT_HOUR_RECONNECT_WATCH_LIMITS });
+  /** Opens and acknowledges the first connection at +300 ms with subscription 4242. */
+  function ackFirst(w: ReconnectRun) {
+    const t1 = w.transports[0]!;
+    t1.emitOpen();
+    w.vEnv.advanceTime(300);
+    t1.emitMessage(ackOf(1, 4242));
+    return t1;
+  }
+  /** An eight-hour watch whose acknowledged first connection is lost `beforeMs` before 28,800 s. */
+  function loseNearEightHourCeiling(beforeMs: number) {
+    const w = startEightHour();
+    const t1 = ackFirst(w);
+    at(w.vEnv, CEILING_8H - beforeMs);
+    t1.emitClose(1006, "");
+    return w;
+  }
+  const underEightHour = (r: BoundedAmmV4CreationWatchResult) =>
+    historyUnder(r, WATCH_RUN_POLICY_8H_R1_M210);
+  const EARLIER_LONG_POLICIES = [
+    WATCH_RUN_POLICY_4H,
+    WATCH_RUN_POLICY_4H_R1,
+    WATCH_RUN_POLICY_4H_R1_M210,
+  ];
+
+  it("EH-01: the eight-hour limits double the four-hour duration, ping and control-frame ceilings and keep everything else, the one reconnect included", () => {
+    expect(Object.isFrozen(EIGHT_HOUR_RECONNECT_WATCH_LIMITS)).toBe(true);
+    expect(EIGHT_HOUR_RECONNECT_WATCH_LIMITS).toEqual({
+      watchCeilingMs: 28_800_000,
+      ackTimeoutMs: 5_000,
+      pingIntervalMs: 20_000,
+      pongTimeoutMs: 10_000,
+      maxClientPings: 1_440,
+      maxIncomingControlFrames: 4_096,
+      maxIncomingMessages: 100,
+      maxPayloadBytes: 1_048_576,
+      cleanupTimeoutMs: 5_000,
+      maxReconnects: 1,
+      reconnectDelayMs: 1_000,
+    });
+    expect(EIGHT_HOUR_RECONNECT_WATCH_LIMITS).toEqual({
+      ...FOUR_HOUR_RECONNECT_WATCH_LIMITS,
+      watchCeilingMs: FOUR_HOUR_RECONNECT_WATCH_LIMITS.watchCeilingMs * 2,
+      maxClientPings: FOUR_HOUR_RECONNECT_WATCH_LIMITS.maxClientPings * 2,
+      maxIncomingControlFrames: FOUR_HOUR_RECONNECT_WATCH_LIMITS.maxIncomingControlFrames * 2,
+    });
+    // One ping per interval fits the whole watch exactly.
+    expect(EIGHT_HOUR_RECONNECT_WATCH_LIMITS.maxClientPings).toBe(
+      EIGHT_HOUR_RECONNECT_WATCH_LIMITS.watchCeilingMs /
+        EIGHT_HOUR_RECONNECT_WATCH_LIMITS.pingIntervalMs,
+    );
+    // The earlier sets are untouched.
+    expect(FOUR_HOUR_RECONNECT_WATCH_LIMITS).toEqual({
+      ...FOUR_HOUR_CREATION_WATCH_LIMITS,
+      maxReconnects: 1,
+      reconnectDelayMs: 1_000,
+    });
+    expect(FOUR_HOUR_CREATION_WATCH_LIMITS).toMatchObject({
+      watchCeilingMs: 14_400_000,
+      maxClientPings: 720,
+      maxIncomingControlFrames: 2_048,
+    });
+    expect(DEFAULT_CREATION_WATCH_LIMITS).toMatchObject({
+      watchCeilingMs: 900_000,
+      maxClientPings: 45,
+      maxIncomingControlFrames: 128,
+    });
+    // The collector accepts the set (construction is inert).
+    expect(
+      () =>
+        new BoundedAmmV4CreationWatch({
+          wssUrl: "wss://valid.url",
+          transportFactory: () => new MockKeepaliveTransport(),
+          limits: EIGHT_HOUR_RECONNECT_WATCH_LIMITS,
+        }),
+    ).not.toThrow();
+  });
+
+  it("EH-02: a quiet eight hours ends at 28,800 s with 1,439 matched pongs on one connection and passes only the eight-hour history rules", async () => {
+    const w = startEightHour();
+    const t1 = ackFirst(w);
+    at(w.vEnv, CEILING_8H);
+    const r = await w.promise;
+    expect(r.status).toBe("NO_QUALIFYING_NOTIFICATION_OBSERVED");
+    expect(r.reason).toBe(
+      "Watch duration ceiling reached (28800000 ms) with no qualifying notification observed",
+    );
+    const o = r.observations;
+    expect(o.durationMs).toBe(CEILING_8H);
+    expect(o.clientPingsSentCount).toBe(1_439);
+    expect(o.matchedPongsCount).toBe(1_439);
+    expect(o.incomingControlFramesCount).toBe(1_439);
+    expect(o.messagesReceivedCount).toBe(1);
+    expect(o.reconnectsUsed).toBe(0);
+    expect(o.connections).toHaveLength(1);
+    expect(o.subscribedMs).toBe(CEILING_8H - 300);
+    expect(o.events[0]).toMatchObject({
+      type: "WATCH_STARTED",
+      details: { watchCeilingMs: CEILING_8H },
+    });
+    expect(w.calls()).toBe(1);
+    expect(t1.closeCalls).toHaveLength(1);
+    expect(o.cleanupSettled).toBe(true);
+    expect(w.vEnv.pendingTimerCount()).toBe(0);
+    expect(underEightHour(r)).toEqual([]);
+    for (const p of EARLIER_LONG_POLICIES) {
+      expect(historyUnder(r, p), p.id).toEqual(
+        expect.arrayContaining(["WATCH_STARTED_CEILING_MISMATCH", "DURATION_EXCEEDS_CEILING"]),
+      );
+    }
+  });
+
+  it("EH-03: the 1,440-ping limit is enforced on its own: with only a longer ceiling, the 1,441st ping stops the watch", async () => {
+    const w = startReconnect({
+      limits: { ...EIGHT_HOUR_RECONNECT_WATCH_LIMITS, watchCeilingMs: 28_900_000 },
+    });
+    ackFirst(w);
+    at(w.vEnv, 28_900_000);
+    const r = await w.promise;
+    expect(r.status).toBe("CLIENT_PING_LIMIT_EXCEEDED");
+    expect(r.observations.clientPingsSentCount).toBe(1_440);
+    expect(r.observations.durationMs).toBeGreaterThan(CEILING_8H);
+    expect(r.observations.durationMs).toBeLessThanOrEqual(28_820_300);
+  });
+
+  it("EH-04: the 4,096 control-frame ceiling: 2,657 server pings and 1,439 pongs fit a quiet eight hours; one more frame terminates", async () => {
+    const fit = startEightHour();
+    const f1 = ackFirst(fit);
+    for (let i = 0; i < 2_657; i++) f1.emitServerPing();
+    at(fit.vEnv, CEILING_8H);
+    const rf = await fit.promise;
+    expect(rf.status).toBe("NO_QUALIFYING_NOTIFICATION_OBSERVED");
+    expect(rf.observations.incomingControlFramesCount).toBe(4_096);
+    expect(rf.observations.matchedPongsCount).toBe(1_439);
+    expect(underEightHour(rf)).toEqual([]);
+
+    const over = startEightHour();
+    const o1 = ackFirst(over);
+    for (let i = 0; i < 2_658; i++) o1.emitServerPing();
+    at(over.vEnv, CEILING_8H);
+    const ro = await over.promise;
+    expect(ro.status).toBe("CONTROL_FRAME_LIMIT_EXCEEDED");
+    expect(ro.observations.incomingControlFramesCount).toBe(4_097);
+    expect(ro.observations.clientPingsSentCount).toBe(1_439);
+    expect(ro.observations.durationMs).toBe(28_780_000);
+    expect(underEightHour(ro)).toEqual([]);
+    // Under the four-hour limits the same frames are far over the ceiling.
+    expect(historyUnder(ro, WATCH_RUN_POLICY_4H_R1_M210)).toContain(
+      "CONTROL_FRAME_LIMIT_INCONSISTENT",
+    );
+  });
+
+  it("EH-05: near the original eight-hour deadline a reconnect is cut off by it during the delay, the connect and the acknowledgement wait", async () => {
+    // During the delay: nothing reopens.
+    const a = loseNearEightHourCeiling(500);
+    at(a.vEnv, CEILING_8H);
+    const ra = await a.promise;
+    expect(ra.status).toBe("NO_QUALIFYING_NOTIFICATION_OBSERVED");
+    expect(ra.reason).toBe(
+      "Watch duration ceiling reached (28800000 ms) during reconnect (no transport reopened) with no qualifying notification observed",
+    );
+    expect(a.calls()).toBe(1);
+    expect(ra.observations.durationMs).toBe(CEILING_8H);
+    expect(ra.observations.subscriptionId).toBeNull();
+    expect(ra.observations.disconnectedIntervals).toEqual([
+      {
+        fromMs: T0 + CEILING_8H - 500,
+        toMs: T0 + CEILING_8H,
+        durationMs: 500,
+        endedBy: "WATCH_ENDED",
+      },
+    ]);
+    expect(a.vEnv.pendingTimerCount()).toBe(0);
+    expect(underEightHour(ra)).toEqual([]);
+
+    // Lost exactly one delay before the deadline: the reconnect would start at the deadline, so
+    // nothing reopens.
+    const e = loseNearEightHourCeiling(1_000);
+    at(e.vEnv, CEILING_8H);
+    const re = await e.promise;
+    expect(re.status).toBe("NO_QUALIFYING_NOTIFICATION_OBSERVED");
+    expect(e.calls()).toBe(1);
+    expect(re.observations.durationMs).toBe(CEILING_8H);
+    expect(underEightHour(re)).toEqual([]);
+
+    // During the connect: the replacement never opens; its acknowledgement deadline is the
+    // original deadline, not attempt + 5 s.
+    const b = loseNearEightHourCeiling(3_000);
+    b.vEnv.advanceTime(1_000);
+    expect(b.calls()).toBe(2);
+    at(b.vEnv, CEILING_8H);
+    const rb = await b.promise;
+    expect(rb.reason).toBe(
+      "Watch duration ceiling reached (28800000 ms) during reconnect (connection 2 opening) with no qualifying notification observed",
+    );
+    expect(rb.observations.connections?.[1]).toMatchObject({
+      attemptedAtMs: T0 + CEILING_8H - 2_000,
+      ackDeadlineAtMs: T0 + CEILING_8H,
+      openedAtMs: null,
+    });
+    expect(b.transports[1]!.sentMessages).toEqual([]);
+    expect(b.transports[1]!.closeCalls).toHaveLength(1);
+    expect(underEightHour(rb)).toEqual([]);
+
+    // During the acknowledgement wait.
+    const c = loseNearEightHourCeiling(3_000);
+    c.vEnv.advanceTime(1_100);
+    c.transports[1]!.emitOpen();
+    at(c.vEnv, CEILING_8H);
+    const rc = await c.promise;
+    expect(rc.reason).toBe(
+      "Watch duration ceiling reached (28800000 ms) during reconnect (connection 2 awaiting its acknowledgement) with no qualifying notification observed",
+    );
+    expect(c.transports[1]!.sentMessages).toEqual([reviewedSubscriptionPayload(2)]);
+    expect(underEightHour(rc)).toEqual([]);
+    // None of these late histories passes as a four-hour run.
+    for (const r of [ra, re, rb, rc]) {
+      expect(historyUnder(r, WATCH_RUN_POLICY_4H_R1_M210)).toContain(
+        "WATCH_STARTED_CEILING_MISMATCH",
+      );
+    }
+  });
+
+  it("EH-06: a reconnect seven hours in keeps the original deadline: a quiet replacement ends at 28,800 s and a capture 1 s before it is bound to the new acknowledgement", async () => {
+    const lostAt = 7 * 3_600_000;
+    // Quiet: the replacement runs to the original deadline, not loss + 8 h.
+    const q = startEightHour();
+    const q1 = ackFirst(q);
+    at(q.vEnv, lostAt);
+    q1.emitClose(1001, "");
+    reconnectAndAck(q, 4242, lostAt);
+    at(q.vEnv, CEILING_8H);
+    const rq = await q.promise;
+    expect(rq.status).toBe("NO_QUALIFYING_NOTIFICATION_OBSERVED");
+    expect(rq.observations.durationMs).toBe(CEILING_8H);
+    expect(rq.observations.reconnectsUsed).toBe(1);
+    expect(rq.observations.connections?.[1]).toMatchObject({
+      attemptedAtMs: T0 + lostAt + 1_000,
+      ackDeadlineAtMs: T0 + lostAt + 6_000,
+      endedAtMs: T0 + CEILING_8H,
+      endedBy: "WATCH_TERMINATED",
+    });
+    expect(rq.observations.disconnectedIntervals).toEqual([
+      {
+        fromMs: T0 + lostAt,
+        toMs: T0 + lostAt + 1_300,
+        durationMs: 1_300,
+        endedBy: "REACKNOWLEDGED",
+      },
+    ]);
+    expect(rq.observations.subscribedMs).toBe(CEILING_8H - 300 - 1_300);
+    expect(q.vEnv.pendingTimerCount()).toBe(0);
+    expect(underEightHour(rq)).toEqual([]);
+
+    // A capture on the replacement 1 s before the deadline.
+    const c = startEightHour();
+    const c1 = ackFirst(c);
+    at(c.vEnv, lostAt);
+    c1.emitClose(1001, "");
+    const c2 = reconnectAndAck(c, 5151, lostAt);
+    at(c.vEnv, CEILING_8H - 1_000);
+    c2.emitMessage(creationOn(5151));
+    const rc = await c.promise;
+    expect(rc.status).toBe("NOTIFICATION_CAPTURED");
+    expect(rc.notification?.receivedAtMs).toBe(T0 + CEILING_8H - 1_000);
+    expect(rc.observations.subscriptionId).toBe(5151);
+    expect(underEightHour(rc)).toEqual([]);
+    expect(
+      validateWatchedDiscoveryEvidence(rc, {
+        watchPolicy: EIGHT_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
+      }),
+    ).toMatchObject({ ok: true });
+    // Never valid as a four-hour capture (it came after the four-hour ceiling).
+    expect(
+      validateWatchedDiscoveryEvidence(rc, {
+        watchPolicy: FOUR_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
+      }),
+    ).toMatchObject({ ok: false });
+  });
+
+  it("EH-07: a second loss stays terminal under the eight-hour limits: no third connection, TRANSPORT_CLOSED at once", async () => {
+    const w = startEightHour();
+    const t1 = ackFirst(w);
+    at(w.vEnv, 3 * 3_600_000);
+    t1.emitClose(1001, "");
+    const t2 = reconnectAndAck(w, 4242, 3 * 3_600_000);
+    at(w.vEnv, 7.5 * 3_600_000);
+    t2.emitClose(1006, "");
+    const r = await w.promise;
+    expect(r.status).toBe("TRANSPORT_CLOSED");
+    expect(r.observations.durationMs).toBe(27_000_000);
+    expect(r.observations.reconnectsUsed).toBe(1);
+    w.vEnv.advanceTime(60_000);
+    expect(w.calls()).toBe(2);
+    expect(w.overlapping()).toBe(0);
+    expect(w.vEnv.pendingTimerCount()).toBe(0);
+    expect(underEightHour(r)).toEqual([]);
   });
 });

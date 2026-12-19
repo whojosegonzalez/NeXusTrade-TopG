@@ -27,7 +27,9 @@
   The one-reconnect four-hour policy (WatchPolicy '4h-r1') passes '--policy 4h-r1' and runs both
   clock checks exactly as '4h' does; the watch itself may reconnect once. The delayed-market policy
   (WatchPolicy '4h-r1-m210') passes '--policy 4h-r1-m210' and runs both clock checks exactly as
-  '4h' does; its watch child reads the market once at notification receipt + 210 s.
+  '4h' does; its watch child reads the market once at notification receipt + 210 s. The eight-hour
+  delayed-market policy (WatchPolicy '8h-r1-m210') passes '--policy 8h-r1-m210' and runs both
+  clock checks exactly as '4h' does; its watch child runs the '4h-r1-m210' watch for up to 8 h.
   The default 15-minute policy runs exactly as before: no '--policy' argument and no clock check.
 #>
 
@@ -151,11 +153,11 @@ function ConvertFrom-PilotClockSample {
 <#
   Config keys: Mode ('PRECHECK'|'WATCH'), PinnedCommit, EvidenceOutDir, PilotOutDir, Execute (bool),
   WalletSha256, Scripts (hashtable: Handoff, Precheck, Watch, Runner); optional WatchPolicy
-  ('15m' default | '4h' | '4h-r1' | '4h-r1-m210', WATCH mode only) and ClockServer (the NTP server,
-  required for '4h', '4h-r1' and '4h-r1-m210').
+  ('15m' default | '4h' | '4h-r1' | '4h-r1-m210' | '8h-r1-m210', WATCH mode only) and ClockServer
+  (the NTP server, required for '4h', '4h-r1', '4h-r1-m210' and '8h-r1-m210').
   Hooks: RunChild { param($Step, [string[]]$Arguments) -> @{ Code; Output } }, Wait { param([long]$Ms) },
   WalletHash { -> string }, PathExists { param($Path) -> bool }, IsCancelled { -> bool },
-  Log { param($Line) }; for the four-hour policies also ClockCheck { param($Server) -> @{ Code; Output } }.
+  Log { param($Line) }; for the four- and eight-hour policies also ClockCheck { param($Server) -> @{ Code; Output } }.
   Returns @{ Outcome = INERT|COMPLETE|STOPPED|CANCELLED; Failure; CheckFailures; PoolId; MintAddress;
   ManifestSha256; Steps }. A refusal or failure never throws out of this function; a pipeline stop
   (operator Ctrl+C) still runs the final checks in the finally block.
@@ -168,14 +170,18 @@ function Invoke-PilotSequence {
   $mode = [string]$Config.Mode
   if ($mode -ne 'PRECHECK' -and $mode -ne 'WATCH') { throw "$script:PilotSequenceRefused unknown mode $mode" }
   $watchPolicy = if ($Config.ContainsKey('WatchPolicy') -and $null -ne $Config.WatchPolicy) { [string]$Config.WatchPolicy } else { '15m' }
-  if ($watchPolicy -cne '15m' -and $watchPolicy -cne '4h' -and $watchPolicy -cne '4h-r1' -and $watchPolicy -cne '4h-r1-m210') { throw "$script:PilotSequenceRefused unknown watch policy $watchPolicy" }
+  if ($watchPolicy -cne '15m' -and $watchPolicy -cne '4h' -and $watchPolicy -cne '4h-r1' -and $watchPolicy -cne '4h-r1-m210' -and $watchPolicy -cne '8h-r1-m210') { throw "$script:PilotSequenceRefused unknown watch policy $watchPolicy" }
   $fourHour = ($watchPolicy -ceq '4h' -or $watchPolicy -ceq '4h-r1' -or $watchPolicy -ceq '4h-r1-m210')
-  if ($fourHour -and $mode -ne 'WATCH') { throw "$script:PilotSequenceRefused the four-hour policy applies to WATCH mode only" }
+  $eightHour = ($watchPolicy -ceq '8h-r1-m210')
+  # Every policy but the default is a long watch with the two clock checks.
+  $clockGated = ($fourHour -or $eightHour)
+  $policyLabel = if ($eightHour) { 'eight-hour' } else { 'four-hour' }
+  if ($clockGated -and $mode -ne 'WATCH') { throw "$script:PilotSequenceRefused the $policyLabel policy applies to WATCH mode only" }
   $clockServer = if ($Config.ContainsKey('ClockServer')) { $Config.ClockServer } else { $null }
-  if ($fourHour -and (-not ($clockServer -is [string]) -or $clockServer -notmatch '^[A-Za-z0-9.-]+$' -or -not $Hooks.ContainsKey('ClockCheck'))) {
-    throw "$script:PilotSequenceRefused the four-hour policy needs a clock server and a ClockCheck hook"
+  if ($clockGated -and (-not ($clockServer -is [string]) -or $clockServer -notmatch '^[A-Za-z0-9.-]+$' -or -not $Hooks.ContainsKey('ClockCheck'))) {
+    throw "$script:PilotSequenceRefused the $policyLabel policy needs a clock server and a ClockCheck hook"
   }
-  $policyArgs = if ($fourHour) { @('--policy', $watchPolicy) } else { @() }
+  $policyArgs = if ($clockGated) { @('--policy', $watchPolicy) } else { @() }
   $s = $Config.Scripts
   $evidence = [string]$Config.EvidenceOutDir
   $pilot = [string]$Config.PilotOutDir
@@ -235,8 +241,8 @@ function Invoke-PilotSequence {
 
     if (-not $Config.Execute) {
       & $log 'INERT: no live step performed. Re-run with -Execute only under the combined operator approval.'
-      if ($fourHour) {
-        $watchPlan = if ($watchPolicy -ceq '4h-r1') { 'one bounded four-hour watch, at most one reconnect after an acknowledged connection closes' } elseif ($watchPolicy -ceq '4h-r1-m210') { 'one bounded four-hour watch, at most one reconnect after an acknowledged connection closes; the one market check at notification receipt + 210 s' } else { 'one bounded four-hour watch' }
+      if ($clockGated) {
+        $watchPlan = if ($watchPolicy -ceq '4h-r1') { 'one bounded four-hour watch, at most one reconnect after an acknowledged connection closes' } elseif ($watchPolicy -ceq '4h-r1-m210') { 'one bounded four-hour watch, at most one reconnect after an acknowledged connection closes; the one market check at notification receipt + 210 s' } elseif ($watchPolicy -ceq '8h-r1-m210') { 'one bounded eight-hour watch, at most one reconnect after an acknowledged connection closes; the one market check at notification receipt + 210 s' } else { 'one bounded four-hour watch' }
         & $log "Planned: clock preflight (one NTP sample, PASS required) -> watch --policy $watchPolicy --live ($watchPlan; validation; sealing) -> clock recheck only after a confirmed watch (PASS required) -> watched handoff -> (one bounded wait if needed) -> runner dry run -> watched handoff recheck (same manifest, pool and mint) -> runner --live -> --verify, into $evidence and $pilot."
       } elseif ($mode -eq 'WATCH') {
         & $log "Planned: watch --live (one bounded watch; validation; sealing) -> watched handoff -> (one bounded wait if needed) -> runner dry run -> watched handoff recheck (same manifest, pool and mint) -> runner --live -> --verify, into $evidence and $pilot."
@@ -250,7 +256,7 @@ function Invoke-PilotSequence {
       $state.Step = 'WALLET_BEFORE'
       if ((& $Hooks.WalletHash) -ne $Config.WalletSha256) { & $refuse 'wallet hash changed (before discovery)' }
       & $log 'Wallet hash unchanged (before discovery).'
-      if ($fourHour) {
+      if ($clockGated) {
         & $checkCancel 'before the clock preflight'
         & $clock 'CLOCK_PREFLIGHT' 'the watch is not started'
       }
@@ -261,7 +267,7 @@ function Invoke-PilotSequence {
       if ($acq.Code -ne 0) {
         & $refuse "$mode did not confirm a selected target (exit $($acq.Code)); sequence ends, no fallback, no retry"
       }
-      if ($fourHour) {
+      if ($clockGated) {
         # After hours of watching, the clock the start window is judged by is measured again.
         & $checkCancel 'before the clock recheck'
         & $clock 'CLOCK_RECHECK' 'no handoff and no Stage B step runs'

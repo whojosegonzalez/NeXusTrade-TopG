@@ -11,15 +11,18 @@
  *    explicit `--policy 4h-r1` selects the same four-hour limits with at most one reconnect after
  *    the peer closes the acknowledged first connection (fixed 1,000 ms delay, request id 2, one
  *    active subscription, the original deadline). The explicit `--policy 4h-r1-m210` runs the same
- *    one-reconnect watch with the delayed market check. The sealed evidence records the policy and
- *    is verified under it.
+ *    one-reconnect watch with the delayed market check, and `--policy 8h-r1-m210` runs that watch
+ *    with the eight-hour limits (28,800 s ceiling, 1,440 pings, 4,096 control frames, the same one
+ *    reconnect against the original deadline). The sealed evidence records the policy and is
+ *    verified under it.
  * 2. `executeWatchCandidateValidation`: only after a captured notification and settled cleanup; at
  *    most one transaction retrieval and one market request (10 s timeouts, 1 MiB responses, the
  *    reviewed pacing), bounded by min(notification receipt + 30 s, watch start + 930 s), or
  *    watch start + 14,430 s under the four-hour policies. Under `4h-r1-m210` the transaction is
  *    read at once and the one market request waits until receipt + 210 s and is admitted only
  *    strictly before the effective deadline minus the 10 s request timeout, within
- *    min(receipt + 225 s, watch start + 14,625 s).
+ *    min(receipt + 225 s, watch start + 14,625 s); `8h-r1-m210` does the same within
+ *    min(receipt + 225 s, watch start + 29,025 s).
  * 3. `sealWatchEvidence`: every terminal path is sealed with its original cause; credentials are
  *    passed explicitly for redaction. A write failure is reported and never triggers reacquisition.
  * 4. `verifyWatchEvidence`: integrity, completeness and confirmed selection reported separately.
@@ -50,6 +53,7 @@ import {
   WATCH_RUN_POLICY_4H,
   WATCH_RUN_POLICY_4H_R1,
   WATCH_RUN_POLICY_4H_R1_M210,
+  WATCH_RUN_POLICY_8H_R1_M210,
   executeWatchCandidateValidation,
   type ReviewedWatchRunPolicy,
   type WatchCandidateValidationResult,
@@ -77,6 +81,7 @@ import {
   WATCH_PLAN_POLICY_4H,
   WATCH_PLAN_POLICY_4H_R1,
   WATCH_PLAN_POLICY_4H_R1_M210,
+  WATCH_PLAN_POLICY_8H_R1_M210,
   type WatchEvidenceVerification,
   type WatchRunTerminalCause,
 } from "./fresh-amm-v4-watch-evidence.js";
@@ -106,22 +111,38 @@ export const WATCH_RUN_POLICY_FOUR_HOUR_RECONNECT = WATCH_PLAN_POLICY_4H_R1;
 export const WATCH_RUN_POLICY_FOUR_HOUR_RECONNECT_DELAYED_MARKET = WATCH_PLAN_POLICY_4H_R1_M210;
 
 /**
- * `--policy` values: the original 15-minute policy (default), the four-hour policy, the
- * one-reconnect four-hour policy and that policy with the delayed market check.
+ * The reviewed one-reconnect eight-hour plan policy with the delayed market check
+ * (AMM_V4_WATCH_8H_R1_M210_V1, selected only by `--policy 8h-r1-m210`): the delayed-market watch
+ * with the eight-hour limits and a 29,025 s backstop.
  */
-export const WATCH_POLICY_NAMES = Object.freeze(["15m", "4h", "4h-r1", "4h-r1-m210"] as const);
+export const WATCH_RUN_POLICY_EIGHT_HOUR_RECONNECT_DELAYED_MARKET = WATCH_PLAN_POLICY_8H_R1_M210;
+
+/**
+ * `--policy` values: the original 15-minute policy (default), the four-hour policy, the
+ * one-reconnect four-hour policy, that policy with the delayed market check, and the eight-hour
+ * one-reconnect policy with the delayed market check.
+ */
+export const WATCH_POLICY_NAMES = Object.freeze([
+  "15m",
+  "4h",
+  "4h-r1",
+  "4h-r1-m210",
+  "8h-r1-m210",
+] as const);
 export type WatchPolicyName = (typeof WATCH_POLICY_NAMES)[number];
 const RUN_POLICIES: Readonly<Record<WatchPolicyName, ReviewedWatchRunPolicy>> = Object.freeze({
   "15m": WATCH_RUN_POLICY_15M,
   "4h": WATCH_RUN_POLICY_4H,
   "4h-r1": WATCH_RUN_POLICY_4H_R1,
   "4h-r1-m210": WATCH_RUN_POLICY_4H_R1_M210,
+  "8h-r1-m210": WATCH_RUN_POLICY_8H_R1_M210,
 });
 const PLAN_POLICIES = Object.freeze({
   "15m": WATCH_RUN_POLICY,
   "4h": WATCH_RUN_POLICY_FOUR_HOUR,
   "4h-r1": WATCH_RUN_POLICY_FOUR_HOUR_RECONNECT,
   "4h-r1-m210": WATCH_RUN_POLICY_FOUR_HOUR_RECONNECT_DELAYED_MARKET,
+  "8h-r1-m210": WATCH_RUN_POLICY_EIGHT_HOUR_RECONNECT_DELAYED_MARKET,
 });
 
 /** Same pattern as the sealer's run names: the output is one new directory in the precheck root. */
@@ -138,13 +159,15 @@ export const WATCH_EXIT_CODES = Object.freeze({
 });
 
 export const WATCH_USAGE = [
-  "Usage: fresh-amm-v4-watch [--help] | --out-dir <dir> [--policy 15m|4h|4h-r1|4h-r1-m210] [--live] | --verify <dir>",
+  "Usage: fresh-amm-v4-watch [--help] | --out-dir <dir> [--policy 15m|4h|4h-r1|4h-r1-m210|8h-r1-m210] [--live] | --verify <dir>",
   "  --help            Print this usage and the proposed plan (nothing loaded, opened or written).",
   "  --out-dir <dir>   A new directory directly inside data/research/prechecks/ (default: dry run).",
-  "  --policy 15m|4h|4h-r1|4h-r1-m210  The reviewed watch policy (default 15m; 4h = 14,400 s watch,",
-  "                    720 pings; 4h-r1 = 4h with at most one reconnect after an acknowledged",
-  "                    connection closes; 4h-r1-m210 = 4h-r1 with the one market request at",
-  "                    notification receipt + 210 s, validation window 225 s).",
+  "  --policy 15m|4h|4h-r1|4h-r1-m210|8h-r1-m210  The reviewed watch policy (default 15m;",
+  "                    4h = 14,400 s watch, 720 pings; 4h-r1 = 4h with at most one reconnect after",
+  "                    an acknowledged connection closes; 4h-r1-m210 = 4h-r1 with the one market",
+  "                    request at notification receipt + 210 s, validation window 225 s;",
+  "                    8h-r1-m210 = 4h-r1-m210 with a 28,800 s watch, 1,440 pings and 4,096",
+  "                    control frames).",
   "  --live            Acquire: one bounded watch, validation and sealing (separate approval required).",
   "  --verify <dir>    Verify a sealed watch run offline under the policy it recorded (no network).",
   "Exit codes: 0 confirmed or informational, 1 invalid input or error, 3 not confirmed,",
@@ -326,7 +349,7 @@ function parseCli(rawArgs: readonly string[]): Parsed {
   if (rawOut === "") throw cliError("--out-dir is required (a new directory)");
   const policy = values.policy ?? "15m";
   if (!(WATCH_POLICY_NAMES as readonly unknown[]).includes(policy)) {
-    throw cliError("--policy must be 15m, 4h, 4h-r1 or 4h-r1-m210");
+    throw cliError("--policy must be 15m, 4h, 4h-r1, 4h-r1-m210 or 8h-r1-m210");
   }
   return {
     mode: values.live === true ? "LIVE" : "DRY_RUN",

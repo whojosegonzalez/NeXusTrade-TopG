@@ -571,6 +571,74 @@ function scenarios(): Scenario[] {
       children: happy(),
     }),
   );
+  // The eight-hour delayed-market policy: --policy 8h-r1-m210 and the same two clock checks.
+  const eightHour = (s: Scenario): Scenario => fourHour({ ...s, watchPolicy: "8h-r1-m210" });
+  list.push(
+    eightHour({ name: "8h-r1-m210 inert", execute: false, children: happy() }),
+    eightHour({ name: "8h-r1-m210 success", clock: [CLOCK_PASS, CLOCK_PASS], children: happy() }),
+    eightHour({
+      name: "8h-r1-m210 wait then allowed",
+      clock: [CLOCK_PASS, CLOCK_PASS],
+      children: withChildren({ HANDOFF_FIRST: wait(200_000) }),
+    }),
+    eightHour({ name: "8h-r1-m210 preflight fails", clock: [CLOCK_FAIL], children: happy() }),
+    eightHour({ name: "8h-r1-m210 preflight error", clock: [CLOCK_ERROR], children: happy() }),
+    eightHour({
+      name: "8h-r1-m210 preflight returns nothing",
+      clock: [{ none: true }],
+      children: happy(),
+    }),
+    eightHour({
+      name: "8h-r1-m210 watch not confirmed (exit 3)",
+      clock: [CLOCK_PASS, CLOCK_PASS],
+      children: withChildren({ DISCOVERY_LIVE: exit(3) }),
+    }),
+    eightHour({
+      name: "8h-r1-m210 recheck fails",
+      clock: [CLOCK_PASS, CLOCK_FAIL],
+      children: happy(),
+    }),
+    eightHour({
+      name: "8h-r1-m210 recheck inconclusive",
+      clock: [CLOCK_PASS, CLOCK_BAND],
+      children: happy(),
+    }),
+    eightHour({
+      name: "8h-r1-m210 handoff expired after the recheck",
+      clock: [CLOCK_PASS, CLOCK_PASS],
+      children: withChildren({ HANDOFF_FIRST: refused("START_WINDOW_EXPIRED") }),
+    }),
+    eightHour({
+      name: "8h-r1-m210 cancel before the recheck",
+      clock: [CLOCK_PASS, CLOCK_PASS],
+      cancelAfter: "DISCOVERY_LIVE",
+      children: happy(),
+    }),
+    eightHour({
+      name: "8h-r1-m210 Stage B dry run fails",
+      clock: [CLOCK_PASS, CLOCK_PASS],
+      children: withChildren({ STAGE_B_DRY_RUN: exit(1) }),
+    }),
+    eightHour({
+      name: "8h-r1-m210 Stage B fails",
+      clock: [CLOCK_PASS, CLOCK_PASS],
+      children: withChildren({ STAGE_B_LIVE: exit(1), STAGE_B_VERIFY: exit(1) }),
+    }),
+    eightHour({
+      name: "8h-r1-m210 in precheck mode",
+      mode: "PRECHECK",
+      clock: [CLOCK_PASS, CLOCK_PASS],
+      children: happy("PRECHECK"),
+    }),
+    eightHour({
+      name: "8h-r1-m210 without a clock server",
+      clockServer: null,
+      clock: [CLOCK_PASS],
+      children: happy(),
+    }),
+    eightHour({ name: "8h-r1-m210 without a clock hook", noClockHook: true, children: happy() }),
+    fourHour({ name: "8h policy name variant", watchPolicy: "8h", children: happy() }),
+  );
   for (const [label, answer] of MALFORMED) {
     list.push({
       name: `malformed first: ${label}`,
@@ -706,7 +774,13 @@ runOn("paper pilot sequence wrapper (offline orchestration, stubbed children)", 
     // The watch policy: watch mode only, optional, 15m by default, and only the reviewed values.
     expect([p.WatchPolicy!.sets].flat()).toEqual(["Watch"]);
     expect(p.WatchPolicy!.mandatory).toBe(false);
-    expect([p.WatchPolicy!.validateSet].flat()).toEqual(["15m", "4h", "4h-r1", "4h-r1-m210"]);
+    expect([p.WatchPolicy!.validateSet].flat()).toEqual([
+      "15m",
+      "4h",
+      "4h-r1",
+      "4h-r1-m210",
+      "8h-r1-m210",
+    ]);
     expect(p.WatchPolicy!.default).toBe("'15m'");
     for (const n of ["PrecheckOutDir", "Watch", "WatchOutDir", "PinnedCommit", "PilotOutDir"]) {
       expect(p[n]!.mandatory, n).toBe(true);
@@ -1167,6 +1241,142 @@ runOn("paper pilot sequence wrapper (offline orchestration, stubbed children)", 
     for (const [name, why] of [
       ["4h-r1-m210 in precheck mode", "WATCH mode only"],
       ["4h-r1-m210 without a clock server", "needs a clock server and a ClockCheck hook"],
+    ] as const) {
+      const r = get(name);
+      expect(r.result.Outcome, name).toBe("DRIVER_ERROR");
+      expect(r.result.Failure, name).toContain(why);
+      expect(r.calls, name).toEqual([]);
+    }
+  });
+
+  it("P-15: the eight-hour delayed-market policy passes --policy 8h-r1-m210 with exactly the four-hour clock gates, handoff and Stage B steps", () => {
+    // The same steps, outcomes, waits and arguments as the four-hour policy, except the policy
+    // name: the eight-hour duration lives in the watch child; the sequence, its clock gates, the
+    // conditional handoff and Stage B are unchanged.
+    const asFourHour = (calls: Outcome["calls"]) =>
+      calls.map((c) => ({ ...c, args: c.args.map((a) => (a === "8h-r1-m210" ? "4h" : a)) }));
+    for (const [h8, fourHourName] of [
+      ["8h-r1-m210 inert", "4h inert"],
+      ["8h-r1-m210 success", "4h success"],
+      ["8h-r1-m210 wait then allowed", "4h wait then allowed"],
+      ["8h-r1-m210 preflight fails", "4h preflight fails"],
+      ["8h-r1-m210 preflight error", "4h preflight error"],
+      ["8h-r1-m210 preflight returns nothing", "4h preflight returns nothing"],
+      ["8h-r1-m210 watch not confirmed (exit 3)", "4h watch not confirmed (exit 3)"],
+      ["8h-r1-m210 recheck fails", "4h recheck fails"],
+      ["8h-r1-m210 recheck inconclusive", "4h recheck inconclusive"],
+      ["8h-r1-m210 handoff expired after the recheck", "4h handoff expired after the recheck"],
+      ["8h-r1-m210 cancel before the recheck", "4h cancel before the recheck"],
+    ] as const) {
+      const a = get(h8);
+      const b = get(fourHourName);
+      expect(a.result.Outcome, h8).toBe(b.result.Outcome);
+      expect(a.result.Failure, h8).toEqual(b.result.Failure);
+      expect(a.result.Steps, h8).toEqual(b.result.Steps);
+      expect(a.waits, h8).toEqual(b.waits);
+      expect(asFourHour(a.calls), h8).toEqual(b.calls);
+      expect(
+        a.calls.some((c) => c.args.some((x) => x === "4h" || x === "4h-r1" || x === "4h-r1-m210")),
+        h8,
+      ).toBe(false);
+    }
+    const ok = get("8h-r1-m210 success");
+    expect(ok.result).toMatchObject({
+      Outcome: "COMPLETE",
+      PoolId: POOL,
+      ManifestSha256: MANIFEST,
+    });
+    expect(ok.calls.find((c) => c.step === "DISCOVERY_LIVE")).toEqual({
+      step: "DISCOVERY_LIVE",
+      args: [SCRIPTS.Watch, "--out-dir", WATCH_DIR, "--policy", "8h-r1-m210", "--live"],
+    });
+    // Clock preflight before the watch; clock recheck only after a confirmed watch, before the
+    // first handoff; Stage B only after the second handoff allows the same pool and mint.
+    expect(ok.result.Steps.slice(0, 5)).toEqual([
+      "PIN",
+      "DISCOVERY_DRY_RUN",
+      "CLOCK_PREFLIGHT",
+      "DISCOVERY_LIVE",
+      "CLOCK_RECHECK",
+    ]);
+    expect(steps("8h-r1-m210 success")).toEqual([
+      "PIN",
+      "DISCOVERY_DRY_RUN",
+      "CLOCK",
+      "DISCOVERY_LIVE",
+      "CLOCK",
+      "HANDOFF_FIRST",
+      "STAGE_B_DRY_RUN",
+      "HANDOFF_FINAL",
+      "STAGE_B_LIVE",
+      "STAGE_B_VERIFY",
+      "WATCH_VERIFY",
+    ]);
+    // No clock check without -Execute; at most two in any run.
+    expect(steps("8h-r1-m210 inert")).toEqual(["PIN", "DISCOVERY_DRY_RUN"]);
+    for (const name of [
+      "8h-r1-m210 success",
+      "8h-r1-m210 watch not confirmed (exit 3)",
+      "8h-r1-m210 Stage B fails",
+    ]) {
+      expect(steps(name).filter((x) => x === "CLOCK").length, name).toBeLessThanOrEqual(2);
+    }
+    const inert = get("8h-r1-m210 inert").logs.join("\n");
+    expect(inert).toContain(
+      "watch --policy 8h-r1-m210 --live (one bounded eight-hour watch, at most one reconnect after an acknowledged connection closes; the one market check at notification receipt + 210 s; validation; sealing)",
+    );
+    expect(inert).toContain("clock preflight (one NTP sample, PASS required)");
+    expect(inert).toContain("clock recheck only after a confirmed watch");
+    // The four-hour plan lines are unchanged.
+    expect(get("4h-r1-m210 inert").logs.join("\n")).toContain(
+      "watch --policy 4h-r1-m210 --live (one bounded four-hour watch, at most one reconnect after an acknowledged connection closes; the one market check at notification receipt + 210 s; validation; sealing)",
+    );
+    expect(get("4h inert").logs.join("\n")).toContain(
+      "watch --policy 4h --live (one bounded four-hour watch; validation; sealing)",
+    );
+
+    // Stage B stays conditional: a failed dry run never reaches the second handoff or Stage B; a
+    // failed Stage B runs once and the final checks still run.
+    const dry = get("8h-r1-m210 Stage B dry run fails");
+    expect(dry.result.Outcome).toBe("STOPPED");
+    expect(steps("8h-r1-m210 Stage B dry run fails")).not.toContain("HANDOFF_FINAL");
+    expect(steps("8h-r1-m210 Stage B dry run fails")).not.toContain("STAGE_B_LIVE");
+    const b = get("8h-r1-m210 Stage B fails");
+    expect(b.result).toMatchObject({
+      Outcome: "STOPPED",
+      CheckFailures: ["Stage B integrity verification failed (exit 1)"],
+    });
+    expect(b.result.Failure).toContain("Stage B exited with 1");
+    expect(steps("8h-r1-m210 Stage B fails").filter((x) => x === "STAGE_B_LIVE")).toHaveLength(1);
+    expect(b.result.Steps.slice(-3)).toEqual(["STAGE_B_VERIFY", ...FINAL_CHECKS_WATCH]);
+    for (const name of [
+      "8h-r1-m210 preflight fails",
+      "8h-r1-m210 watch not confirmed (exit 3)",
+      "8h-r1-m210 recheck fails",
+      "8h-r1-m210 handoff expired after the recheck",
+    ]) {
+      for (const step of LIVE_AFTER) expect(steps(name), `${name}: ${step}`).not.toContain(step);
+    }
+
+    // Configuration refusals happen before any step and name the eight-hour policy; the
+    // four-hour refusals keep their exact wording.
+    for (const [name, why] of [
+      ["8h-r1-m210 in precheck mode", "the eight-hour policy applies to WATCH mode only"],
+      [
+        "8h-r1-m210 without a clock server",
+        "the eight-hour policy needs a clock server and a ClockCheck hook",
+      ],
+      [
+        "8h-r1-m210 without a clock hook",
+        "the eight-hour policy needs a clock server and a ClockCheck hook",
+      ],
+      ["8h policy name variant", "unknown watch policy 8h"],
+      ["4h in precheck mode", "the four-hour policy applies to WATCH mode only"],
+      ["4h-r1-m210 in precheck mode", "the four-hour policy applies to WATCH mode only"],
+      [
+        "4h-r1-m210 without a clock server",
+        "the four-hour policy needs a clock server and a ClockCheck hook",
+      ],
     ] as const) {
       const r = get(name);
       expect(r.result.Outcome, name).toBe("DRIVER_ERROR");

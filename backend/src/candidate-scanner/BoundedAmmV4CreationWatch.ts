@@ -18,7 +18,8 @@
  *    ack deadline (5 s), incoming messages (100), payload bytes (1 MiB), client keepalive pings (45),
  *    and incoming control frames (128) by default; the reviewed four-hour set
  *    (FOUR_HOUR_CREATION_WATCH_LIMITS) raises only the duration (4 h), ping (720) and control-frame
- *    (2,048) ceilings. Pongs are verified byte-for-byte against the outstanding
+ *    (2,048) ceilings, and the reviewed eight-hour set (EIGHT_HOUR_RECONNECT_WATCH_LIMITS) raises
+ *    them to 8 h, 1,440 and 4,096. Pongs are verified byte-for-byte against the outstanding
  *    ping payload; unmatched pongs do not clear the deadline, and the first unmatched pong deadline
  *    stops the watch.
  * 6. Auditable Observations & Deep Immutability: Preserves a recursively cloned and frozen
@@ -36,8 +37,10 @@
  *    subscription are active at a time; the original deadline and every limit stay cumulative; a
  *    second close, any error and any keepalive timeout are terminal. Every factory call is preceded
  *    by a sealed CONNECTION_ATTEMPT event that fixes that connection's acknowledgement deadline.
- *    Without that set (both earlier policies) the collector runs exactly as before: one connection,
- *    the same events, frames, fields and reasons.
+ *    The eight-hour set (EIGHT_HOUR_RECONNECT_WATCH_LIMITS, policy AMM_V4_WATCH_8H_R1_M210_V1)
+ *    applies exactly these reconnect rules with its own ceilings. Without a one-reconnect set (both
+ *    earlier policies) the collector runs exactly as before: one connection, the same events,
+ *    frames, fields and reasons.
  */
 
 import { isValidSolanaSignature } from "./ExactPoolHistoryEnumerator.js";
@@ -115,6 +118,29 @@ export const FOUR_HOUR_CREATION_WATCH_LIMITS: BoundedAmmV4CreationWatchLimits = 
  */
 export const FOUR_HOUR_RECONNECT_WATCH_LIMITS: BoundedAmmV4CreationWatchLimits = Object.freeze({
   ...FOUR_HOUR_CREATION_WATCH_LIMITS,
+  maxReconnects: 1,
+  reconnectDelayMs: 1_000,
+});
+
+/**
+ * The reviewed one-reconnect eight-hour limits (policy AMM_V4_WATCH_8H_R1_M210_V1): the
+ * one-reconnect four-hour set with the duration, keepalive and control-frame ceilings doubled
+ * (4 h to 8 h). One client ping every 20 s needs at most 28,800,000 / 20,000 = 1,440 pings, and
+ * 4,096 incoming control frames leave room for 1,440 pongs and up to 2,656 server pings. The
+ * message and payload ceilings (application traffic does not scale with the duration), the
+ * acknowledgement, ping-interval, pong and cleanup timings and the one reconnect after a fixed
+ * 1,000 ms delay stay exactly as they are; every limit stays cumulative across both connections.
+ */
+export const EIGHT_HOUR_RECONNECT_WATCH_LIMITS: BoundedAmmV4CreationWatchLimits = Object.freeze({
+  watchCeilingMs: 28_800_000,
+  ackTimeoutMs: 5_000,
+  pingIntervalMs: 20_000,
+  pongTimeoutMs: 10_000,
+  maxClientPings: 1_440,
+  maxIncomingControlFrames: 4_096,
+  maxIncomingMessages: 100,
+  maxPayloadBytes: 1_048_576,
+  cleanupTimeoutMs: 5_000,
   maxReconnects: 1,
   reconnectDelayMs: 1_000,
 });

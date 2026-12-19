@@ -6,6 +6,7 @@
  */
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -21,6 +22,7 @@ import {
   WATCH_EXIT_CODES,
   WATCH_RUN_POLICY,
   WATCH_USAGE,
+  buildWatchPlan,
   endWatchCliProcess,
   printableError,
   runFreshAmmV4Watch,
@@ -44,11 +46,13 @@ import {
   DEFAULT_CREATION_WATCH_LIMITS,
   FOUR_HOUR_CREATION_WATCH_LIMITS,
   FOUR_HOUR_RECONNECT_WATCH_LIMITS,
+  EIGHT_HOUR_RECONNECT_WATCH_LIMITS,
 } from "../candidate-scanner/BoundedAmmV4CreationWatch.js";
 import {
   DEFAULT_WATCH_VALIDATION_LIMITS,
   DELAYED_MARKET_WATCH_VALIDATION_LIMITS,
   FOUR_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
+  EIGHT_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
   FOUR_HOUR_RECONNECT_REVIEWED_WATCH_POLICY,
   FOUR_HOUR_REVIEWED_WATCH_POLICY,
   OVERALL_SESSION_DEADLINE_MS,
@@ -70,6 +74,7 @@ import {
   initTransactionResult,
   marketResponse,
 } from "./fresh-amm-v4-precheck.test-support.js";
+import { serializeJsonPreservingBigInts } from "../research/pilot/RaydiumAmmV4SnapshotAcquisition.js";
 
 type Loose = ReturnType<typeof JSON.parse>;
 
@@ -1611,6 +1616,247 @@ describe("fresh AMM v4 watch entry point: four-hour policy (offline rehearsals)"
     expectNoSecrets(h);
     expectCleanedUp(h, run);
   });
+
+  // -------------------------------------------------------------------------------------------
+  // The eight-hour delayed-market policy (`--policy 8h-r1-m210`, AMM_V4_WATCH_8H_R1_M210_V1)
+  // -------------------------------------------------------------------------------------------
+
+  const LIVE_8H = ["--out-dir", RUN, "--policy", "8h-r1-m210", "--live"];
+  const CEILING_8H = 28_800_000;
+  const LATE_8H_MS = 28_799_000;
+  const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
+
+  it("E-27: --policy 8h-r1-m210 changes only the collector limits and the backstop; every reviewed plan digest, Watch 11's three included, is unchanged", async () => {
+    const h = harness();
+    const dirOf = (n: string) => [...PRECHECK_ROOT_SEGMENTS, `fresh-amm-v4-watch-${n}`].join("/");
+    // The reviewed dry-run digests of the earlier policies (packets 03, 04, 05 and 11).
+    expect((await h.run(["--out-dir", dirOf("03")])).planDigestSha256).toBe(
+      "05d4604ede05f4c86df373b93791303f99ebbc3259e2beae1e74de1d90764d87",
+    );
+    expect((await h.run(["--out-dir", dirOf("04"), "--policy", "4h"])).planDigestSha256).toBe(
+      "a817eb86627a52e6bb465c0a52ea30af7a71587eddc7b87a60cfef5217b5bad5",
+    );
+    expect((await h.run(["--out-dir", dirOf("05"), "--policy", "4h-r1"])).planDigestSha256).toBe(
+      "28dc18c31064b2b5466cab92f5bd891fd2c8af7ec662930551e74514ad42c2b3",
+    );
+    const dryM210 = await h.run(["--out-dir", dirOf("11"), "--policy", "4h-r1-m210"]);
+    expect(dryM210.planDigestSha256).toBe(
+      "71cf3024ad64d6b54b07578accbd6f3e1d614294ac1d8d54ea95ea88a0634695",
+    );
+    const planM210 = JSON.parse(h.lines[h.lines.length - 1]!) as Loose;
+    // Watch 11's printed live digest and its sealed plan.json (the live plan and a newline).
+    const live11 = serializeJsonPreservingBigInts(
+      buildWatchPlan(dirOf("11"), "LIVE", "4h-r1-m210"),
+    );
+    expect(sha256(live11)).toBe("c7d9d905574af91b41c1435ed39b9837aea2453c996d8b64499a35b8a6ae2b60");
+    expect(sha256(live11 + "\n")).toBe(
+      "ac5813c740c4bd7e18cd1e2565bab3966a65814b86bbd8bf030fce6b2b599e57",
+    );
+
+    const dry = await h.run(["--out-dir", dirOf("11"), "--policy", "8h-r1-m210"]);
+    expect(dry).toMatchObject({ mode: "DRY_RUN", exitCode: 0 });
+    expect(dry.planDigestSha256).not.toBe(dryM210.planDigestSha256);
+    expect(h.lines).toContain("[DRY_RUN] Watch policy: AMM_V4_WATCH_8H_R1_M210_V1");
+    const plan = JSON.parse(h.lines[h.lines.length - 1]!) as Loose;
+    expect(plan.policy.id).toBe("AMM_V4_WATCH_8H_R1_M210_V1");
+    expect(plan.policy.webSocket.limits).toEqual({ ...EIGHT_HOUR_RECONNECT_WATCH_LIMITS });
+    expect(plan.policy.webSocket).toMatchObject({
+      connections: 2,
+      maxActiveConnections: 1,
+      reconnects: 1,
+      reconnectDelayMs: 1_000,
+      retries: 0,
+      maxQualifyingNotifications: 1,
+    });
+    expect(plan.policy.validation).toMatchObject({
+      transactionRetrievals: 1,
+      marketRequests: 1,
+      signaturePages: 0,
+      limits: { ...DELAYED_MARKET_WATCH_VALIDATION_LIMITS },
+      marketDispatch: { dispatchDelayAfterReceiptMs: 210_000 },
+      deadline: "min(notification receipt + 225 s, watch start + 29,025 s)",
+      overallSessionDeadlineMs: 29_025_000,
+    });
+    // Besides the id, the collector limits and the backstop, it is the four-hour delayed-market
+    // plan: the same reads, schedule, start window, sequence and boundaries.
+    const strip = (p: Loose) => {
+      const c = JSON.parse(JSON.stringify(p)) as Loose;
+      delete c.policy.id;
+      delete c.policy.webSocket.limits;
+      delete c.policy.validation.deadline;
+      delete c.policy.validation.overallSessionDeadlineMs;
+      return c;
+    };
+    expect(strip(plan)).toEqual(strip(planM210));
+
+    for (const args of [
+      ["--out-dir", RUN, "--policy", "8h"],
+      ["--out-dir", RUN, "--policy", "8h-r1"],
+      ["--out-dir", RUN, "--policy", "8H-R1-M210"],
+      ["--out-dir", RUN, "--policy", "8h-r1-m210", "--policy", "8h-r1-m210"],
+      ["--verify", RUN, "--policy", "8h-r1-m210"],
+      ["--help", "--policy", "8h-r1-m210"],
+    ]) {
+      await expect(h.run(args), args.join(" ")).rejects.toThrow(/^\[CLI_INVALID_ARG\]/);
+    }
+    await expect(h.run(["--out-dir", RUN, "--policy", "12h"])).rejects.toThrow(
+      "--policy must be 15m, 4h, 4h-r1, 4h-r1-m210 or 8h-r1-m210",
+    );
+    expect(WATCH_USAGE).toContain("--policy 15m|4h|4h-r1|4h-r1-m210|8h-r1-m210");
+    expect(WATCH_USAGE).toContain("8h-r1-m210 = 4h-r1-m210 with a 28,800 s watch, 1,440 pings");
+    expect(h.loads()).toBe(0);
+    expect(h.transports).toEqual([]);
+    expect(h.calls).toEqual([]);
+    expect(readdirSync(h.projectRoot)).toEqual([]);
+  });
+
+  it("E-28: rehearsal - a quiet eight hours ends at 28,800 s on one connection, seals under 8h-r1-m210, verifies (exit 3) and is not handed off", async () => {
+    const h = harness({ script: [{ atMs: 600, data: ACK }] });
+    const r = await h.run(LIVE_8H);
+    expect(r).toMatchObject({
+      exitCode: WATCH_EXIT_CODES.NOT_CONFIRMED,
+      watchStatus: "NO_QUALIFYING_NOTIFICATION_OBSERVED",
+      validationOutcome: null,
+      terminalCause: { code: "WATCH_ENDED_WITHOUT_CAPTURE", stage: "WATCH" },
+      seal: { ok: true },
+      verification: { integrity: { ok: true, problems: [] }, selectionConfirmed: false },
+      cleanup: { transportsOpened: 1, transportsStillOpen: 0 },
+    });
+    expect(h.lines).toContain("[LIVE] Watch policy: AMM_V4_WATCH_8H_R1_M210_V1");
+    expect(h.lines).toContain("[LIVE] Reconnect: 0");
+    const watch = readJson(h, WATCH_EVIDENCE_FILES.watchObservations);
+    expect(watch.reviewedWatchPolicy).toEqual(
+      EIGHT_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
+    );
+    expect(watch.watchResult.observations).toMatchObject({
+      durationMs: CEILING_8H,
+      clientPingsSentCount: 1_439,
+      matchedPongsCount: 1_439,
+      messagesReceivedCount: 1,
+      reconnectsUsed: 0,
+      subscribedMs: CEILING_8H - 600,
+    });
+    expect(readJson(h, WATCH_EVIDENCE_FILES.context).reviewedWatchPolicy).toEqual(
+      EIGHT_HOUR_RECONNECT_DELAYED_MARKET_REVIEWED_WATCH_POLICY,
+    );
+    expect(readJson(h, WATCH_EVIDENCE_FILES.plan).policy.id).toBe("AMM_V4_WATCH_8H_R1_M210_V1");
+    expect(h.calls).toEqual([]);
+    expect(h.transports).toHaveLength(1);
+    expect((await h.run(["--verify", RUN])).exitCode).toBe(WATCH_EXIT_CODES.NOT_CONFIRMED);
+    const handoff = handoffAt(h, START_MS, 300);
+    expect(handoff.decision).toBe("REFUSED");
+    expect(handoff.refusals).toContain("WATCH_SELECTION_NOT_CONFIRMED");
+    expectNoSecrets(h);
+    expectCleanedUp(h, r);
+  });
+
+  it("E-29: rehearsal - a capture 1 s before the eight-hour ceiling keeps the full 225 s; the market goes at watch start + 29,009 s; sealed, confirmed and handed off on the unchanged start window", async () => {
+    const r = START_MS + LATE_8H_MS;
+    const h = harness({
+      script: [
+        { atMs: 600, data: ACK },
+        { atMs: LATE_8H_MS, data: NOTIFICATION },
+      ],
+      fetch: { chainShiftMs: LATE_8H_MS + 300_000 },
+    });
+    const run = await h.run(LIVE_8H);
+    expect(run).toMatchObject({
+      exitCode: WATCH_EXIT_CODES.OK,
+      watchStatus: "NOTIFICATION_CAPTURED",
+      validationOutcome: "TARGET_SELECTED",
+      verification: {
+        integrity: { ok: true, problems: [] },
+        rederivation: "REPRODUCED",
+        selectionConfirmed: true,
+        confirmedTarget: { poolId: POOL, mintAddress: MINT },
+      },
+    });
+    expect(rpcMethods(h)).toEqual(["getTransaction"]);
+    expect(h.calls).toHaveLength(2);
+    expect(readJson(h, WATCH_EVIDENCE_FILES.validation).result.validationDeadlineAtMs).toBe(
+      r + 225_000,
+    );
+    expect(marketExchange(h).dispatchedAtMs).toBe(START_MS + 29_009_000);
+    expect((await h.run(["--verify", RUN])).exitCode).toBe(WATCH_EXIT_CODES.OK);
+    // The unchanged handoff (240-760 s on pairCreatedAt): WAIT, then ALLOWED after the one wait.
+    expect(handoffAt(h, r, 212)).toMatchObject({ decision: "WAIT", waitMs: 28_000 });
+    expect(handoffAt(h, r, 241)).toMatchObject({
+      decision: "ALLOWED",
+      poolId: POOL,
+      mintAddress: MINT,
+      evidenceSource: "WATCH_EVIDENCE",
+    });
+    expect(handoffAt(h, r, 761).decision).toBe("REFUSED");
+    expectNoSecrets(h);
+    expectCleanedUp(h, run);
+  });
+
+  it("E-30: rehearsal - near the original eight-hour deadline: a drop 3 s before reconnects once and still ends at 28,800 s; a drop 0.5 s before reopens nothing; neither is handed off", async () => {
+    const dropAt = CEILING_8H - 3_000;
+    const h = harness({ script: [{ atMs: 600, data: ACK }] });
+    dropAndReacknowledge(h, dropAt);
+    const r = await h.run(LIVE_8H);
+    expect(r).toMatchObject({
+      exitCode: WATCH_EXIT_CODES.NOT_CONFIRMED,
+      watchStatus: "NO_QUALIFYING_NOTIFICATION_OBSERVED",
+      verification: { integrity: { ok: true, problems: [] }, selectionConfirmed: false },
+      cleanup: { transportsOpened: 2, transportsStillOpen: 0 },
+    });
+    expect(h.lines).toContain(
+      `[LIVE] Reconnect: 1 (disconnected 1300 ms; subscribed ${CEILING_8H - 600 - 1_300} ms of the ${CEILING_8H} ms watch)`,
+    );
+    expect(h.transports[1]!.sent).toEqual([reviewedSubscriptionPayload(2)]);
+    const obs = readJson(h, WATCH_EVIDENCE_FILES.watchObservations).watchResult.observations;
+    expect(obs.durationMs).toBe(CEILING_8H);
+    expect(obs.connections[1]).toMatchObject({
+      attemptedAtMs: START_MS + dropAt + 1_000,
+      ackDeadlineAtMs: START_MS + CEILING_8H,
+      endedAtMs: START_MS + CEILING_8H,
+    });
+    expect(h.calls).toEqual([]);
+    expect(handoffAt(h, START_MS, 300).decision).toBe("REFUSED");
+    expectNoSecrets(h);
+    expectCleanedUp(h, r);
+
+    const h2 = harness({ script: [{ atMs: 600, data: ACK }] });
+    h2.sched.at(START_MS + CEILING_8H - 500, () => h2.transports[0]!.drop());
+    const r2 = await h2.run(LIVE_8H);
+    expect(r2).toMatchObject({
+      exitCode: WATCH_EXIT_CODES.NOT_CONFIRMED,
+      watchStatus: "NO_QUALIFYING_NOTIFICATION_OBSERVED",
+      verification: { integrity: { ok: true, problems: [] }, selectionConfirmed: false },
+      cleanup: { transportsOpened: 1, transportsStillOpen: 0 },
+    });
+    expect(h2.transports).toHaveLength(1);
+    expect(h2.calls).toEqual([]);
+    expectCleanedUp(h2, r2);
+  });
+
+  it("E-31: rehearsal - Ctrl+C during the 210 s wait near eight hours seals OPERATOR_CANCELLED with one request and is never handed off", async () => {
+    const r = START_MS + LATE_8H_MS;
+    const h = harness({
+      script: [
+        { atMs: 600, data: ACK },
+        { atMs: LATE_8H_MS, data: NOTIFICATION },
+      ],
+      fetch: { chainShiftMs: LATE_8H_MS + 300_000 },
+    });
+    h.sched.at(r + 100_000, () => h.controller.abort());
+    const run = await h.run(LIVE_8H);
+    expect(run).toMatchObject({
+      exitCode: WATCH_EXIT_CODES.NOT_CONFIRMED,
+      watchStatus: "NOTIFICATION_CAPTURED",
+      validationOutcome: "OPERATOR_CANCELLED",
+      terminalCause: { code: "OPERATOR_CANCELLED", stage: "VALIDATION" },
+      seal: { ok: true },
+      verification: { integrity: { ok: true, problems: [] }, selectionConfirmed: false },
+    });
+    expect(rpcMethods(h)).toEqual(["getTransaction"]);
+    expect(h.calls).toHaveLength(1);
+    expect(handoffAt(h, r, 241).decision).toBe("REFUSED");
+    expectNoSecrets(h);
+    expectCleanedUp(h, run);
+  });
 });
 
 describe("fresh AMM v4 watch CLI ending (offline; fake process and timer)", () => {
@@ -1686,5 +1932,24 @@ describe("fresh AMM v4 watch CLI ending (offline; fake process and timer)", () =
       "endWatchCliProcess(r.exitCode);",
       "endWatchCliProcess(WATCH_EXIT_CODES.INVALID);",
     ]);
+  });
+
+  it("X-04: an eight-hour rehearsal ends through the same natural shutdown: nothing it owns is left running, its code (3) is set without an immediate exit, and a stuck process still exits 6", async () => {
+    const h = harness({ script: [{ atMs: 600, data: ACK }] });
+    const r = await h.run(["--out-dir", RUN, "--policy", "8h-r1-m210", "--live"]);
+    expect(r.exitCode).toBe(WATCH_EXIT_CODES.NOT_CONFIRMED);
+    // Nothing the run owns can keep the process alive: no provider timer, no open transport.
+    expect(h.sched.count("provider")).toBe(0);
+    expect(h.transports.every((t) => t.readyState === 3)).toBe(true);
+    expect(r.cleanup).toMatchObject({ transportsStillOpen: 0 });
+    const e = ending(r.exitCode);
+    expect(e.proc.exitCode).toBe(WATCH_EXIT_CODES.NOT_CONFIRMED);
+    expect(e.exits).toEqual([]);
+    expect(e.timers.map((t) => ({ ms: t.ms, unrefs: t.unrefs }))).toEqual([
+      { ms: WATCH_CLI_SHUTDOWN_TIMEOUT_MS, unrefs: 1 },
+    ]);
+    e.timers[0]!.fn();
+    expect(e.exits).toEqual([WATCH_EXIT_CODES.SHUTDOWN_TIMEOUT]);
+    expect(e.proc.exitCode).toBe(WATCH_EXIT_CODES.SHUTDOWN_TIMEOUT);
   });
 });

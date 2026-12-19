@@ -35,8 +35,11 @@
   four-hour watch with at most one reconnect after the peer closes the acknowledged connection
   (--policy 4h-r1); both clock checks apply unchanged. -WatchPolicy 4h-r1-m210 is that watch with
   the delayed market check (--policy 4h-r1-m210: the one market request at notification receipt
-  + 210 s, validation window 225 s); both clock checks apply unchanged. -WatchPolicy 15m (the
-  default) runs exactly as before, with no clock check.
+  + 210 s, validation window 225 s); both clock checks apply unchanged. -WatchPolicy 8h-r1-m210 is
+  that delayed-market watch for up to eight hours (--policy 8h-r1-m210: 28,800 s ceiling, 1,440
+  pings, 4,096 control frames, the same one reconnect against the original deadline); both clock
+  checks apply unchanged. -WatchPolicy 15m (the default) runs exactly as before, with no clock
+  check.
   Final checks run on every path once a live step may have run, and never replace the original
   failure: Stage B integrity verification (if Stage B ran), watch evidence verification (if the
   watch ran), and the wallet hash. Operator Ctrl+C stops the sequence; the final checks are
@@ -52,8 +55,8 @@
 .PARAMETER WatchOutDir
   Watch mode: new directory directly under data/research/prechecks/ for the sealed watch run.
 .PARAMETER WatchPolicy
-  Watch mode: the reviewed watch policy, 15m (default), 4h, 4h-r1 or 4h-r1-m210 (each four-hour
-  policy with the two clock checks).
+  Watch mode: the reviewed watch policy, 15m (default), 4h, 4h-r1, 4h-r1-m210 or 8h-r1-m210
+  (each four- or eight-hour policy with the two clock checks).
 .PARAMETER PilotOutDir
   New directory under data/research/single-candidate/ for Stage B.
 .PARAMETER Execute
@@ -65,7 +68,7 @@ param(
   [Parameter(Mandatory = $true, ParameterSetName = 'Precheck')][ValidatePattern('^data/research/prechecks/[A-Za-z0-9._-]+$')][string]$PrecheckOutDir,
   [Parameter(Mandatory = $true, ParameterSetName = 'Watch')][switch]$Watch,
   [Parameter(Mandatory = $true, ParameterSetName = 'Watch')][ValidatePattern('^data/research/prechecks/[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')][string]$WatchOutDir,
-  [Parameter(ParameterSetName = 'Watch')][ValidateSet('15m', '4h', '4h-r1', '4h-r1-m210')][string]$WatchPolicy = '15m',
+  [Parameter(ParameterSetName = 'Watch')][ValidateSet('15m', '4h', '4h-r1', '4h-r1-m210', '8h-r1-m210')][string]$WatchPolicy = '15m',
   [Parameter(Mandatory = $true)][ValidatePattern('^data/research/single-candidate/[A-Za-z0-9._-]+$')][string]$PilotOutDir,
   [switch]$Execute
 )

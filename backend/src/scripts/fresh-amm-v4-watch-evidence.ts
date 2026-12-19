@@ -69,6 +69,7 @@ import {
   WATCH_RUN_POLICY_4H,
   WATCH_RUN_POLICY_4H_R1,
   WATCH_RUN_POLICY_4H_R1_M210,
+  WATCH_RUN_POLICY_8H_R1_M210,
   type ReviewedWatchRunPolicy,
   type WatchCandidateOutcome,
   type WatchCandidateTarget,
@@ -273,17 +274,41 @@ export const WATCH_PLAN_POLICY_4H_R1_M210 = Object.freeze({
   }),
 });
 
+/**
+ * The one-reconnect eight-hour plan policy with the delayed market check
+ * (AMM_V4_WATCH_8H_R1_M210_V1): the one-reconnect rules with the eight-hour limits, and the
+ * delayed-market reads and schedule with the eight-hour backstop.
+ */
+export const WATCH_PLAN_POLICY_8H_R1_M210 = Object.freeze({
+  id: WATCH_RUN_POLICY_8H_R1_M210.id,
+  webSocket: Object.freeze({
+    ...WATCH_PLAN_POLICY_4H_R1.webSocket,
+    limits: WATCH_RUN_POLICY_8H_R1_M210.collectorLimits,
+  }),
+  validation: Object.freeze({
+    ...WATCH_PLAN_POLICY_4H_R1_M210.validation,
+    limits: WATCH_RUN_POLICY_8H_R1_M210.validationLimits,
+    marketDispatch: Object.freeze({
+      ...WATCH_PLAN_POLICY_4H_R1_M210.validation.marketDispatch,
+      dispatchDelayAfterReceiptMs: WATCH_RUN_POLICY_8H_R1_M210.marketDispatchDelayMs,
+    }),
+    deadline: "min(notification receipt + 225 s, watch start + 29,025 s)",
+    overallSessionDeadlineMs: WATCH_RUN_POLICY_8H_R1_M210.overallSessionDeadlineMs,
+  }),
+});
+
 /** Every reviewed run policy's plan policy, by policy id (exhaustive by type). */
 const WATCH_PLAN_POLICIES: Readonly<Record<ReviewedWatchRunPolicy["id"], unknown>> = Object.freeze({
   AMM_V4_WATCH_15M_V1: WATCH_PLAN_POLICY_15M,
   AMM_V4_WATCH_4H_V1: WATCH_PLAN_POLICY_4H,
   AMM_V4_WATCH_4H_R1_V1: WATCH_PLAN_POLICY_4H_R1,
   AMM_V4_WATCH_4H_R1_M210_V1: WATCH_PLAN_POLICY_4H_R1_M210,
+  AMM_V4_WATCH_8H_R1_M210_V1: WATCH_PLAN_POLICY_8H_R1_M210,
 });
 
 /**
  * The plan must state the bound run's full plan policy exactly: every field, compared by content.
- * Four-hour evidence must state it. Only the original 15-minute policy accepts a plan that states
+ * Four- and eight-hour evidence must state it. Only the original 15-minute policy accepts a plan that states
  * none (synthetic fixtures; the watch CLI's plans always state the full policy).
  */
 function planPolicyMatches(plan: unknown, policy: ReviewedWatchRunPolicy): boolean {
